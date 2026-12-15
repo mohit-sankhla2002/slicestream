@@ -4,6 +4,7 @@ use slicestream_core::FrameInfo;
 
 use crate::encode::{HTJ2K_LOSSY, decode_htj2k_planes, encode, encode_lossy};
 use crate::jpeg::{DecodedJpegRaw, JPEG_BASELINE, decode_jpeg_raw, encode_jpeg_8bit};
+use crate::jpegls::{JPEGLS_LOSSLESS, JPEGLS_NEAR_LOSSLESS, decode_jpegls, encode_jpegls};
 use crate::rle::{RLE_LOSSLESS, decode_rle, encode_rle};
 use crate::samples::{MAX_PIXELS, samples};
 use crate::{CodecError, HTJ2K_RPCL};
@@ -21,6 +22,7 @@ enum SourceCodec {
     NativeBe,
     Rle,
     Jpeg,
+    JpegLs,
     Htj2k,
 }
 
@@ -28,6 +30,8 @@ enum SourceCodec {
 enum TargetCodec {
     ExplicitVrLe,
     Rle,
+    JpegLsLossless,
+    JpegLsNearLossless,
     Htj2kLossless,
     Htj2kLossy,
     JpegBaseline,
@@ -42,6 +46,7 @@ fn classify_source(ts: &str) -> Option<SourceCodec> {
         | "1.2.840.10008.1.2.4.51"
         | "1.2.840.10008.1.2.4.57"
         | "1.2.840.10008.1.2.4.70" => Some(SourceCodec::Jpeg),
+        JPEGLS_LOSSLESS | JPEGLS_NEAR_LOSSLESS => Some(SourceCodec::JpegLs),
         HTJ2K_LOSSLESS_ONLY | HTJ2K_RPCL | HTJ2K_LOSSY => Some(SourceCodec::Htj2k),
         _ => None,
     }
@@ -51,6 +56,8 @@ fn classify_target(ts: &str) -> Option<TargetCodec> {
     match ts {
         EXPLICIT_VR_LE => Some(TargetCodec::ExplicitVrLe),
         RLE_LOSSLESS => Some(TargetCodec::Rle),
+        JPEGLS_LOSSLESS => Some(TargetCodec::JpegLsLossless),
+        JPEGLS_NEAR_LOSSLESS => Some(TargetCodec::JpegLsNearLossless),
         HTJ2K_RPCL => Some(TargetCodec::Htj2kLossless),
         HTJ2K_LOSSY => Some(TargetCodec::Htj2kLossy),
         JPEG_BASELINE => Some(TargetCodec::JpegBaseline),
@@ -87,7 +94,10 @@ pub fn can_transcode(info: &FrameInfo, target_ts: &str) -> bool {
     }
 
     match dst {
-        TargetCodec::ExplicitVrLe | TargetCodec::Rle => true,
+        TargetCodec::ExplicitVrLe
+        | TargetCodec::Rle
+        | TargetCodec::JpegLsLossless
+        | TargetCodec::JpegLsNearLossless => true,
         TargetCodec::Htj2kLossless | TargetCodec::Htj2kLossy => info.samples_per_pixel == 1,
         TargetCodec::JpegBaseline => {
             info.samples_per_pixel == 1 || info.bits_allocated == 8
@@ -170,6 +180,39 @@ fn decode_to_native_le(
                     }
                     Ok(v)
                 }
+            }
+        }
+        SourceCodec::JpegLs => {
+            let decoded = decode_jpegls(frame_bytes)?;
+            if decoded.width != info.columns || decoded.height != info.rows {
+                return Err(CodecError::BadFrame(format!(
+                    "JPEG-LS dimensions {}x{} do not match frame {}x{}",
+                    decoded.width, decoded.height, info.columns, info.rows
+                )));
+            }
+            if decoded.samples_per_pixel != info.samples_per_pixel {
+                return Err(CodecError::BadFrame(format!(
+                    "JPEG-LS component count {} does not match FrameInfo samples_per_pixel {}",
+                    decoded.samples_per_pixel, info.samples_per_pixel
+                )));
+            }
+            if decoded.precision <= 8 {
+                if bps == 1 {
+                    Ok(decoded.pixels)
+                } else {
+                    Ok(decoded
+                        .pixels
+                        .into_iter()
+                        .flat_map(|b| u16::from(b).to_le_bytes())
+                        .collect())
+                }
+            } else if bps == 2 {
+                Ok(decoded.pixels)
+            } else {
+                Err(CodecError::BadFrame(format!(
+                    "{}-bit JPEG-LS requires 16-bit FrameInfo",
+                    decoded.precision
+                )))
             }
         }
         SourceCodec::Htj2k => {
@@ -312,6 +355,11 @@ pub fn transcode_frame(
     match dst {
         TargetCodec::ExplicitVrLe => Ok(le_bytes),
         TargetCodec::Rle => encode_rle(&le_bytes, &le_info),
+        TargetCodec::JpegLsLossless => encode_jpegls(&le_bytes, &le_info, 0),
+        TargetCodec::JpegLsNearLossless => {
+            let near = ((100u16.saturating_sub(u16::from(quality.clamp(1, 100)))) / 10).max(1);
+            encode_jpegls(&le_bytes, &le_info, near)
+        }
         TargetCodec::Htj2kLossless => {
             let s = samples(&le_bytes, &le_info)?;
             Ok(encode(&s, &le_info)?.codestream)
@@ -373,6 +421,8 @@ mod tests {
         let gray16 = make_info(32, 32, 16, 12, 1, false, EXPLICIT_VR_LE);
         assert!(can_transcode(&gray16, EXPLICIT_VR_LE));
         assert!(can_transcode(&gray16, RLE_LOSSLESS));
+        assert!(can_transcode(&gray16, JPEGLS_LOSSLESS));
+        assert!(can_transcode(&gray16, JPEGLS_NEAR_LOSSLESS));
         assert!(can_transcode(&gray16, HTJ2K_RPCL));
         assert!(can_transcode(&gray16, HTJ2K_LOSSY));
         assert!(can_transcode(&gray16, JPEG_BASELINE));
@@ -381,6 +431,8 @@ mod tests {
         let rgb8 = make_info(32, 32, 8, 8, 3, false, EXPLICIT_VR_LE);
         assert!(can_transcode(&rgb8, EXPLICIT_VR_LE));
         assert!(can_transcode(&rgb8, RLE_LOSSLESS));
+        assert!(can_transcode(&rgb8, JPEGLS_LOSSLESS));
+        assert!(can_transcode(&rgb8, JPEGLS_NEAR_LOSSLESS));
         assert!(can_transcode(&rgb8, JPEG_BASELINE));
         assert!(!can_transcode(&rgb8, HTJ2K_RPCL));
         assert!(!can_transcode(&rgb8, HTJ2K_LOSSY));
@@ -436,5 +488,38 @@ mod tests {
         let rle_info = make_info(16, 16, 8, 8, 3, false, RLE_LOSSLESS);
         let native = transcode_frame(&rle, &rle_info, EXPLICIT_VR_LE, 95).unwrap();
         assert_eq!(native.len(), rgb.len());
+    }
+
+    #[test]
+    fn transcode_jpegls_lossless_and_near_lossless_roundtrips() {
+        // 16-bit BE -> JPEG-LS Lossless -> LE
+        let be_info = make_info(16, 16, 16, 12, 1, false, EXPLICIT_VR_BE);
+        let vals: Vec<u16> = (0..16 * 16).map(|i| ((i * 19) % 4096) as u16).collect();
+        let be_bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_be_bytes()).collect();
+        let le_bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+
+        let jpls_ll = transcode_frame(&be_bytes, &be_info, JPEGLS_LOSSLESS, 100).unwrap();
+        let jpls_ll_info = make_info(16, 16, 16, 12, 1, false, JPEGLS_LOSSLESS);
+        let back_ll = transcode_frame(&jpls_ll, &jpls_ll_info, EXPLICIT_VR_LE, 100).unwrap();
+        assert_eq!(back_ll, le_bytes);
+
+        // 8-bit RGB -> JPEG-LS Lossless -> RLE -> JPEG-LS Near-Lossless -> LE (bounded error)
+        let rgb_info = make_info(16, 16, 8, 8, 3, false, EXPLICIT_VR_LE);
+        let rgb: Vec<u8> = (0..16 * 16)
+            .flat_map(|i| [(i * 7 % 256) as u8, 120u8, (255 - i * 3 % 256) as u8])
+            .collect();
+        let rgb_jpls = transcode_frame(&rgb, &rgb_info, JPEGLS_LOSSLESS, 100).unwrap();
+        let rgb_jpls_info = make_info(16, 16, 8, 8, 3, false, JPEGLS_LOSSLESS);
+        let rgb_back = transcode_frame(&rgb_jpls, &rgb_jpls_info, EXPLICIT_VR_LE, 100).unwrap();
+        assert_eq!(rgb_back, rgb);
+
+        let quality = 70u8; // near = ((100 - 70) / 10).max(1) = 3
+        let rgb_nl = transcode_frame(&rgb, &rgb_info, JPEGLS_NEAR_LOSSLESS, quality).unwrap();
+        let rgb_nl_info = make_info(16, 16, 8, 8, 3, false, JPEGLS_NEAR_LOSSLESS);
+        let rgb_nl_back =
+            transcode_frame(&rgb_nl, &rgb_nl_info, EXPLICIT_VR_LE, quality).unwrap();
+        for (&a, &b) in rgb.iter().zip(&rgb_nl_back) {
+            assert!(a.abs_diff(b) <= 3);
+        }
     }
 }

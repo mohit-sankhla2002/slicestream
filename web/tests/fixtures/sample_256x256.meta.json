@@ -1,0 +1,15 @@
+{
+  "width": 256,
+  "height": 256,
+  "levels": 2,
+  "ends": [5965, 6163, 6463],
+  "previewWidth": 128,
+  "previewHeight": 128,
+  "slope": 1.0,
+  "intercept": 0.0,
+  "windowCenter": 2048.0,
+  "windowWidth": 4096.0,
+  "fullTopLeft": 0,
+  "fullBottomRight": 4080,
+  "previewTopLeft": 0
+}

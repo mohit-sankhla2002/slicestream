@@ -15,6 +15,9 @@ const HTJ2K_LOSSLESS: &str = "1.2.840.10008.1.2.4.201";
 const RLE: &str = "1.2.840.10008.1.2.5";
 const JPEG_BASELINE: &str = "1.2.840.10008.1.2.4.50";
 const HTJ2K_LOSSY: &str = "1.2.840.10008.1.2.4.203";
+const JLS: &str = "image/jls";
+const JPEGLS_LOSSLESS: &str = "1.2.840.10008.1.2.4.80";
+const JPEGLS_NEAR_LOSSLESS: &str = "1.2.840.10008.1.2.4.81";
 
 /// One entry of an `Accept` header.
 #[derive(Debug, Clone, PartialEq)]
@@ -294,6 +297,10 @@ pub struct FrameSource<'a> {
     pub can_transcode_jpeg: bool,
     /// Can transcode frames on-demand to HTJ2K Lossy (`1.2.840.10008.1.2.4.203`).
     pub can_transcode_htj2k_lossy: bool,
+    /// Can transcode frames on-demand to JPEG-LS Lossless (`1.2.840.10008.1.2.4.80`).
+    pub can_transcode_jpegls_lossless: bool,
+    /// Can transcode frames on-demand to JPEG-LS Near-Lossless (`1.2.840.10008.1.2.4.81`).
+    pub can_transcode_jpegls_near_lossless: bool,
     /// Can decode encapsulated frames on-demand to native little-endian (`1.2.840.10008.1.2.1`).
     pub can_decode_to_native: bool,
 }
@@ -310,6 +317,8 @@ impl<'a> FrameSource<'a> {
             can_transcode_rle: false,
             can_transcode_jpeg: false,
             can_transcode_htj2k_lossy: false,
+            can_transcode_jpegls_lossless: false,
+            can_transcode_jpegls_near_lossless: false,
             can_decode_to_native: false,
         }
     }
@@ -435,6 +444,20 @@ fn transcode_plan(
         JPHC if ts == Some(HTJ2K_LOSSY) && src.can_transcode_htj2k_lossy => {
             Some((HTJ2K_LOSSY, format!("{JPHC}; transfer-syntax={HTJ2K_LOSSY}")))
         }
+        JLS if (wildcard_ts || ts == Some(JPEGLS_LOSSLESS))
+            && src.can_transcode_jpegls_lossless =>
+        {
+            Some((
+                JPEGLS_LOSSLESS,
+                format!("{JLS}; transfer-syntax={JPEGLS_LOSSLESS}"),
+            ))
+        }
+        JLS if ts == Some(JPEGLS_NEAR_LOSSLESS) && src.can_transcode_jpegls_near_lossless => {
+            Some((
+                JPEGLS_NEAR_LOSSLESS,
+                format!("{JLS}; transfer-syntax={JPEGLS_NEAR_LOSSLESS}"),
+            ))
+        }
         OCTET if ts == Some(RLE) && src.can_transcode_rle => {
             Some((RLE, format!("{OCTET}; transfer-syntax={RLE}")))
         }
@@ -446,6 +469,16 @@ fn transcode_plan(
             HTJ2K_LOSSY,
             format!("{OCTET}; transfer-syntax={HTJ2K_LOSSY}"),
         )),
+        OCTET if ts == Some(JPEGLS_LOSSLESS) && src.can_transcode_jpegls_lossless => Some((
+            JPEGLS_LOSSLESS,
+            format!("{OCTET}; transfer-syntax={JPEGLS_LOSSLESS}"),
+        )),
+        OCTET if ts == Some(JPEGLS_NEAR_LOSSLESS) && src.can_transcode_jpegls_near_lossless => {
+            Some((
+                JPEGLS_NEAR_LOSSLESS,
+                format!("{OCTET}; transfer-syntax={JPEGLS_NEAR_LOSSLESS}"),
+            ))
+        }
         OCTET
             if (wildcard_ts || ts == Some(LE_EXPLICIT))
                 && src.encapsulated
@@ -470,6 +503,20 @@ fn transcode_plan(
                 Some((
                     JPEG_BASELINE,
                     format!("{mt}; transfer-syntax={JPEG_BASELINE}"),
+                ))
+            }
+            Some(JPEGLS_LOSSLESS) if src.can_transcode_jpegls_lossless => {
+                let mt = wildcard_media(JLS);
+                Some((
+                    JPEGLS_LOSSLESS,
+                    format!("{mt}; transfer-syntax={JPEGLS_LOSSLESS}"),
+                ))
+            }
+            Some(JPEGLS_NEAR_LOSSLESS) if src.can_transcode_jpegls_near_lossless => {
+                let mt = wildcard_media(JLS);
+                Some((
+                    JPEGLS_NEAR_LOSSLESS,
+                    format!("{mt}; transfer-syntax={JPEGLS_NEAR_LOSSLESS}"),
                 ))
             }
             Some(LE_EXPLICIT)
@@ -1162,5 +1209,240 @@ mod tests {
         .unwrap();
         assert!(!p.use_copy);
         assert_eq!(p.transcode_to, Some(HTJ2K_LOSSY));
+    }
+
+    #[test]
+    fn transcode_jpegls_lossless_and_near_lossless() {
+        // When flags are false (the default), JPEG-LS transcoding is 406.
+        let native_off = FrameSource::new(LE, false, 16);
+        assert!(!native_off.can_transcode_jpegls_lossless);
+        assert!(!native_off.can_transcode_jpegls_near_lossless);
+        for h in [
+            "image/jls".to_owned(),
+            "multipart/related; type=image/jls".to_owned(),
+            format!("image/jls; transfer-syntax={JPEGLS_LOSSLESS}"),
+            format!("image/jls; transfer-syntax={JPEGLS_NEAR_LOSSLESS}"),
+            format!("application/octet-stream; transfer-syntax={JPEGLS_LOSSLESS}"),
+            format!("application/octet-stream; transfer-syntax={JPEGLS_NEAR_LOSSLESS}"),
+            format!("*/*; transfer-syntax={JPEGLS_LOSSLESS}"),
+            format!("*/*; transfer-syntax={JPEGLS_NEAR_LOSSLESS}"),
+        ] {
+            assert!(frames(&h, &native_off, 1).is_err(), "{h}");
+        }
+
+        // JPEG-LS Lossless enabled only.
+        let mut lossless_only = FrameSource::new(LE, false, 16);
+        lossless_only.can_transcode_jpegls_lossless = true;
+
+        for h in [
+            "image/jls".to_owned(),
+            "image/jls; transfer-syntax=*".to_owned(),
+            format!("image/jls; transfer-syntax={JPEGLS_LOSSLESS}"),
+        ] {
+            let p = frames(&h, &lossless_only, 1).unwrap();
+            assert!(p.single_part && !p.use_copy && !p.byte_swap, "{h}");
+            assert_eq!(p.transcode_to, Some(JPEGLS_LOSSLESS), "{h}");
+            assert_eq!(
+                p.part_content_type,
+                format!("image/jls; transfer-syntax={JPEGLS_LOSSLESS}"),
+                "{h}"
+            );
+        }
+
+        let p = frames("multipart/related; type=\"image/jls\"", &lossless_only, 2).unwrap();
+        assert!(!p.single_part && !p.use_copy);
+        assert_eq!(p.transcode_to, Some(JPEGLS_LOSSLESS));
+        assert_eq!(
+            p.part_content_type,
+            format!("image/jls; transfer-syntax={JPEGLS_LOSSLESS}")
+        );
+
+        let p = frames(
+            &format!("application/octet-stream; transfer-syntax={JPEGLS_LOSSLESS}"),
+            &lossless_only,
+            1,
+        )
+        .unwrap();
+        assert!(p.single_part);
+        assert_eq!(p.transcode_to, Some(JPEGLS_LOSSLESS));
+        assert_eq!(
+            p.part_content_type,
+            format!("{OCTET}; transfer-syntax={JPEGLS_LOSSLESS}")
+        );
+
+        let p = frames(
+            &format!("*/*; transfer-syntax={JPEGLS_LOSSLESS}"),
+            &lossless_only,
+            2,
+        )
+        .unwrap();
+        assert!(!p.single_part);
+        assert_eq!(p.transcode_to, Some(JPEGLS_LOSSLESS));
+        assert_eq!(
+            p.part_content_type,
+            format!("image/jls; transfer-syntax={JPEGLS_LOSSLESS}")
+        );
+
+        let p = frames(
+            &format!("application/*; transfer-syntax={JPEGLS_LOSSLESS}"),
+            &lossless_only,
+            2,
+        )
+        .unwrap();
+        assert_eq!(p.transcode_to, Some(JPEGLS_LOSSLESS));
+        assert_eq!(
+            p.part_content_type,
+            format!("{OCTET}; transfer-syntax={JPEGLS_LOSSLESS}")
+        );
+
+        // Near-lossless is still 406 when only lossless is enabled.
+        assert!(
+            frames(
+                &format!("image/jls; transfer-syntax={JPEGLS_NEAR_LOSSLESS}"),
+                &lossless_only,
+                1
+            )
+            .is_err()
+        );
+        assert!(
+            frames(
+                &format!("application/octet-stream; transfer-syntax={JPEGLS_NEAR_LOSSLESS}"),
+                &lossless_only,
+                1
+            )
+            .is_err()
+        );
+
+        // JPEG-LS Near-Lossless enabled only: requires explicit .81 transfer syntax.
+        let mut near_only = FrameSource::new(LE, false, 16);
+        near_only.can_transcode_jpegls_near_lossless = true;
+
+        assert!(frames("image/jls", &near_only, 1).is_err());
+        assert!(frames("image/jls; transfer-syntax=*", &near_only, 1).is_err());
+
+        let p = frames(
+            &format!("image/jls; transfer-syntax={JPEGLS_NEAR_LOSSLESS}"),
+            &near_only,
+            1,
+        )
+        .unwrap();
+        assert!(p.single_part && !p.use_copy);
+        assert_eq!(p.transcode_to, Some(JPEGLS_NEAR_LOSSLESS));
+        assert_eq!(
+            p.part_content_type,
+            format!("image/jls; transfer-syntax={JPEGLS_NEAR_LOSSLESS}")
+        );
+
+        let p = frames(
+            &format!("multipart/related; type=image/jls; transfer-syntax={JPEGLS_NEAR_LOSSLESS}"),
+            &near_only,
+            3,
+        )
+        .unwrap();
+        assert!(!p.single_part);
+        assert_eq!(p.transcode_to, Some(JPEGLS_NEAR_LOSSLESS));
+        assert_eq!(
+            p.part_content_type,
+            format!("image/jls; transfer-syntax={JPEGLS_NEAR_LOSSLESS}")
+        );
+
+        let p = frames(
+            &format!("application/octet-stream; transfer-syntax={JPEGLS_NEAR_LOSSLESS}"),
+            &near_only,
+            1,
+        )
+        .unwrap();
+        assert_eq!(p.transcode_to, Some(JPEGLS_NEAR_LOSSLESS));
+        assert_eq!(
+            p.part_content_type,
+            format!("{OCTET}; transfer-syntax={JPEGLS_NEAR_LOSSLESS}")
+        );
+
+        let p = frames(
+            &format!("*/*; transfer-syntax={JPEGLS_NEAR_LOSSLESS}"),
+            &near_only,
+            2,
+        )
+        .unwrap();
+        assert_eq!(p.transcode_to, Some(JPEGLS_NEAR_LOSSLESS));
+        assert_eq!(
+            p.part_content_type,
+            format!("image/jls; transfer-syntax={JPEGLS_NEAR_LOSSLESS}")
+        );
+
+        let p = frames(
+            &format!("application/*; transfer-syntax={JPEGLS_NEAR_LOSSLESS}"),
+            &near_only,
+            2,
+        )
+        .unwrap();
+        assert_eq!(p.transcode_to, Some(JPEGLS_NEAR_LOSSLESS));
+        assert_eq!(
+            p.part_content_type,
+            format!("{OCTET}; transfer-syntax={JPEGLS_NEAR_LOSSLESS}")
+        );
+
+        // Stored matching syntax takes priority over transcoding.
+        let mut stored_lossless = FrameSource::new(JPEGLS_LOSSLESS, true, 16);
+        stored_lossless.can_transcode_jpegls_lossless = true;
+        stored_lossless.can_transcode_jpegls_near_lossless = true;
+        let p = frames("image/jls", &stored_lossless, 1).unwrap();
+        assert_eq!(p.transcode_to, None);
+        assert_eq!(
+            p.part_content_type,
+            format!("image/jls; transfer-syntax={JPEGLS_LOSSLESS}")
+        );
+        let p = frames(
+            &format!("application/octet-stream; transfer-syntax={JPEGLS_LOSSLESS}"),
+            &stored_lossless,
+            1,
+        )
+        .unwrap();
+        assert_eq!(p.transcode_to, None);
+        // Stored .80 can still transcode to .81 when requested explicitly.
+        let p = frames(
+            &format!("image/jls; transfer-syntax={JPEGLS_NEAR_LOSSLESS}"),
+            &stored_lossless,
+            1,
+        )
+        .unwrap();
+        assert_eq!(p.transcode_to, Some(JPEGLS_NEAR_LOSSLESS));
+
+        let mut stored_near = FrameSource::new(JPEGLS_NEAR_LOSSLESS, true, 16);
+        stored_near.can_transcode_jpegls_lossless = true;
+        stored_near.can_transcode_jpegls_near_lossless = true;
+        let p = frames("image/jls", &stored_near, 1).unwrap();
+        assert_eq!(p.transcode_to, None);
+        assert_eq!(
+            p.part_content_type,
+            format!("image/jls; transfer-syntax={JPEGLS_NEAR_LOSSLESS}")
+        );
+        // Stored .81 can still transcode to .80 when requested explicitly.
+        let p = frames(
+            &format!("image/jls; transfer-syntax={JPEGLS_LOSSLESS}"),
+            &stored_near,
+            1,
+        )
+        .unwrap();
+        assert_eq!(p.transcode_to, Some(JPEGLS_LOSSLESS));
+
+        // HTJ2K copy priority preserved for wildcard / image/jphc.
+        let mut with_copy = copyable(true);
+        with_copy.can_transcode_jpegls_lossless = true;
+        with_copy.can_transcode_jpegls_near_lossless = true;
+        let p = frames("*/*", &with_copy, 1).unwrap();
+        assert!(p.use_copy);
+        assert_eq!(p.transcode_to, None);
+        let p = frames("image/jls", &with_copy, 1).unwrap();
+        assert!(!p.use_copy);
+        assert_eq!(p.transcode_to, Some(JPEGLS_LOSSLESS));
+        let p = frames(
+            &format!("*/*; transfer-syntax={JPEGLS_NEAR_LOSSLESS}"),
+            &with_copy,
+            1,
+        )
+        .unwrap();
+        assert!(!p.use_copy);
+        assert_eq!(p.transcode_to, Some(JPEGLS_NEAR_LOSSLESS));
     }
 }

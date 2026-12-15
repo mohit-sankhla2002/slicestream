@@ -50,8 +50,9 @@ custom protocol only helps if clients can adopt it in a few lines of code.
 
 Trade-offs: the Rust medical-imaging ecosystem is younger than DCMTK or pydicom.
 HTJ2K runs in pure Rust via vendored `openjph-core` (on both server and WASM,
-with no C/C++ toolchain required), alongside RLE Lossless and JPEG Baseline,
-while some codecs such as JPEG-LS and JPEG 2000 Part 1 remain unimplemented.
+with no C/C++ toolchain required), alongside pure-Rust JPEG-LS (Lossless and
+Near-Lossless), RLE Lossless, and JPEG Baseline, while some codecs such as
+JPEG 2000 Part 1 and JPEG XL remain unimplemented.
 
 ## What works today
 
@@ -71,11 +72,15 @@ while some codecs such as JPEG-LS and JPEG 2000 Part 1 remain unimplemented.
   (including `image/jpeg`, `image/png`, and on-demand frame transcoding),
   the `multipart/related` writer, `Range` parsing and URL helpers.
 - `slicestream-codec`: lossless and lossy HTJ2K (`openjph-core`, with
-  sample-by-sample verification of lossless RPCL copies), DICOM RLE Lossless,
-  JPEG Baseline, on-demand frame transcoding (`Explicit VR Little Endian`,
-  `RLE Lossless`, `JPEG Baseline`, `HTJ2K Lossless RPCL`, `HTJ2K Lossy`), and
-  `/rendered` / `/thumbnail` rasterization (`PNG` and `JPEG` with Modality/VOI
-  windowing and viewport scaling/cropping).
+  sample-by-sample verification of lossless RPCL copies and native
+  skipped-resolution IDWT decoding), JPEG-LS Lossless
+  (`1.2.840.10008.1.2.4.80`) and Near-Lossless (`1.2.840.10008.1.2.4.81`,
+  `8-bit`/`16-bit` gray and `8-bit` RGB), DICOM RLE Lossless, JPEG Baseline,
+  on-demand frame transcoding (`Explicit VR Little Endian`, `RLE Lossless`,
+  `JPEG Baseline`, `JPEG-LS Lossless`, `JPEG-LS Near-Lossless`,
+  `HTJ2K Lossless RPCL`, `HTJ2K Lossy`), and `/rendered` / `/thumbnail`
+  rasterization (`PNG` and `JPEG` with Modality/VOI windowing and viewport
+  scaling/cropping).
 - `slicestream-wasm`: standalone `wasm32` HTJ2K decoder and DICOM grayscale
   windowing kernel (`openjph-core`), compiled to `web/lib/htj2k_decoder.wasm`
   for progressive in-browser rendering.
@@ -187,7 +192,7 @@ Every setting has a default. To change them, copy
 | GET | `/dicom-web/studies/{study}/metadata` | WADO-RS: DICOM JSON of every instance of the study |
 | GET | `/dicom-web/studies/{study}/series/{series}/metadata` | WADO-RS: DICOM JSON of every instance of the series |
 | GET | `/dicom-web/studies/{study}/series/{series}/instances/{instance}/metadata` | WADO-RS: DICOM JSON of one instance |
-| GET | `/dicom-web/studies/{study}/series/{series}/instances/{instance}/frames/{list}` | WADO-RS: frames (e.g. `frames/1,3`), as stored, from HTJ2K copy, or transcoded on demand (`Explicit VR LE`, `RLE`, `JPEG Baseline`, `HTJ2K Lossless/Lossy`) |
+| GET | `/dicom-web/studies/{study}/series/{series}/instances/{instance}/frames/{list}` | WADO-RS: frames (e.g. `frames/1,3`), as stored, from HTJ2K copy, or transcoded on demand (`Explicit VR LE`, `RLE`, `JPEG Baseline`, `JPEG-LS Lossless/Near-Lossless`, `HTJ2K Lossless/Lossy`) |
 | GET | `/dicom-web/studies/{study}/series/{series}/instances/{instance}/bulk/{path}` | WADO-RS: one bulk data value (the `BulkDataURI`s in the metadata) |
 | GET | `/dicom-web/studies/{study}/rendered` | WADO-RS: rendered representative image (`image/jpeg` or `image/png`) |
 | GET | `/dicom-web/studies/{study}/series/{series}/rendered` | WADO-RS: rendered representative image of the series |
@@ -483,7 +488,7 @@ crates/slicestream-core     transport-agnostic library (index, frames, scheduler
 crates/slicestream-store    ingest pipeline, blob store, SQLite index and instance scan
 crates/slicestream-dicomweb QIDO-RS/WADO-RS query parsing, Accept negotiation, multipart writer
 crates/slicestream-archive  archive walking (ZIP/7z/RAR/tar/gzip), NIfTI header parsing
-crates/slicestream-codec    HTJ2K (lossless/lossy, openjph-core), RLE, JPEG Baseline, transcoding, PNG/JPEG rendering
+crates/slicestream-codec    HTJ2K (lossless/lossy, openjph-core), JPEG-LS (.80/.81), RLE, JPEG Baseline, transcoding, PNG/JPEG rendering
 crates/slicestream-wasm     in-browser WASM HTJ2K decoder and grayscale windowing (openjph-core)
 crates/slicestream-dimse    DIMSE C-ECHO / C-STORE / C-FIND / C-MOVE / C-GET SCP
 crates/slicestream-server   reference HTTP + WebSocket server (axum/tokio)

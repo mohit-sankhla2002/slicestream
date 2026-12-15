@@ -55,3 +55,36 @@ Upstream: proposed as https://github.com/knopkem/openjph-rs/pull/3 (fixes
 https://github.com/knopkem/openjph-rs/issues/2, the same bug reported
 independently). OpenJPH's C++ is not affected. Drop this patch once a
 release carries the fix.
+
+## 3. Native skipped-resolution IDWT and truncated RPCL prefix support
+
+What: `Codestream::restrict_input_resolution(skip, skip)` now natively parses
+only the kept resolution packets, decodes only the kept resolutions' code-blocks,
+and runs the inverse DWT (`TileComp::perform_idwt_skip`) up to
+`num_decomps - skip` on both full codestreams and truncated RPCL prefixes.
+
+Why: upstream `openjph-core` updated `ParamSiz::get_recon_width`/`height` and
+`Tile::num_lines`, while `Tile::read_tile_data` still allocated the full `Psot`
+buffer (leaving trailing zero bytes on truncated prefixes), parsed every packet,
+decoded every code-block, and ran full-resolution `TileComp::perform_idwt`.
+Calling `restrict_input_resolution` after `read_headers()` also left the
+already-built `Tile`s with `skipped_res_for_recon = 0`.
+
+How:
+- `CodestreamLocal::restrict_input_resolution` (`src/codestream/local.rs`)
+  propagates `skipped_for_recon` to already-built `Tile`s and updates
+  `recon_comp_size`; multi-tile `CodestreamLocal::pull` uses `recon_comp_size`
+  and the target resolution's tile origin when `skipped_res_for_recon > 0`.
+- `Tile::read_tile_data` (`src/codestream/tile.rs`) truncates `tile_data` to
+  `read_so_far`, stops single-layer `parse_all_packets` at `r >= target_res`,
+  decodes code-blocks only for `tc.resolutions.iter_mut().take(keep_res)`, and
+  calls `tc.perform_idwt_skip(self.skipped_res_for_recon)`.
+- `TileComp::perform_idwt_skip` (`src/codestream/tile_comp.rs`) handles
+  `target_decomps == 0` directly from `resolutions[0].subbands[0]` (both
+  reversible and irreversible), calls `synthesize_resolution_reversible` up to
+  `target_decomps` for reversible 5/3, and runs the 9/7 inverse DWT loop only
+  for resolutions `1..=target_decomps` for irreversible 9/7.
+
+Also: reduced-resolution tests in `tests/resolution_ends.rs`.
+
+Upstream: to be proposed.

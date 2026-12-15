@@ -18,8 +18,8 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::Response;
 use futures_util::{Stream, stream};
 use slicestream_codec::{
-    CodecError, EXPLICIT_VR_LE, HTJ2K_LOSSY, JPEG_BASELINE, RLE_LOSSLESS, can_transcode,
-    eligibility, transcode_frame,
+    CodecError, EXPLICIT_VR_LE, HTJ2K_LOSSY, JPEG_BASELINE, JPEGLS_LOSSLESS,
+    JPEGLS_NEAR_LOSSLESS, RLE_LOSSLESS, can_transcode, eligibility, transcode_frame,
 };
 use slicestream_core::frame::{read_frame_bytes, swap_to_little_endian};
 use slicestream_core::{Error as FrameError, FrameInfo};
@@ -173,6 +173,8 @@ pub(super) async fn respond(
         can_transcode_rle: listed && can_transcode(info, RLE_LOSSLESS),
         can_transcode_jpeg: listed && can_transcode(info, JPEG_BASELINE),
         can_transcode_htj2k_lossy: listed && can_transcode(info, HTJ2K_LOSSY),
+        can_transcode_jpegls_lossless: listed && can_transcode(info, JPEGLS_LOSSLESS),
+        can_transcode_jpegls_near_lossless: listed && can_transcode(info, JPEGLS_NEAR_LOSSLESS),
         can_decode_to_native: listed && encapsulated && can_transcode(info, EXPLICIT_VR_LE),
     };
     let accept = accept_ranges(headers);

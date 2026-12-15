@@ -10,6 +10,7 @@ use slicestream_core::FrameInfo;
 use crate::CodecError;
 use crate::encode::decode_htj2k_planes;
 use crate::jpeg::{DecodedJpegRaw, decode_jpeg_raw, encode_jpeg_8bit};
+use crate::jpegls::{JPEGLS_LOSSLESS, JPEGLS_NEAR_LOSSLESS, decode_jpegls};
 use crate::rle::{RLE_LOSSLESS, decode_rle};
 use crate::samples::{MAX_PIXELS, samples};
 
@@ -220,6 +221,17 @@ fn decode_frame_pixels(frame_bytes: &[u8], info: &FrameInfo) -> Result<DecodedPi
             let native_le = decode_rle(frame_bytes, info)?;
             let le_info = effective_gray_info(info, "1.2.840.10008.1.2.1");
             decode_native_pixels(&native_le, &le_info)
+        }
+        JPEGLS_LOSSLESS | JPEGLS_NEAR_LOSSLESS => {
+            let decoded = decode_jpegls(frame_bytes)?;
+            let mut le_info = info.clone();
+            le_info.transfer_syntax = "1.2.840.10008.1.2.1".to_string();
+            le_info.rows = decoded.height;
+            le_info.columns = decoded.width;
+            le_info.samples_per_pixel = decoded.samples_per_pixel;
+            le_info.bits_allocated = if decoded.precision > 8 { 16 } else { 8 };
+            le_info.bits_stored = u16::from(decoded.precision);
+            decode_native_pixels(&decoded.pixels, &le_info)
         }
         "1.2.840.10008.1.2.4.50"
         | "1.2.840.10008.1.2.4.51"
@@ -465,7 +477,7 @@ fn apply_viewport(
     Ok((out_w, out_h, out))
 }
 
-/// Render a DICOM frame (native, RLE, JPEG, or HTJ2K) to PNG or JPEG.
+/// Render a DICOM frame (native, RLE, JPEG, JPEG-LS, or HTJ2K) to PNG or JPEG.
 pub fn render_frame(
     frame_bytes: &[u8],
     info: &FrameInfo,
@@ -726,5 +738,25 @@ mod tests {
         let (hw, hh, _, hpix) = decode_test_png(&htj_png);
         assert_eq!((hw, hh), (16, 16));
         assert_eq!(hpix, pixels);
+
+        // JPEG-LS Lossless -> PNG
+        let jpls = crate::jpegls::encode_jpegls(&pixels, &native_info, 0).unwrap();
+        let jpls_info = gray_info(16, 16, 8, JPEGLS_LOSSLESS);
+        let jpls_png = render_frame(
+            &jpls,
+            &jpls_info,
+            &RenderOptions {
+                format: RenderedFormat::Png,
+                window: Some(WindowOverride {
+                    center: 127.5,
+                    width: 255.0,
+                }),
+                ..jpeg_opts
+            },
+        )
+        .unwrap();
+        let (jw, jh, _, jpix) = decode_test_png(&jpls_png);
+        assert_eq!((jw, jh), (16, 16));
+        assert_eq!(jpix, pixels);
     }
 }

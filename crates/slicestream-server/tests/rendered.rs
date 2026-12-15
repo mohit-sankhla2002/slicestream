@@ -11,15 +11,16 @@ use dicom_dictionary_std::{tags, uids};
 use dicom_object::InMemDicomObject;
 use flate2::read::ZlibDecoder;
 use slicestream_codec::{
-    EXPLICIT_VR_LE, HTJ2K_LOSSY, HTJ2K_RPCL, JPEG_BASELINE, RLE_LOSSLESS, decode_jpeg,
-    decode_resolution, decode_rle, encode, encode_jpeg_8bit, encode_rle,
+    EXPLICIT_VR_LE, HTJ2K_LOSSY, HTJ2K_RPCL, JPEG_BASELINE, JPEGLS_LOSSLESS,
+    JPEGLS_NEAR_LOSSLESS, RLE_LOSSLESS, decode_jpeg, decode_jpegls, decode_resolution, decode_rle,
+    encode, encode_jpeg_8bit, encode_jpegls, encode_rle,
 };
 use slicestream_core::FrameInfo;
 use support::*;
 
 const EXPLICIT_LE: &str = EXPLICIT_VR_LE;
 const EXPLICIT_BE: &str = "1.2.840.10008.1.2.2";
-const JPEG_LS: &str = "1.2.840.10008.1.2.4.80";
+const JPEG_2000: &str = "1.2.840.10008.1.2.4.90";
 
 fn study_rendered_path(study: &str) -> String {
     format!("/dicom-web/studies/{study}/rendered")
@@ -356,9 +357,14 @@ async fn rendered_query_params_and_error_status_codes() {
         DataElement::new(tags::MODALITY, VR::CS, PrimitiveValue::from("SR")),
     ]);
 
-    // Also store an instance with unsupported transfer syntax (JPEG-LS).
+    // Also store an instance with unsupported transfer syntax (JPEG 2000).
     let unsup_sop = image_sop(2);
-    let unsup_dcm = encapsulated_image(&unsup_sop, &[vec![vec![0xFF, 0xD8, 0x00, 0x00]]], true, JPEG_LS);
+    let unsup_dcm = encapsulated_image(
+        &unsup_sop,
+        &[vec![vec![0xFF, 0xD8, 0x00, 0x00]]],
+        true,
+        JPEG_2000,
+    );
 
     srv.stow(&[part10(obj, EXPLICIT_LE), part10(sr, EXPLICIT_LE), unsup_dcm])
         .await;
@@ -538,15 +544,34 @@ async fn rendered_from_native_be_rle_jpeg_and_htj2k_sources() {
     let htj_encoded = encode(&samples_i32, &rle_info).unwrap();
     let obj_htj = build_gray_obj(&sop_htj, 4, 1, rows, cols, 16);
 
+    // 5. JPEG-LS Lossless (.80) 16-bit
+    let sop_jpls_ll = image_sop(5);
+    let jpls_ll_bytes = encode_jpegls(&gray16_le, &rle_info, 0).unwrap();
+    let obj_jpls_ll = build_gray_obj(&sop_jpls_ll, 5, 1, rows, cols, 16);
+
+    // 6. JPEG-LS Near-Lossless (.81) 16-bit
+    let sop_jpls_nl = image_sop(6);
+    let jpls_nl_bytes = encode_jpegls(&gray16_le, &rle_info, 2).unwrap();
+    let obj_jpls_nl = build_gray_obj(&sop_jpls_nl, 6, 1, rows, cols, 16);
+
     srv.stow(&[
         part10(obj_be, EXPLICIT_BE),
         encapsulated_part10(obj_rle, vec![rle_bytes], RLE_LOSSLESS),
         encapsulated_part10(obj_jpg, vec![jpg_bytes], JPEG_BASELINE),
         encapsulated_part10(obj_htj, vec![htj_encoded.codestream], HTJ2K_RPCL),
+        encapsulated_part10(obj_jpls_ll, vec![jpls_ll_bytes], JPEGLS_LOSSLESS),
+        encapsulated_part10(obj_jpls_nl, vec![jpls_nl_bytes], JPEGLS_NEAR_LOSSLESS),
     ])
     .await;
 
-    for sop in [&sop_be, &sop_rle, &sop_jpg, &sop_htj] {
+    for sop in [
+        &sop_be,
+        &sop_rle,
+        &sop_jpg,
+        &sop_htj,
+        &sop_jpls_ll,
+        &sop_jpls_nl,
+    ] {
         let url = instance_rendered_path(IMAGE_STUDY, IMAGE_SERIES, sop);
         let r_jpg = srv.get(&url, &[("Accept", "image/jpeg")]).await;
         assert_eq!(r_jpg.status, 200, "{sop} jpeg: {}", r_jpg.text());
@@ -560,7 +585,23 @@ async fn rendered_from_native_be_rle_jpeg_and_htj2k_sources() {
         assert_eq!((pw, ph), (u32::from(cols), u32::from(rows)));
     }
 
-    // Verify BE bytes were decoded identically to LE before rendering.
+    // Verify /thumbnail for JPEG-LS Lossless and Near-Lossless instances.
+    for sop in [&sop_jpls_ll, &sop_jpls_nl] {
+        let thumb_url = instance_thumbnail_path(IMAGE_STUDY, IMAGE_SERIES, sop);
+        let t_jpg = srv.get(&thumb_url, &[]).await;
+        assert_eq!(t_jpg.status, 200, "{sop} thumb jpeg: {}", t_jpg.text());
+        assert_eq!(t_jpg.header("content-type"), Some("image/jpeg"));
+        assert_is_jpeg(&t_jpg.body);
+        let dec = decode_jpeg(&t_jpg.body).unwrap();
+        assert_eq!((dec.width, dec.height), (128, 128));
+
+        let t_png = srv.get(&thumb_url, &[("Accept", "image/png")]).await;
+        assert_eq!(t_png.status, 200, "{sop} thumb png: {}", t_png.text());
+        let (pw, ph, _, _) = decode_png_ihdr_and_pixels(&t_png.body);
+        assert_eq!((pw, ph), (128, 128));
+    }
+
+    // Verify BE and JPEG-LS Lossless bytes were decoded identically to LE before rendering.
     assert_ne!(gray16_be, gray16_le);
     let png_be = srv
         .get(
@@ -580,7 +621,17 @@ async fn rendered_from_native_be_rle_jpeg_and_htj2k_sources() {
             &[("Accept", "image/png")],
         )
         .await;
+    let png_jpls_ll = srv
+        .get(
+            &format!(
+                "{}?window=300,300",
+                instance_rendered_path(IMAGE_STUDY, IMAGE_SERIES, &sop_jpls_ll)
+            ),
+            &[("Accept", "image/png")],
+        )
+        .await;
     assert_eq!(png_be.body, png_rle.body);
+    assert_eq!(png_be.body, png_jpls_ll.body);
 
     srv.stop().await;
 }
@@ -621,10 +672,16 @@ async fn frames_on_demand_transcoding_rle_htj2k_jpeg_and_native() {
     let htj_frame = encode(&samples1, &info16).unwrap().codestream;
     let obj_htj = build_gray_obj(&sop_htj, 3, 1, rows, cols, 16);
 
+    // 4. Stored JPEG-LS Lossless 16-bit instance
+    let sop_jpls_ll = image_sop(4);
+    let jpls_ll_frame = encode_jpegls(&frame1, &info16, 0).unwrap();
+    let obj_jpls_ll = build_gray_obj(&sop_jpls_ll, 4, 1, rows, cols, 16);
+
     srv.stow(&[
         part10(obj_native, EXPLICIT_LE),
         encapsulated_part10(obj_rle, vec![rle_frame], RLE_LOSSLESS),
         encapsulated_part10(obj_htj, vec![htj_frame], HTJ2K_RPCL),
+        encapsulated_part10(obj_jpls_ll, vec![jpls_ll_frame], JPEGLS_LOSSLESS),
     ])
     .await;
 
@@ -720,6 +777,74 @@ async fn frames_on_demand_transcoding_rle_htj2k_jpeg_and_native() {
         Some("image/jpeg; transfer-syntax=1.2.840.10008.1.2.4.50")
     );
     assert_is_jpeg(&r_rle_to_jpg.body);
+
+    // Native 16-bit -> image/jls (JPEG-LS Lossless .80)
+    let r_jls_ll = srv.get(&native_f1, &[("Accept", "image/jls")]).await;
+    assert_eq!(r_jls_ll.status, 200, "{}", r_jls_ll.text());
+    assert_eq!(
+        r_jls_ll.header("content-type"),
+        Some("image/jls; transfer-syntax=1.2.840.10008.1.2.4.80")
+    );
+    let dec_jls_ll = decode_jpegls(&r_jls_ll.body).unwrap();
+    assert_eq!(
+        (
+            dec_jls_ll.width,
+            dec_jls_ll.height,
+            dec_jls_ll.samples_per_pixel,
+            dec_jls_ll.precision
+        ),
+        (cols, rows, 1, 16)
+    );
+    assert_eq!(dec_jls_ll.pixels, frame1);
+
+    // Native 16-bit -> image/jls; transfer-syntax=1.2.840.10008.1.2.4.81 (Near-Lossless)
+    let r_jls_nl = srv
+        .get(
+            &native_f1,
+            &[("Accept", "image/jls; transfer-syntax=1.2.840.10008.1.2.4.81")],
+        )
+        .await;
+    assert_eq!(r_jls_nl.status, 200, "{}", r_jls_nl.text());
+    assert_eq!(
+        r_jls_nl.header("content-type"),
+        Some("image/jls; transfer-syntax=1.2.840.10008.1.2.4.81")
+    );
+    let dec_jls_nl = decode_jpegls(&r_jls_nl.body).unwrap();
+    assert_eq!(
+        (
+            dec_jls_nl.width,
+            dec_jls_nl.height,
+            dec_jls_nl.samples_per_pixel,
+            dec_jls_nl.precision
+        ),
+        (cols, rows, 1, 16)
+    );
+    assert_eq!(dec_jls_nl.pixels.len(), frame1.len());
+    for (orig_c, dec_c) in frame1
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .zip(dec_jls_nl.pixels.as_chunks::<2>().0.iter())
+    {
+        let orig = u16::from_le_bytes(*orig_c);
+        let dec = u16::from_le_bytes(*dec_c);
+        assert!(
+            orig.abs_diff(dec) <= 1,
+            "near-lossless error too large: orig={orig}, dec={dec}"
+        );
+    }
+
+    // Stored JPEG-LS Lossless -> application/octet-stream (decoded back to native LE)
+    let jpls_f1 = frames_path(IMAGE_STUDY, IMAGE_SERIES, &sop_jpls_ll, "1");
+    let r_jpls_to_le = srv
+        .get(&jpls_f1, &[("Accept", "application/octet-stream")])
+        .await;
+    assert_eq!(r_jpls_to_le.status, 200, "{}", r_jpls_to_le.text());
+    assert_eq!(
+        r_jpls_to_le.header("content-type"),
+        Some("application/octet-stream; transfer-syntax=1.2.840.10008.1.2.1")
+    );
+    assert_eq!(r_jpls_to_le.body, frame1);
 
     // Unused helper sanity: verify constants match slicestream_codec.
     assert_eq!(HTJ2K_LOSSY, "1.2.840.10008.1.2.4.203");

@@ -9,6 +9,7 @@
 mod conformance;
 mod encode;
 pub mod jpeg;
+pub mod jpegls;
 mod levels;
 pub mod render;
 pub mod rle;
@@ -21,6 +22,9 @@ pub use encode::{
     encode_verified, encode_verified_with,
 };
 pub use jpeg::{DecodedJpeg, JPEG_BASELINE, decode_jpeg, encode_jpeg_8bit};
+pub use jpegls::{
+    DecodedJpegLs, JPEGLS_LOSSLESS, JPEGLS_NEAR_LOSSLESS, decode_jpegls, encode_jpegls,
+};
 pub use levels::{decomposition_levels, preview_level};
 pub use render::{
     RenderOptions, RenderedFormat, ViewportSpec, WindowOverride, encode_png, render_frame,

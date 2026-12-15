@@ -42,7 +42,7 @@ slicestream-store      ingest, blob store, SQLite index, scan           (exists;
 slicestream-index      Index trait: SQLite (sqlx), PostgreSQL              planned
 slicestream-dicomweb   QIDO-RS parsing, Accept negotiation, multipart      (exists)
 slicestream-dimse      C-ECHO/C-STORE/C-FIND/C-MOVE/C-GET SCP              (exists)
-slicestream-codec      lossless/lossy HTJ2K, RLE, JPEG Baseline, PNG/JPEG render (exists; JPEG-LS planned)
+slicestream-codec      lossless/lossy HTJ2K, JPEG-LS (.80/.81), RLE Lossless, JPEG Baseline, /rendered PNG/JPEG rasterization (exists; JPEG 2000 Part 1 / JPEG XL future)
 slicestream-wasm       in-browser WASM HTJ2K decoder via vendored openjph-core (exists)
 slicestream-ffi        C ABI + cbindgen header                             planned
 bindings/python        PyO3 package                                        planned
@@ -113,12 +113,14 @@ ingest), a progressive WebSocket stream with an acknowledgement window
 HTJ2K with HTTP `Range`.
 Part 2: on-demand WADO-RS frame transcoding across Explicit VR Little Endian
 (`1.2.840.10008.1.2.1`), RLE Lossless (`1.2.840.10008.1.2.5`), JPEG Baseline
-(`1.2.840.10008.1.2.4.50`), HTJ2K Lossless RPCL (`1.2.840.10008.1.2.4.202`),
-and HTJ2K Lossy (`1.2.840.10008.1.2.4.203`); WADO-RS `/rendered` and
-`/thumbnail` rasterization (`image/png` and `image/jpeg` with Modality/VOI
-windowing and viewport scaling/cropping); and `slicestream-wasm` for
-progressive in-browser HTJ2K decoding and grayscale windowing in the console
-viewer. JPEG-LS transcoding remains unimplemented.
+(`1.2.840.10008.1.2.4.50`), JPEG-LS Lossless (`1.2.840.10008.1.2.4.80`),
+JPEG-LS Near-Lossless (`1.2.840.10008.1.2.4.81`), HTJ2K Lossless RPCL
+(`1.2.840.10008.1.2.4.202`), and HTJ2K Lossy (`1.2.840.10008.1.2.4.203`);
+WADO-RS `/rendered` and `/thumbnail` rasterization (`image/png` and
+`image/jpeg` with Modality/VOI windowing and viewport scaling/cropping across
+native, RLE, JPEG, JPEG-LS `.80`/`.81`, and HTJ2K sources); and
+`slicestream-wasm` for progressive in-browser HTJ2K decoding and grayscale
+windowing in the console viewer.
 
 Slow-link benchmark (`scripts/bench-slowlink.sh` on the 181-slice
 512 x 512 16-bit phantom; 10 Mbit/s, 80 ms round trip, 4 MiB proxy buffer
@@ -133,11 +135,13 @@ against about 0.55 s with the M1 entry (a preview first when one is drawn:
 small phantom frames sometimes arrive whole before it is).
 
 The encoder is `openjph-core` 0.1.0, a pure Rust port of OpenJPH. It is
-vendored in `vendor/openjph-core` and wired in with `[patch.crates-io]`. Two
-patches (resolution boundaries, and a packet-header termination fix) are
-described in `vendor/openjph-core/PATCHES.md`. The packet-header fix is
-proposed upstream as knopkem/openjph-rs#3; the resolution boundaries patch
-is not proposed yet. The build needs no C or C++ toolchain.
+vendored in `vendor/openjph-core` and wired in with `[patch.crates-io]`. Three
+patches (resolution boundaries, a packet-header termination fix, and Patch #3
+for `restrict_input_resolution` native skipped-resolution IDWT and truncated
+RPCL prefix support) are described in `vendor/openjph-core/PATCHES.md`. The
+packet-header fix is proposed upstream as knopkem/openjph-rs#3; the resolution
+boundaries and skipped-resolution IDWT patches are not proposed yet. The build
+needs no C or C++ toolchain.
 
 **M5 — Integrations.** `@slicestream/cornerstone-loader` with a React hook,
 OpenAPI and generated clients, C ABI, Python bindings, webhooks.
@@ -159,11 +163,12 @@ benchmarks against Orthanc and dcm4chee.
   (eligible native monochrome 8/16-bit frames) as well as on-demand
   transcoding to Explicit VR Little Endian (`1.2.840.10008.1.2.1`), RLE
   Lossless (`1.2.840.10008.1.2.5`), JPEG Baseline (`1.2.840.10008.1.2.4.50`),
-  HTJ2K Lossless RPCL (`1.2.840.10008.1.2.4.202`), and HTJ2K Lossy
-  (`1.2.840.10008.1.2.4.203`). WADO-RS `/rendered` and `/thumbnail` serve
-  `image/jpeg` and `image/png` (plus `multipart/related` for multi-frame
-  `/rendered`). JPEG-LS, JPEG 2000 Part 1, JPEG XL transcoding/rendering and
-  `application/dicom+xml` responses remain unimplemented. HTTP `Range` is
+  JPEG-LS Lossless (`1.2.840.10008.1.2.4.80`), JPEG-LS Near-Lossless
+  (`1.2.840.10008.1.2.4.81`), HTJ2K Lossless RPCL (`1.2.840.10008.1.2.4.202`),
+  and HTJ2K Lossy (`1.2.840.10008.1.2.4.203`). WADO-RS `/rendered` and
+  `/thumbnail` serve `image/jpeg` and `image/png` (plus `multipart/related`
+  for multi-frame `/rendered`). JPEG 2000 Part 1, JPEG XL transcoding/rendering
+  and `application/dicom+xml` responses remain unimplemented. HTTP `Range` is
   supported only for single-frame HTJ2K answers from a copy.
 - Each HTJ2K copy is a second file next to its original, so eligible
   instances take extra disk: about a third more for uncompressed CT in

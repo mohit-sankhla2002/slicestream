@@ -164,6 +164,14 @@ impl CodestreamLocal {
         self.skipped_res_for_read = skipped_for_data;
         self.skipped_res_for_recon = skipped_for_recon;
         self.siz.set_skipped_resolutions(skipped_for_recon);
+        for tile in &mut self.tiles {
+            tile.set_skipped_res_for_recon(skipped_for_recon);
+        }
+        if self.num_comps > 0 && self.siz.get_num_components() as u32 == self.num_comps {
+            self.recon_comp_size = (0..self.num_comps)
+                .map(|c| Size::new(self.siz.get_recon_width(c), self.siz.get_recon_height(c)))
+                .collect();
+        }
     }
 
     // ----- Tile grid computation -----
@@ -511,8 +519,12 @@ impl CodestreamLocal {
         // Multi-tile: find the tile row that still has data for this component
         let num_tw = self.num_tiles.w as usize;
         let num_th = self.num_tiles.h as usize;
-        let total_w = self
-            .comp_size
+        let size_vec = if self.skipped_res_for_recon > 0 {
+            &self.recon_comp_size
+        } else {
+            &self.comp_size
+        };
+        let total_w = size_vec
             .get(comp_num as usize)
             .map(|s| s.w as usize)
             .unwrap_or(0);
@@ -542,10 +554,17 @@ impl CodestreamLocal {
                 let idx = row_start + tx;
                 if let Some(ref tile_line) = tile_line_opt {
                     if idx < self.tiles.len() {
-                        let tx0 = self.tiles[idx].tile_comps[comp_num as usize]
-                            .comp_rect
-                            .org
-                            .x as usize;
+                        let tc = &self.tiles[idx].tile_comps[comp_num as usize];
+                        let res_idx = tc
+                            .num_resolutions
+                            .saturating_sub(1)
+                            .saturating_sub(self.skipped_res_for_recon)
+                            as usize;
+                        let tx0 = tc
+                            .resolutions
+                            .get(res_idx)
+                            .map_or(tc.comp_rect.org.x, |r| r.res_rect.org.x)
+                            as usize;
                         let tn = tile_line.len().min(total_w.saturating_sub(tx0));
                         result[tx0..tx0 + tn].copy_from_slice(&tile_line[..tn]);
                     }

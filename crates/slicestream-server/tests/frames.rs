@@ -29,7 +29,7 @@ const EXPLICIT_LE: &str = "1.2.840.10008.1.2.1";
 const EXPLICIT_BE: &str = "1.2.840.10008.1.2.2";
 const DEFLATED: &str = "1.2.840.10008.1.2.1.99";
 const JPEG: &str = "1.2.840.10008.1.2.4.50";
-const JPEG_LS: &str = "1.2.840.10008.1.2.4.80";
+const JPEG_2000: &str = "1.2.840.10008.1.2.4.90";
 const OCTET: &str = "multipart/related; type=\"application/octet-stream\"";
 const OCTET_ANY: &str = "multipart/related; type=\"application/octet-stream\"; transfer-syntax=*";
 
@@ -285,8 +285,13 @@ async fn frames_bad_lists_400() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn encapsulated_frames_octet_406() {
     let srv = TestServer::start(|_| {}).await;
-    srv.stow(&[encapsulated_image(&image_sop(1), &jpeg_frames(), true, JPEG_LS)])
-        .await;
+    srv.stow(&[encapsulated_image(
+        &image_sop(1),
+        &jpeg_frames(),
+        true,
+        JPEG_2000,
+    )])
+    .await;
     for accept in [
         OCTET,
         "application/octet-stream",

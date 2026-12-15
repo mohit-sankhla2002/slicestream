@@ -16,6 +16,27 @@ import {
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const WASM_PATH = resolve(HERE, "../lib/htj2k_decoder.wasm");
+const FIXTURE_JPH_PATH = resolve(HERE, "./fixtures/sample_256x256.jph");
+const FIXTURE_META_PATH = resolve(HERE, "./fixtures/sample_256x256.meta.json");
+
+function expectedWindowedGray(sample, meta, invert = false) {
+  const k = (meta.slope * 255) / meta.windowWidth;
+  const b =
+    ((meta.intercept - (meta.windowCenter - meta.windowWidth * 0.5)) * 255) /
+    meta.windowWidth;
+  const clamped = Math.min(255, Math.max(0, sample * k + b));
+  const v = Math.round(clamped);
+  return invert ? 255 - v : v;
+}
+
+function assertOpaqueGrayscale(rgba) {
+  assert.equal(rgba.byteLength % 4, 0);
+  for (let i = 0; i < rgba.byteLength; i += 4) {
+    assert.equal(rgba[i], rgba[i + 1], `pixel ${i / 4} R !== G`);
+    assert.equal(rgba[i], rgba[i + 2], `pixel ${i / 4} R !== B`);
+    assert.equal(rgba[i + 3], 255, `pixel ${i / 4} A !== 255`);
+  }
+}
 
 function info(over = {}) {
   return {
@@ -262,4 +283,85 @@ test("decodeRgba: ABI arguments, memory growth safety, MONOCHROME1 invert, and w
   } finally {
     WebAssembly.instantiate = origInstantiate;
   }
+});
+
+test("decodeRgba: decodes real sample_256x256.jph codestream at full resolution (skipRes = 0)", async () => {
+  const [wasmBytes, jphBytes, metaRaw] = await Promise.all([
+    readFile(WASM_PATH),
+    readFile(FIXTURE_JPH_PATH),
+    readFile(FIXTURE_META_PATH, "utf8"),
+  ]);
+  const meta = JSON.parse(metaRaw);
+  const decoder = await loadHtj2kDecoder(wasmBytes);
+
+  const frameInfo = {
+    rescaleSlope: meta.slope,
+    rescaleIntercept: meta.intercept,
+    windowCenter: meta.windowCenter,
+    windowWidth: meta.windowWidth,
+    photometricInterpretation: "MONOCHROME2",
+  };
+
+  const { width, height, rgba } = decoder.decodeRgba(jphBytes, 0, frameInfo);
+  assert.equal(width, meta.width);
+  assert.equal(height, meta.height);
+  assert.equal(width, 256);
+  assert.equal(height, 256);
+  assert.ok(rgba instanceof Uint8ClampedArray);
+  assert.equal(rgba.byteLength, 256 * 256 * 4);
+
+  assertOpaqueGrayscale(rgba);
+
+  const expectedTopLeft = expectedWindowedGray(meta.fullTopLeft, meta, false);
+  const expectedBottomRight = expectedWindowedGray(meta.fullBottomRight, meta, false);
+  const lastIdx = (width * height - 1) * 4;
+  assert.equal(rgba[0], expectedTopLeft);
+  assert.equal(rgba[lastIdx], expectedBottomRight);
+
+  const inverted = decoder.decodeRgba(jphBytes, 0, {
+    ...frameInfo,
+    photometricInterpretation: "MONOCHROME1",
+  });
+  assert.equal(inverted.width, 256);
+  assert.equal(inverted.height, 256);
+  assert.equal(inverted.rgba[0], 255 - expectedTopLeft);
+  assert.equal(inverted.rgba[(width * height - 1) * 4], 255 - expectedBottomRight);
+});
+
+test("decodeRgba: decodes truncated RPCL preview prefix of sample_256x256.jph (skipRes = 1)", async () => {
+  const [wasmBytes, jphBytes, metaRaw] = await Promise.all([
+    readFile(WASM_PATH),
+    readFile(FIXTURE_JPH_PATH),
+    readFile(FIXTURE_META_PATH, "utf8"),
+  ]);
+  const meta = JSON.parse(metaRaw);
+  const decoder = await loadHtj2kDecoder(wasmBytes);
+
+  const previewBytes = jphBytes.subarray(0, meta.ends[1]);
+  assert.ok(previewBytes.byteLength < jphBytes.byteLength);
+
+  const frameInfo = {
+    rescaleSlope: meta.slope,
+    rescaleIntercept: meta.intercept,
+    windowCenter: meta.windowCenter,
+    windowWidth: meta.windowWidth,
+    photometricInterpretation: "MONOCHROME2",
+  };
+
+  const { width, height, rgba } = decoder.decodeRgba(previewBytes, 1, frameInfo);
+  assert.equal(width, meta.previewWidth);
+  assert.equal(height, meta.previewHeight);
+  assert.equal(width, 128);
+  assert.equal(height, 128);
+  assert.ok(rgba instanceof Uint8ClampedArray);
+  assert.equal(rgba.byteLength, 128 * 128 * 4);
+
+  assertOpaqueGrayscale(rgba);
+
+  const expectedPreviewTopLeft = expectedWindowedGray(meta.previewTopLeft, meta, false);
+  assert.ok(
+    Math.abs(rgba[0] - expectedPreviewTopLeft) <= 1,
+    `expected top-left ${rgba[0]} to be within +/- 1 of ${expectedPreviewTopLeft}`,
+  );
+  assert.equal(rgba[0], expectedPreviewTopLeft);
 });

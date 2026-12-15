@@ -38,9 +38,8 @@ fn clear_last_error() {
 /// Decode a single-component HTJ2K codestream (or RPCL prefix) into row-major `i32` samples.
 ///
 /// `skip_res` is clamped to the codestream's DWT decomposition levels (`levels`). When
-/// `skip > 0`, resolution reduction is requested via [`Codestream::restrict_input_resolution`];
-/// if the underlying decoder still emits full-resolution lines, the returned buffer is
-/// subsampled to the reconstructed resolution dimensions `(recon_w, recon_h)`.
+/// `skip > 0`, resolution reduction is requested via [`Codestream::restrict_input_resolution`],
+/// which natively reconstructs `(recon_w, recon_h)` samples.
 ///
 /// Returns `(width, height, samples)` on success, or an error description on invalid/empty
 /// input, inconsistent row lengths, or images exceeding [`MAX_PIXELS`].
@@ -118,40 +117,13 @@ pub fn decode_htj2k(codestream: &[u8], skip_res: u32) -> Result<(u32, u32, Vec<i
         return Err("decoder produced no image rows".into());
     };
 
-    if skip > 0 && (width != recon_w || pulled_h != recon_h) {
-        let reduced = downsample_strided(&samples, width, pulled_h, recon_w, recon_h, skip)?;
-        return Ok((recon_w, recon_h, reduced));
+    if width != recon_w || pulled_h != recon_h {
+        return Err(format!(
+            "decoded dimensions {width}x{pulled_h} do not match expected {recon_w}x{recon_h}"
+        ));
     }
 
     Ok((width, pulled_h, samples))
-}
-
-fn downsample_strided(
-    samples: &[i32],
-    src_w: u32,
-    src_h: u32,
-    dst_w: u32,
-    dst_h: u32,
-    skip: u32,
-) -> Result<Vec<i32>, String> {
-    let step = 1usize.checked_shl(skip).unwrap_or(usize::MAX);
-    let sw = src_w as usize;
-    let sh = src_h as usize;
-    let dw = dst_w as usize;
-    let dh = dst_h as usize;
-    let out_len = dw
-        .checked_mul(dh)
-        .ok_or_else(|| "reduced dimensions overflow usize".to_string())?;
-    let mut out = Vec::with_capacity(out_len);
-    for y in 0..dh {
-        let sy = y.saturating_mul(step).min(sh - 1);
-        let row_start = sy * sw;
-        for x in 0..dw {
-            let sx = x.saturating_mul(step).min(sw - 1);
-            out.push(samples[row_start + sx]);
-        }
-    }
-    Ok(out)
 }
 
 /// Apply DICOM modality LUT (`slope`, `intercept`) and VOI linear windowing (`center`, `width`)
@@ -427,16 +399,22 @@ mod tests {
         assert_eq!(ends.len(), 3);
 
         // Resolution 1 prefix covers 16x16 preview (skip_res = 1).
+        let (fw1, fh1, full_r1) = decode_htj2k(&cs, 1).unwrap();
         let prefix_r1 = &cs[..ends[1]];
         let (w1, h1, s1) = decode_htj2k(prefix_r1, 1).unwrap();
         assert_eq!((w1, h1), (16, 16));
+        assert_eq!((fw1, fh1), (16, 16));
         assert_eq!(s1.len(), 16 * 16);
+        assert_eq!(s1, full_r1);
 
         // Resolution 0 prefix covers 8x8 thumbnail (skip_res = 2).
+        let (fw0, fh0, full_r0) = decode_htj2k(&cs, 2).unwrap();
         let prefix_r0 = &cs[..ends[0]];
         let (w0, h0, s0) = decode_htj2k(prefix_r0, 2).unwrap();
         assert_eq!((w0, h0), (8, 8));
+        assert_eq!((fw0, fh0), (8, 8));
         assert_eq!(s0.len(), 8 * 8);
+        assert_eq!(s0, full_r0);
     }
 
     #[test]

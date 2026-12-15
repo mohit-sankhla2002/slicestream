@@ -361,12 +361,7 @@ impl Tile {
         }
 
         // Compute number of tile lines from highest resolution
-        let num_lines = if skipped_res_for_recon > 0 {
-            let ds = 1u32 << skipped_res_for_recon;
-            div_ceil(tile_rect.siz.h, ds)
-        } else {
-            tile_rect.siz.h
-        };
+        let num_lines = Self::compute_num_lines(tile_rect.siz.h, skipped_res_for_recon);
 
         Self {
             tile_idx,
@@ -385,6 +380,24 @@ impl Tile {
             skipped_res_for_recon,
             resolution_ends: Vec::new(),
         }
+    }
+
+    fn compute_num_lines(height: u32, skipped_res_for_recon: u32) -> u32 {
+        if skipped_res_for_recon == 0 {
+            height
+        } else if let Some(ds) = 1u32.checked_shl(skipped_res_for_recon) {
+            div_ceil(height, ds)
+        } else if height == 0 {
+            0
+        } else {
+            1
+        }
+    }
+
+    /// Update the number of skipped resolutions for reconstruction on this tile.
+    pub fn set_skipped_res_for_recon(&mut self, skipped_res_for_recon: u32) {
+        self.skipped_res_for_recon = skipped_res_for_recon;
+        self.num_lines = Self::compute_num_lines(self.tile_rect.siz.h, skipped_res_for_recon);
     }
 
     /// Width of this tile.
@@ -707,19 +720,24 @@ impl Tile {
                 }
                 read_so_far += n;
             }
+            tile_data.truncate(read_so_far);
         }
 
         // Parse packets from tile data
         self.parse_all_packets(&tile_data)?;
 
-        // Decode codeblocks and perform IDWT
+        // Decode codeblocks and perform IDWT for kept resolutions only
         for tc in &mut self.tile_comps {
-            for res in &mut tc.resolutions {
+            let keep_res = tc
+                .num_resolutions
+                .saturating_sub(self.skipped_res_for_recon)
+                .max(1) as usize;
+            for res in tc.resolutions.iter_mut().take(keep_res) {
                 for sb in &mut res.subbands {
                     sb.decode_codeblocks()?;
                 }
             }
-            tc.perform_idwt()?;
+            tc.perform_idwt_skip(self.skipped_res_for_recon)?;
         }
 
         self.is_complete = true;
@@ -736,9 +754,13 @@ impl Tile {
             .map(|tc| tc.num_resolutions)
             .max()
             .unwrap_or(1);
+        let target_res = max_res.saturating_sub(self.skipped_res_for_recon).max(1);
 
         for _layer in 0..num_layers {
             for r in 0..max_res {
+                if num_layers == 1 && r >= target_res {
+                    break;
+                }
                 for c in 0..self.num_comps {
                     let tc = &self.tile_comps[c as usize];
                     if r >= tc.num_resolutions {

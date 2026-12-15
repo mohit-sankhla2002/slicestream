@@ -246,20 +246,37 @@ impl TileComp {
     }
 
     /// Perform inverse DWT, reconstructing decoded_lines from subband coefficients.
+    #[allow(dead_code)]
     pub fn perform_idwt(&mut self) -> Result<()> {
-        let num_decomps = self.num_resolutions - 1;
-        let w = self.width() as usize;
-        let h = self.height() as usize;
+        self.perform_idwt_skip(0)
+    }
 
-        if num_decomps == 0 {
-            // No DWT: extract directly from LL subband
-            let sb_w = self.resolutions[0].subbands[0].width() as usize;
+    /// Perform inverse DWT while skipping the top `skipped_res_for_recon` resolution levels,
+    /// reconstructing `decoded_lines` at the reduced resolution.
+    pub fn perform_idwt_skip(&mut self, skipped_res_for_recon: u32) -> Result<()> {
+        if self.resolutions.is_empty() {
+            self.decoded_lines.clear();
+            self.cur_pull_line = 0;
+            return Ok(());
+        }
+
+        let num_decomps = self.num_resolutions.saturating_sub(1);
+        let skip = skipped_res_for_recon.min(num_decomps);
+        let target_decomps = num_decomps - skip;
+
+        if target_decomps == 0 {
+            // No DWT synthesis needed: extract directly from LL subband (resolution 0)
+            let ll_res = &self.resolutions[0];
+            let ll_w = ll_res.res_rect.siz.w as usize;
+            let ll_h = ll_res.res_rect.siz.h as usize;
+            let ll_sb = &ll_res.subbands[0];
+            let sb_w = ll_sb.width() as usize;
             if self.reversible {
-                let coeffs = &self.resolutions[0].subbands[0].coeffs;
-                let mut lines = Vec::with_capacity(h);
-                for y in 0..h {
-                    let mut row = vec![0i32; w];
-                    let n = w.min(sb_w);
+                let coeffs = &ll_sb.coeffs;
+                let mut lines = Vec::with_capacity(ll_h);
+                for y in 0..ll_h {
+                    let mut row = vec![0i32; ll_w];
+                    let n = ll_w.min(sb_w);
                     if y * sb_w + n <= coeffs.len() {
                         row[..n].copy_from_slice(&coeffs[y * sb_w..y * sb_w + n]);
                     }
@@ -268,12 +285,12 @@ impl TileComp {
                 self.decoded_lines = lines;
             } else {
                 // Irreversible: dequantized floats in coeffs_f32, denormalize
-                let coeffs_f32 = &self.resolutions[0].subbands[0].coeffs_f32;
+                let coeffs_f32 = &ll_sb.coeffs_f32;
                 let denorm = (1u32 << self.bit_depth) as f32;
-                let mut lines = Vec::with_capacity(h);
-                for y in 0..h {
-                    let mut row = vec![0i32; w];
-                    for (x, row_val) in row.iter_mut().enumerate().take(w.min(sb_w)) {
+                let mut lines = Vec::with_capacity(ll_h);
+                for y in 0..ll_h {
+                    let mut row = vec![0i32; ll_w];
+                    for (x, row_val) in row.iter_mut().enumerate().take(ll_w.min(sb_w)) {
                         let idx = y * sb_w + x;
                         if idx < coeffs_f32.len() {
                             *row_val = (coeffs_f32[idx] * denorm).round() as i32;
@@ -284,24 +301,28 @@ impl TileComp {
                 self.decoded_lines = lines;
             }
             self.undo_level_shift();
+            self.cur_pull_line = 0;
             return Ok(());
         }
 
         if self.reversible {
             self.decoded_lines =
-                synthesize_resolution_reversible(&self.resolutions, num_decomps as usize);
+                synthesize_resolution_reversible(&self.resolutions, target_decomps as usize);
             self.undo_level_shift();
+            self.cur_pull_line = 0;
             return Ok(());
         }
 
-        // Irreversible: float-based 9/7 inverse DWT
+        // Irreversible: float-based 9/7 inverse DWT up to target_decomps.
         // decode_codeblocks stored dequantized float values in coeffs_f32.
+        let w = self.width() as usize;
+        let h = self.height() as usize;
         let ll_w = self.resolutions[0].subbands[0].width() as usize;
         let ll_h = self.resolutions[0].subbands[0].height() as usize;
         let mut current_f32 =
             f32_slice_to_2d(&self.resolutions[0].subbands[0].coeffs_f32, ll_w, ll_h);
 
-        for d in (0..num_decomps).rev() {
+        for d in ((num_decomps - target_decomps)..num_decomps).rev() {
             let res_idx = (num_decomps - d) as usize;
             let res = &self.resolutions[res_idx];
             let res_org = res.res_rect.org;
@@ -325,12 +346,12 @@ impl TileComp {
             let out_w = if res_idx == num_decomps as usize {
                 w
             } else {
-                self.resolutions[res_idx].res_rect.siz.w as usize
+                res.res_rect.siz.w as usize
             };
             let out_h = if res_idx == num_decomps as usize {
                 h
             } else {
-                self.resolutions[res_idx].res_rect.siz.h as usize
+                res.res_rect.siz.h as usize
             };
             current_f32 = irv97_inverse_2d(
                 &current_f32,
@@ -351,6 +372,7 @@ impl TileComp {
             .map(|row| row.iter().map(|&v| (v * denorm).round() as i32).collect())
             .collect();
         self.undo_level_shift();
+        self.cur_pull_line = 0;
         Ok(())
     }
 
