@@ -42,8 +42,8 @@ slicestream-store      ingest, blob store, SQLite index, scan           (exists;
 slicestream-index      Index trait: SQLite (sqlx), PostgreSQL              planned
 slicestream-dicomweb   QIDO-RS parsing, Accept negotiation, multipart      (exists)
 slicestream-dimse      C-ECHO/C-STORE/C-FIND/C-MOVE/C-GET SCP              (exists)
-slicestream-codec      lossless HTJ2K copies (vendored openjph-core)       (exists; JPEG-LS, JPEG, RLE transcoding planned)
-slicestream-wasm       browser build of core (scheduler, HTJ2K decode)     planned
+slicestream-codec      lossless/lossy HTJ2K, RLE, JPEG Baseline, PNG/JPEG render (exists; JPEG-LS planned)
+slicestream-wasm       in-browser WASM HTJ2K decoder via vendored openjph-core (exists)
 slicestream-ffi        C ABI + cbindgen header                             planned
 bindings/python        PyO3 package                                        planned
 packages/cornerstone   npm: Cornerstone3D image loader for the WS stream   planned
@@ -105,13 +105,20 @@ done through `dicom-ul`, so modalities and other PACS can push to, query, and
 retrieve from the server (Patient Root and Study Root models, SCP/SCU role
 selection for C-GET, and configured C-MOVE destinations).
 
-**M4 — Progressive codecs.** Part 1 is done: lossless progressive HTJ2K
-copies (RPCL, verified sample by sample, made in the background or on
-demand, never at ingest), a progressive WebSocket stream with an
-acknowledgement window (`?progressive=htj2k`, see PROTOCOL.md), and DICOMweb
-frames as HTJ2K with HTTP `Range`. Still open: lossy and other codecs
-(JPEG-LS, JPEG, RLE transcoding), `rendered` and `thumbnail` resources, and
-a WASM decoder for the console viewer.
+**M4 — Progressive codecs (done).**
+Part 1: lossless progressive HTJ2K copies (RPCL, `1.2.840.10008.1.2.4.202`,
+verified sample by sample, made in the background or on demand, never at
+ingest), a progressive WebSocket stream with an acknowledgement window
+(`?progressive=htj2k`, see [PROTOCOL.md](PROTOCOL.md)), and WADO-RS frames as
+HTJ2K with HTTP `Range`.
+Part 2: on-demand WADO-RS frame transcoding across Explicit VR Little Endian
+(`1.2.840.10008.1.2.1`), RLE Lossless (`1.2.840.10008.1.2.5`), JPEG Baseline
+(`1.2.840.10008.1.2.4.50`), HTJ2K Lossless RPCL (`1.2.840.10008.1.2.4.202`),
+and HTJ2K Lossy (`1.2.840.10008.1.2.4.203`); WADO-RS `/rendered` and
+`/thumbnail` rasterization (`image/png` and `image/jpeg` with Modality/VOI
+windowing and viewport scaling/cropping); and `slicestream-wasm` for
+progressive in-browser HTJ2K decoding and grayscale windowing in the console
+viewer. JPEG-LS transcoding remains unimplemented.
 
 Slow-link benchmark (`scripts/bench-slowlink.sh` on the 181-slice
 512 x 512 16-bit phantom; 10 Mbit/s, 80 ms round trip, 4 MiB proxy buffer
@@ -148,11 +155,16 @@ benchmarks against Orthanc and dcm4chee.
   for storage.
 - The DICOMweb read routes have no authentication or authorization until M6.
   Keep the server on loopback or behind an authenticating proxy.
-- Instances are sent as stored. Frames are sent as stored too, except that
-  eligible frames (native monochrome, 8 or 16 bit) can be sent as lossless
-  HTJ2K copies. No other transcoding. No `rendered` or `thumbnail`
-  resources (M4), no XML responses. HTTP `Range` is supported only for
-  single-frame HTJ2K answers.
+- Instances are sent as stored. Frames support cached lossless HTJ2K copies
+  (eligible native monochrome 8/16-bit frames) as well as on-demand
+  transcoding to Explicit VR Little Endian (`1.2.840.10008.1.2.1`), RLE
+  Lossless (`1.2.840.10008.1.2.5`), JPEG Baseline (`1.2.840.10008.1.2.4.50`),
+  HTJ2K Lossless RPCL (`1.2.840.10008.1.2.4.202`), and HTJ2K Lossy
+  (`1.2.840.10008.1.2.4.203`). WADO-RS `/rendered` and `/thumbnail` serve
+  `image/jpeg` and `image/png` (plus `multipart/related` for multi-frame
+  `/rendered`). JPEG-LS, JPEG 2000 Part 1, JPEG XL transcoding/rendering and
+  `application/dicom+xml` responses remain unimplemented. HTTP `Range` is
+  supported only for single-frame HTJ2K answers from a copy.
 - Each HTJ2K copy is a second file next to its original, so eligible
   instances take extra disk: about a third more for uncompressed CT in
   testing (3:1 lossless), up to about the size of the originals for noisy
@@ -165,7 +177,10 @@ benchmarks against Orthanc and dcm4chee.
   slow-link benchmark). The progressive stream has an acknowledgement
   window instead (see PROTOCOL.md). The acks come from the client, so the
   window also covers a proxy's buffer.
-- The console viewer renders only native (uncompressed) grayscale.
+- The console viewer renders native (uncompressed) grayscale frames and
+  progressive HTJ2K (`1.2.840.10008.1.2.4.202`) via `slicestream-wasm`
+  (`web/lib/htj2k_decoder.wasm`); other encapsulated transfer syntaxes and
+  color frames are not decoded in the embedded viewer.
 - Blob storage supports the local filesystem and `object_store` backends (S3,
   GCS, Azure, in-memory) with a bounded local LRU disk cache, while
   `index.sqlite` and `LOCK` remain local to `[storage] root`. The series list

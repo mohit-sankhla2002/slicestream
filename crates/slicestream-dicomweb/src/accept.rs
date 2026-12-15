@@ -12,6 +12,9 @@ const JPHC: &str = "image/jphc";
 const HTJ2K_RPCL: &str = "1.2.840.10008.1.2.4.202";
 /// HTJ2K Lossless Only, which an RPCL codestream also satisfies.
 const HTJ2K_LOSSLESS: &str = "1.2.840.10008.1.2.4.201";
+const RLE: &str = "1.2.840.10008.1.2.5";
+const JPEG_BASELINE: &str = "1.2.840.10008.1.2.4.50";
+const HTJ2K_LOSSY: &str = "1.2.840.10008.1.2.4.203";
 
 /// One entry of an `Accept` header.
 #[derive(Debug, Clone, PartialEq)]
@@ -204,6 +207,75 @@ pub fn media_type_for_ts(ts: &str) -> Option<&'static str> {
     })
 }
 
+/// Output image format for PS3.18 `/rendered` and `/thumbnail` responses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenderedFormat {
+    Jpeg,
+    Png,
+}
+
+impl RenderedFormat {
+    /// MIME media type for this rendered format.
+    pub fn mime_type(self) -> &'static str {
+        match self {
+            Self::Jpeg => "image/jpeg",
+            Self::Png => "image/png",
+        }
+    }
+}
+
+/// Content negotiation outcome for PS3.18 `/rendered` and `/thumbnail` responses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderedPlan {
+    /// Whether the response is a single image body (otherwise `multipart/related`).
+    pub single_part: bool,
+    pub format: RenderedFormat,
+}
+
+/// Negotiates rendered image output (`image/jpeg` or `image/png`) for `count` parts.
+pub fn negotiate_rendered(
+    accept: &[MediaRange],
+    count: usize,
+) -> Result<RenderedPlan, NotAcceptable> {
+    if count == 0 {
+        return Err(NotAcceptable("no frames available to render".into()));
+    }
+    for r in by_preference(accept) {
+        let plan = match r.essence.as_str() {
+            "*/*" | "image/*" => Some(RenderedPlan {
+                single_part: count == 1,
+                format: RenderedFormat::Jpeg,
+            }),
+            "image/jpeg" if count == 1 => Some(RenderedPlan {
+                single_part: true,
+                format: RenderedFormat::Jpeg,
+            }),
+            "image/png" if count == 1 => Some(RenderedPlan {
+                single_part: true,
+                format: RenderedFormat::Png,
+            }),
+            "multipart/related" => match r.multipart_type.as_deref() {
+                Some("image/jpeg") => Some(RenderedPlan {
+                    single_part: false,
+                    format: RenderedFormat::Jpeg,
+                }),
+                Some("image/png") => Some(RenderedPlan {
+                    single_part: false,
+                    format: RenderedFormat::Png,
+                }),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(p) = plan {
+            return Ok(p);
+        }
+    }
+    Err(NotAcceptable(
+        "only image/jpeg and image/png are available here".into(),
+    ))
+}
+
 /// What is stored for the frames being served.
 #[derive(Debug, Clone)]
 pub struct FrameSource<'a> {
@@ -216,6 +288,31 @@ pub struct FrameSource<'a> {
     /// `transfer-syntax=*`, `*/*` and no `Accept` select the copy
     /// (`[htj2k] prefer_for_wildcard`).
     pub prefer_copy_for_wildcard: bool,
+    /// Can transcode frames on-demand to RLE Lossless (`1.2.840.10008.1.2.5`).
+    pub can_transcode_rle: bool,
+    /// Can transcode frames on-demand to JPEG Baseline (`1.2.840.10008.1.2.4.50`).
+    pub can_transcode_jpeg: bool,
+    /// Can transcode frames on-demand to HTJ2K Lossy (`1.2.840.10008.1.2.4.203`).
+    pub can_transcode_htj2k_lossy: bool,
+    /// Can decode encapsulated frames on-demand to native little-endian (`1.2.840.10008.1.2.1`).
+    pub can_decode_to_native: bool,
+}
+
+impl<'a> FrameSource<'a> {
+    /// Creates a `FrameSource` with copy and transcode capabilities disabled.
+    pub fn new(transfer_syntax: &'a str, encapsulated: bool, bits_allocated: u16) -> Self {
+        Self {
+            transfer_syntax,
+            encapsulated,
+            bits_allocated,
+            copy_possible: false,
+            prefer_copy_for_wildcard: false,
+            can_transcode_rle: false,
+            can_transcode_jpeg: false,
+            can_transcode_htj2k_lossy: false,
+            can_decode_to_native: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -227,6 +324,8 @@ pub struct PartPlan {
     pub byte_swap: bool,
     /// Serve the HTJ2K copy instead of the stored frames.
     pub use_copy: bool,
+    /// Target transfer syntax UID if on-demand transcoding is required.
+    pub transcode_to: Option<&'static str>,
 }
 
 /// Negotiates frames and Pixel Data bulk. `part_count` is the number of parts
@@ -258,6 +357,7 @@ pub fn negotiate_frames(
                 part_content_type: format!("{copy_media}; transfer-syntax={HTJ2K_RPCL}"),
                 byte_swap: false,
                 use_copy: true,
+                transcode_to: None,
             });
         }
         let ts_ok = ts.is_none_or(|t| t == "*" || t == stored);
@@ -266,13 +366,13 @@ pub fn negotiate_frames(
             part_content_type: content_type,
             byte_swap,
             use_copy: false,
+            transcode_to: None,
         };
         let as_stored = |media: &str| plan(format!("{media}; transfer-syntax={stored}"), false);
         let found = match media {
-            // A wildcard range that names an HTJ2K syntax is an explicit
-            // HTJ2K request: the copy (above) or nothing, unless the data
-            // is stored in that syntax.
-            "*/*" if matches!(ts, Some(HTJ2K_RPCL | HTJ2K_LOSSLESS)) && ts != Some(stored) => None,
+            // A wildcard range that names an explicit transfer syntax only matches
+            // as-stored if the stored transfer syntax matches it.
+            "*/*" if !ts_ok => None,
             "*/*" => Some(as_stored(stored_media.unwrap_or(OCTET))),
             OCTET => match ts {
                 // Native pixels as little-endian; nothing else qualifies.
@@ -293,10 +393,97 @@ pub fn negotiate_frames(
         if let Some(p) = found {
             return Ok(p);
         }
+        if let Some((target_ts, content_type)) = transcode_plan(r, media, ts, src) {
+            return Ok(PartPlan {
+                single_part: single,
+                part_content_type: content_type,
+                byte_swap: false,
+                use_copy: false,
+                transcode_to: Some(target_ts),
+            });
+        }
     }
     Err(NotAcceptable(format!(
         "frames are stored as {stored} and cannot be served in an accepted form"
     )))
+}
+
+fn transcode_plan(
+    r: &MediaRange,
+    media: &str,
+    ts: Option<&str>,
+    src: &FrameSource,
+) -> Option<(&'static str, String)> {
+    let wildcard_ts = ts.is_none_or(|t| t == "*");
+    let wildcard_media = |default_img: &'static str| {
+        if r.essence == "application/*" {
+            OCTET
+        } else {
+            default_img
+        }
+    };
+    match media {
+        "image/dicom-rle" if (wildcard_ts || ts == Some(RLE)) && src.can_transcode_rle => {
+            Some((RLE, format!("image/dicom-rle; transfer-syntax={RLE}")))
+        }
+        "image/jpeg" if (wildcard_ts || ts == Some(JPEG_BASELINE)) && src.can_transcode_jpeg => {
+            Some((
+                JPEG_BASELINE,
+                format!("image/jpeg; transfer-syntax={JPEG_BASELINE}"),
+            ))
+        }
+        JPHC if ts == Some(HTJ2K_LOSSY) && src.can_transcode_htj2k_lossy => {
+            Some((HTJ2K_LOSSY, format!("{JPHC}; transfer-syntax={HTJ2K_LOSSY}")))
+        }
+        OCTET if ts == Some(RLE) && src.can_transcode_rle => {
+            Some((RLE, format!("{OCTET}; transfer-syntax={RLE}")))
+        }
+        OCTET if ts == Some(JPEG_BASELINE) && src.can_transcode_jpeg => Some((
+            JPEG_BASELINE,
+            format!("{OCTET}; transfer-syntax={JPEG_BASELINE}"),
+        )),
+        OCTET if ts == Some(HTJ2K_LOSSY) && src.can_transcode_htj2k_lossy => Some((
+            HTJ2K_LOSSY,
+            format!("{OCTET}; transfer-syntax={HTJ2K_LOSSY}"),
+        )),
+        OCTET
+            if (wildcard_ts || ts == Some(LE_EXPLICIT))
+                && src.encapsulated
+                && src.can_decode_to_native =>
+        {
+            Some((
+                LE_EXPLICIT,
+                format!("{OCTET}; transfer-syntax={LE_EXPLICIT}"),
+            ))
+        }
+        "*/*" => match ts {
+            Some(HTJ2K_LOSSY) if src.can_transcode_htj2k_lossy => {
+                let mt = wildcard_media(JPHC);
+                Some((HTJ2K_LOSSY, format!("{mt}; transfer-syntax={HTJ2K_LOSSY}")))
+            }
+            Some(RLE) if src.can_transcode_rle => {
+                let mt = wildcard_media("image/dicom-rle");
+                Some((RLE, format!("{mt}; transfer-syntax={RLE}")))
+            }
+            Some(JPEG_BASELINE) if src.can_transcode_jpeg => {
+                let mt = wildcard_media("image/jpeg");
+                Some((
+                    JPEG_BASELINE,
+                    format!("{mt}; transfer-syntax={JPEG_BASELINE}"),
+                ))
+            }
+            Some(LE_EXPLICIT)
+                if r.essence != "image/*" && src.encapsulated && src.can_decode_to_native =>
+            {
+                Some((
+                    LE_EXPLICIT,
+                    format!("{OCTET}; transfer-syntax={LE_EXPLICIT}"),
+                ))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// The part media type when range `r` (requesting `media` in transfer
@@ -339,13 +526,7 @@ mod tests {
     const HTJ2K: &str = "1.2.840.10008.1.2.4.201";
 
     fn src(ts: &str, enc: bool, bits: u16) -> FrameSource<'_> {
-        FrameSource {
-            transfer_syntax: ts,
-            encapsulated: enc,
-            bits_allocated: bits,
-            copy_possible: false,
-            prefer_copy_for_wildcard: false,
-        }
+        FrameSource::new(ts, enc, bits)
     }
 
     /// Native little-endian 16-bit frames with a copy available.
@@ -786,5 +967,200 @@ mod tests {
         ] {
             assert_eq!(media_type_for_ts(ts), None);
         }
+    }
+
+    #[test]
+    fn rendered_negotiation_single_and_multi() {
+        assert!(negotiate_rendered(&parse_accept(None), 0).is_err());
+
+        for h in [None, Some("*/*"), Some("image/*"), Some("image/jpeg")] {
+            let p = negotiate_rendered(&parse_accept(h), 1).unwrap();
+            assert_eq!(
+                p,
+                RenderedPlan {
+                    single_part: true,
+                    format: RenderedFormat::Jpeg,
+                }
+            );
+            assert_eq!(p.format.mime_type(), "image/jpeg");
+        }
+
+        let p = negotiate_rendered(&parse_accept(Some("image/png")), 1).unwrap();
+        assert_eq!(
+            p,
+            RenderedPlan {
+                single_part: true,
+                format: RenderedFormat::Png,
+            }
+        );
+        assert_eq!(p.format.mime_type(), "image/png");
+
+        let p = negotiate_rendered(
+            &parse_accept(Some("multipart/related; type=\"image/png\"")),
+            1,
+        )
+        .unwrap();
+        assert_eq!(
+            p,
+            RenderedPlan {
+                single_part: false,
+                format: RenderedFormat::Png,
+            }
+        );
+
+        let p = negotiate_rendered(
+            &parse_accept(Some("multipart/related; type=\"image/jpeg\"")),
+            3,
+        )
+        .unwrap();
+        assert_eq!(
+            p,
+            RenderedPlan {
+                single_part: false,
+                format: RenderedFormat::Jpeg,
+            }
+        );
+
+        // Multi-part count > 1 rejects bare single-part image/* essence, keeps wildcards/multipart.
+        assert!(negotiate_rendered(&parse_accept(Some("image/jpeg")), 2).is_err());
+        assert!(negotiate_rendered(&parse_accept(Some("image/png")), 2).is_err());
+        let p = negotiate_rendered(&parse_accept(Some("image/png, */*;q=0.5")), 2).unwrap();
+        assert_eq!(
+            p,
+            RenderedPlan {
+                single_part: false,
+                format: RenderedFormat::Jpeg,
+            }
+        );
+
+        // q-value priority and q=0 exclusion.
+        let p = negotiate_rendered(
+            &parse_accept(Some("image/jpeg;q=0.7, image/png;q=0.9")),
+            1,
+        )
+        .unwrap();
+        assert_eq!(p.format, RenderedFormat::Png);
+
+        assert!(negotiate_rendered(&parse_accept(Some("image/jpeg;q=0")), 1).is_err());
+        assert!(negotiate_rendered(&parse_accept(Some("application/dicom+json")), 1).is_err());
+        assert!(negotiate_rendered(&parse_accept(Some("multipart/related")), 1).is_err());
+    }
+
+    #[test]
+    fn transcode_rle_jpeg_htj2k_lossy_and_native() {
+        let mut native = FrameSource::new(LE, false, 16);
+        native.can_transcode_rle = true;
+        native.can_transcode_jpeg = true;
+        native.can_transcode_htj2k_lossy = true;
+
+        // RLE transcode
+        let p = frames("image/dicom-rle", &native, 1).unwrap();
+        assert!(p.single_part && !p.use_copy && !p.byte_swap);
+        assert_eq!(p.transcode_to, Some(RLE));
+        assert_eq!(
+            p.part_content_type,
+            format!("image/dicom-rle; transfer-syntax={RLE}")
+        );
+
+        // JPEG baseline transcode
+        let p = frames("multipart/related; type=\"image/jpeg\"", &native, 2).unwrap();
+        assert!(!p.single_part && !p.use_copy);
+        assert_eq!(p.transcode_to, Some(JPEG_BASELINE));
+        assert_eq!(
+            p.part_content_type,
+            format!("image/jpeg; transfer-syntax={JPEG_BASELINE}")
+        );
+        // Non-baseline JPEG is not transcoded when stored is native.
+        assert!(
+            frames("image/jpeg; transfer-syntax=1.2.840.10008.1.2.4.70", &native, 1).is_err()
+        );
+
+        // HTJ2K lossy requires explicit .203 transfer syntax.
+        assert!(frames("image/jphc", &native, 1).is_err());
+        let p = frames(
+            &format!("image/jphc; transfer-syntax={HTJ2K_LOSSY}"),
+            &native,
+            1,
+        )
+        .unwrap();
+        assert!(p.single_part);
+        assert_eq!(p.transcode_to, Some(HTJ2K_LOSSY));
+        assert_eq!(
+            p.part_content_type,
+            format!("image/jphc; transfer-syntax={HTJ2K_LOSSY}")
+        );
+
+        let p = frames(
+            &format!("*/*; transfer-syntax={HTJ2K_LOSSY}"),
+            &native,
+            2,
+        )
+        .unwrap();
+        assert!(!p.single_part);
+        assert_eq!(p.transcode_to, Some(HTJ2K_LOSSY));
+        assert_eq!(
+            p.part_content_type,
+            format!("image/jphc; transfer-syntax={HTJ2K_LOSSY}")
+        );
+
+        let p = frames(
+            &format!("application/octet-stream; transfer-syntax={HTJ2K_LOSSY}"),
+            &native,
+            1,
+        )
+        .unwrap();
+        assert_eq!(p.transcode_to, Some(HTJ2K_LOSSY));
+        assert_eq!(
+            p.part_content_type,
+            format!("{OCTET}; transfer-syntax={HTJ2K_LOSSY}")
+        );
+
+        // Wildcard */* without explicit ts still serves stored without transcoding.
+        let p = frames("*/*", &native, 1).unwrap();
+        assert_eq!(p.transcode_to, None);
+        assert_eq!(p.part_content_type, format!("{OCTET}; transfer-syntax={LE}"));
+
+        // Encapsulated -> native decode.
+        let mut enc = FrameSource::new(JPEG, true, 8);
+        enc.can_decode_to_native = true;
+        enc.can_transcode_rle = true;
+        // Passthrough takes priority when stored already satisfies request.
+        let p = frames("image/jpeg", &enc, 1).unwrap();
+        assert_eq!(p.transcode_to, None);
+        let p = frames(OHIF, &enc, 1).unwrap();
+        assert_eq!(p.transcode_to, None);
+        // Plain octet-stream or explicit LE decodes to native LE.
+        let p = frames(DWC, &enc, 2).unwrap();
+        assert_eq!(p.transcode_to, Some(LE_EXPLICIT));
+        assert_eq!(
+            p.part_content_type,
+            format!("{OCTET}; transfer-syntax={LE_EXPLICIT}")
+        );
+        let p = frames(
+            &format!("application/octet-stream; transfer-syntax={LE_EXPLICIT}"),
+            &enc,
+            1,
+        )
+        .unwrap();
+        assert_eq!(p.transcode_to, Some(LE_EXPLICIT));
+        // Encapsulated JPEG -> RLE transcode.
+        let p = frames("image/dicom-rle", &enc, 1).unwrap();
+        assert_eq!(p.transcode_to, Some(RLE));
+
+        // Copy has priority over lossy HTJ2K transcode for plain image/jphc,
+        // while explicit .203 uses lossy transcode.
+        let mut both = copyable(false);
+        both.can_transcode_htj2k_lossy = true;
+        let p = frames("image/jphc", &both, 1).unwrap();
+        assert!(p.use_copy);
+        assert_eq!(p.transcode_to, None);
+        let p = frames(
+            &format!("image/jphc; transfer-syntax={HTJ2K_LOSSY}"),
+            &both,
+            1,
+        )
+        .unwrap();
+        assert!(!p.use_copy);
+        assert_eq!(p.transcode_to, Some(HTJ2K_LOSSY));
     }
 }

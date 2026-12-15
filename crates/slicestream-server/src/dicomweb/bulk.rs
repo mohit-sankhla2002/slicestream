@@ -96,13 +96,7 @@ pub async fn bulk(
     // Values other than pixel data are sent as stored: little-endian, or
     // big-endian for an Explicit VR Big Endian instance.
     let stored = if big_endian { EXPLICIT_BE } else { EXPLICIT_LE };
-    let src = FrameSource {
-        transfer_syntax: stored,
-        encapsulated: false,
-        bits_allocated: 8,
-        copy_possible: false,
-        prefer_copy_for_wildcard: false,
-    };
+    let src = FrameSource::new(stored, false, 8);
     let plan = match negotiate_frames(&accept_ranges(&headers), &src, 1) {
         Ok(p) => p,
         Err(e) => return plain(StatusCode::NOT_ACCEPTABLE, e.0),

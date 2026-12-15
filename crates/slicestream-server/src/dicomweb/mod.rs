@@ -22,6 +22,7 @@ mod frames;
 mod metadata;
 pub mod qido;
 mod qido_json;
+mod rendered;
 mod retrieve;
 
 pub(crate) const DICOM_JSON: &str = "application/dicom+json";
@@ -66,6 +67,38 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route(
             "/dicom-web/studies/{study}/series/{series}/instances/{instance}/bulk/{*path}",
             get(bulk::bulk),
+        )
+        .route(
+            "/dicom-web/studies/{study}/rendered",
+            get(rendered::study_rendered),
+        )
+        .route(
+            "/dicom-web/studies/{study}/thumbnail",
+            get(rendered::study_thumbnail),
+        )
+        .route(
+            "/dicom-web/studies/{study}/series/{series}/rendered",
+            get(rendered::series_rendered),
+        )
+        .route(
+            "/dicom-web/studies/{study}/series/{series}/thumbnail",
+            get(rendered::series_thumbnail),
+        )
+        .route(
+            "/dicom-web/studies/{study}/series/{series}/instances/{instance}/rendered",
+            get(rendered::instance_rendered),
+        )
+        .route(
+            "/dicom-web/studies/{study}/series/{series}/instances/{instance}/thumbnail",
+            get(rendered::instance_thumbnail),
+        )
+        .route(
+            "/dicom-web/studies/{study}/series/{series}/instances/{instance}/frames/{list}/rendered",
+            get(rendered::frames_rendered),
+        )
+        .route(
+            "/dicom-web/studies/{study}/series/{series}/instances/{instance}/frames/{frame}/thumbnail",
+            get(rendered::frame_thumbnail),
         )
         // JSON compresses well; pixel data and multipart bodies do not.
         .layer(

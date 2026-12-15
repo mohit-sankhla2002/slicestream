@@ -8,13 +8,26 @@
 
 mod conformance;
 mod encode;
+pub mod jpeg;
 mod levels;
+pub mod render;
+pub mod rle;
 mod samples;
+pub mod transcode;
 
 pub use conformance::check_conformance;
-pub use encode::{Encoded, decode_full, encode, encode_verified, encode_verified_with};
+pub use encode::{
+    DecodedPlane, Encoded, HTJ2K_LOSSY, decode_full, decode_resolution, encode, encode_lossy,
+    encode_verified, encode_verified_with,
+};
+pub use jpeg::{DecodedJpeg, JPEG_BASELINE, decode_jpeg, encode_jpeg_8bit};
 pub use levels::{decomposition_levels, preview_level};
+pub use render::{
+    RenderOptions, RenderedFormat, ViewportSpec, WindowOverride, encode_png, render_frame,
+};
+pub use rle::{RLE_LOSSLESS, decode_rle, encode_rle};
 pub use samples::{MAX_PIXELS, NotEligible, eligibility, samples};
+pub use transcode::{EXPLICIT_VR_LE, can_transcode, transcode_frame};
 
 /// Transfer syntax of the copies: HTJ2K Lossless, RPCL progression.
 pub const HTJ2K_RPCL: &str = "1.2.840.10008.1.2.4.202";

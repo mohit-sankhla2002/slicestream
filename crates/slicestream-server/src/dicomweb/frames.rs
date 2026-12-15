@@ -17,7 +17,10 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::Response;
 use futures_util::{Stream, stream};
-use slicestream_codec::eligibility;
+use slicestream_codec::{
+    CodecError, EXPLICIT_VR_LE, HTJ2K_LOSSY, JPEG_BASELINE, RLE_LOSSLESS, can_transcode,
+    eligibility, transcode_frame,
+};
 use slicestream_core::frame::{read_frame_bytes, swap_to_little_endian};
 use slicestream_core::{Error as FrameError, FrameInfo};
 use slicestream_dicomweb::{
@@ -33,7 +36,7 @@ use crate::AppState;
 use crate::config::Htj2kMode;
 
 /// Most frame numbers one request may list.
-const MAX_LISTED: usize = 4096;
+pub(super) const MAX_LISTED: usize = 4096;
 
 pub(crate) const EXPLICIT_LE: &str = "1.2.840.10008.1.2.1";
 pub(crate) const EXPLICIT_BE: &str = "1.2.840.10008.1.2.2";
@@ -64,7 +67,7 @@ pub async fn frames(
 
 /// `{list}`: comma-separated decimal numbers (digits only), at most
 /// [`MAX_LISTED`]. `None` when malformed. Range is checked later.
-fn parse_list(list: &str) -> Option<Vec<u32>> {
+pub(super) fn parse_list(list: &str) -> Option<Vec<u32>> {
     let mut out = Vec::new();
     for item in list.split(',') {
         if out.len() == MAX_LISTED || item.is_empty() || !item.bytes().all(|b| b.is_ascii_digit()) {
@@ -84,7 +87,7 @@ pub(super) enum Wanted {
 }
 
 /// Where the frames of an instance are read from.
-enum Source {
+pub(super) enum Source {
     /// Positioned reads at the offsets the scan recorded.
     Table(FrameTable),
     /// A whole-file parse per frame.
@@ -102,12 +105,14 @@ enum Source {
 
 /// Why a frame could not be read.
 #[derive(Debug)]
-enum ReadError {
+pub(super) enum ReadError {
     Frame(FrameError),
     /// The HTJ2K encode failed.
     Encode(IngestError),
     /// The instance's blob changed during the encode.
     Replaced,
+    /// On-demand frame transcoding failed.
+    Transcode(CodecError),
 }
 
 impl std::fmt::Display for ReadError {
@@ -116,6 +121,7 @@ impl std::fmt::Display for ReadError {
             ReadError::Frame(e) => e.fmt(f),
             ReadError::Encode(e) => write!(f, "HTJ2K encode failed: {e}"),
             ReadError::Replaced => f.write_str("the instance was replaced during the encode"),
+            ReadError::Transcode(e) => write!(f, "frame transcode failed: {e}"),
         }
     }
 }
@@ -164,6 +170,10 @@ pub(super) async fn respond(
             && state.htj2k.mode != Htj2kMode::Off
             && eligibility(info).is_ok(),
         prefer_copy_for_wildcard: state.htj2k.prefer_for_wildcard,
+        can_transcode_rle: listed && can_transcode(info, RLE_LOSSLESS),
+        can_transcode_jpeg: listed && can_transcode(info, JPEG_BASELINE),
+        can_transcode_htj2k_lossy: listed && can_transcode(info, HTJ2K_LOSSY),
+        can_decode_to_native: listed && encapsulated && can_transcode(info, EXPLICIT_VR_LE),
     };
     let accept = accept_ranges(headers);
     let mut plan = match negotiate_frames(&accept, &src, count) {
@@ -208,6 +218,7 @@ pub(super) async fn respond(
                 info: info.clone(),
                 big_endian: inst.transfer_syntax == EXPLICIT_BE,
                 swap: plan.byte_swap,
+                transcode_to: plan.transcode_to,
             });
             match reader.read(first_number).await {
                 Ok(f) => (reader, f),
@@ -305,6 +316,7 @@ async fn copy_first_frame(
             info: info.clone(),
             big_endian: false,
             swap: false,
+            transcode_to: None,
         })
     };
     // The copy made from the blob being served, never another one.
@@ -350,11 +362,21 @@ async fn copy_first_frame(
 const ENCODE_FAILED: &str = "the frames could not be encoded";
 
 /// The response for a first frame that could not be read.
-fn read_error(reader: &FrameReader, e: ReadError) -> Response {
+pub(super) fn read_error(reader: &FrameReader, e: ReadError) -> Response {
     match e {
         ReadError::Frame(e) => read_failed(reader, &e),
         ReadError::Encode(e) => encode_failed(e),
         ReadError::Replaced => replaced(),
+        ReadError::Transcode(CodecError::BadFrame(msg) | CodecError::NotEligible(msg)) => {
+            plain(StatusCode::UNSUPPORTED_MEDIA_TYPE, msg)
+        }
+        ReadError::Transcode(e) => {
+            tracing::error!(blob = %reader.blob.to_hex(), "frame transcode failed: {e}");
+            plain(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "the frame could not be transcoded".into(),
+            )
+        }
     }
 }
 
@@ -453,7 +475,7 @@ fn replaced() -> Response {
 
 /// The frame table when the scan recorded one; a whole-file parse when it
 /// recorded no file offsets or has not run yet.
-fn frame_source(data: Option<StoredData>) -> Result<Source, Box<Response>> {
+pub(super) fn frame_source(data: Option<StoredData>) -> Result<Source, Box<Response>> {
     match data {
         Some(data) if data.offsets_valid => match (data.frames, data.problem) {
             (Some(table), _) => Ok(Source::Table(table)),
@@ -502,26 +524,30 @@ fn read_failed(reader: &FrameReader, e: &FrameError) -> Response {
 /// The error for a frame read whose task failed (panicked). The panic
 /// message may name paths: it is logged, and the response says only that
 /// the read failed.
-fn join_failed(e: tokio::task::JoinError) -> FrameError {
+pub(super) fn join_failed(e: tokio::task::JoinError) -> FrameError {
     tracing::error!("frame read task failed: {e}");
     FrameError::Unsupported("frame read failed".into())
 }
 
-/// Reads the frames of one instance in the byte order the plan asks for.
-struct FrameReader {
-    blobs: BlobStore,
-    blob: BlobHash,
-    source: Source,
-    info: FrameInfo,
+/// Reads the frames of one instance in the byte order (and optional target
+/// transfer syntax) the plan asks for.
+pub(super) struct FrameReader {
+    pub(super) blobs: BlobStore,
+    pub(super) blob: BlobHash,
+    pub(super) source: Source,
+    pub(super) info: FrameInfo,
     /// Stored as Explicit VR Big Endian.
-    big_endian: bool,
+    pub(super) big_endian: bool,
     /// Swap each word to little-endian (from the plan).
-    swap: bool,
+    pub(super) swap: bool,
+    /// Optional target transfer syntax for on-demand transcoding.
+    pub(super) transcode_to: Option<&'static str>,
 }
 
 impl FrameReader {
-    /// Frame `number` (1-based): encoded now, or read from the blob store.
-    async fn read(self: &Arc<Self>, number: u32) -> Result<Bytes, ReadError> {
+    /// Frame `number` (1-based): encoded now, or read from the blob store (and
+    /// optionally transcoded).
+    pub(super) async fn read(self: &Arc<Self>, number: u32) -> Result<Bytes, ReadError> {
         if let Source::Transient { ingestor, id, blob } = &self.source {
             return encode_now(ingestor, *id, blob, number).await;
         }
@@ -588,17 +614,29 @@ impl FrameReader {
             && self.big_endian
             && self.info.bits_allocated > 8
             && cfg!(target_endian = "little");
-        if !restore && !self.swap {
-            return Ok(data);
+        let raw = if !restore && !self.swap {
+            data
+        } else {
+            let mut buf = Vec::from(data);
+            if restore {
+                swap_to_little_endian(&mut buf, 16);
+            }
+            if self.swap {
+                swap_to_little_endian(&mut buf, self.info.bits_allocated);
+            }
+            Bytes::from(buf)
+        };
+        if let Some(target_ts) = self.transcode_to {
+            let info_cloned = self.info.clone();
+            let transcoded = tokio::task::spawn_blocking(move || {
+                transcode_frame(&raw, &info_cloned, target_ts, 90)
+            })
+            .await
+            .map_err(|e| ReadError::Frame(join_failed(e)))?
+            .map_err(ReadError::Transcode)?;
+            return Ok(Bytes::from(transcoded));
         }
-        let mut buf = Vec::from(data);
-        if restore {
-            swap_to_little_endian(&mut buf, 16);
-        }
-        if self.swap {
-            swap_to_little_endian(&mut buf, self.info.bits_allocated);
-        }
-        Ok(Bytes::from(buf))
+        Ok(raw)
     }
 }
 
@@ -736,6 +774,7 @@ mod tests {
             },
             big_endian: false,
             swap: false,
+            transcode_to: None,
         };
         let res = read_failed(&reader, &join_failed(e));
         assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);

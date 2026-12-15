@@ -1,0 +1,19 @@
+[package]
+name = "slicestream-wasm"
+description = "Standalone WebAssembly HTJ2K decoder and grayscale windowing kernel for slicestream."
+readme = "../../README.md"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+openjph-core = "=0.1.0"
+
+[dev-dependencies]

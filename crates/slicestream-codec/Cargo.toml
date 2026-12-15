@@ -11,6 +11,10 @@ keywords.workspace = true
 categories.workspace = true
 
 [dependencies]
+crc32fast = "1.5.5"
+flate2 = "1.1.11"
+jpeg-decoder = "0.3.2"
+jpeg-encoder = "0.6.1"
 openjph-core = "=0.1.0"
 slicestream-core = { version = "0.1.0", path = "../slicestream-core" }
 thiserror = "2.0.21"

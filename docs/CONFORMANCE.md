@@ -429,6 +429,14 @@ BulkDataURIs.
 | `GET /dicom-web/studies/{study}/series/{series}/instances/{instance}/metadata` | DICOM JSON of one instance |
 | `GET /dicom-web/studies/{study}/series/{series}/instances/{instance}/frames/{list}` | Frames of one instance |
 | `GET /dicom-web/studies/{study}/series/{series}/instances/{instance}/bulk/{path}` | One bulk data value of one instance |
+| `GET /dicom-web/studies/{study}/rendered` | Rendered representative image of the study (`JPEG` or `PNG`) |
+| `GET /dicom-web/studies/{study}/series/{series}/rendered` | Rendered representative image of the series |
+| `GET /dicom-web/studies/{study}/series/{series}/instances/{instance}/rendered` | Rendered image(s) of one instance |
+| `GET /dicom-web/studies/{study}/series/{series}/instances/{instance}/frames/{list}/rendered` | Rendered frame(s) of one instance |
+| `GET /dicom-web/studies/{study}/thumbnail` | Thumbnail of the study's representative image |
+| `GET /dicom-web/studies/{study}/series/{series}/thumbnail` | Thumbnail of the series' representative image |
+| `GET /dicom-web/studies/{study}/series/{series}/instances/{instance}/thumbnail` | Thumbnail of one instance's representative frame |
+| `GET /dicom-web/studies/{study}/series/{series}/instances/{instance}/frames/{list}/thumbnail` | Thumbnail of a single frame (one frame number in `{list}`) |
 
 **Instances.** The response is `multipart/related; type="application/dicom"`,
 one part per instance, each part the stored file byte for byte. A part's
@@ -442,7 +450,7 @@ in the transfer syntax they were stored with. This is the same as Orthanc.
 A request for a specific `transfer-syntax` is answered only when every
 instance in the response is stored in it; otherwise 406.
 `transfer-syntax=*` and no `transfer-syntax` accept whatever is stored.
-Frames (below) can also be sent from an HTJ2K copy.
+Frames (below) can also be sent from an HTJ2K copy or transcoded on demand.
 
 **HTJ2K copies.** For an instance that qualifies, the server keeps a second
 file next to the stored one, holding every frame as an HTJ2K Lossless RPCL
@@ -521,19 +529,52 @@ type of the parts.
 
 | `Accept` asks for | Served |
 |---|---|
-| `application/octet-stream` (no transfer syntax) | Uncompressed little-endian pixels. Native little-endian data as stored. Big-endian data byte-swapped (Bits Allocated 16 or 32). Encapsulated data gives 406. Parts are `application/octet-stream; transfer-syntax=1.2.840.10008.1.2.1`. |
-| `application/octet-stream; transfer-syntax=*` | As stored (the HTJ2K copy with `prefer_for_wildcard = true`). Each part's `Content-Type` carries `transfer-syntax=<UID>`. |
-| `application/octet-stream; transfer-syntax=<UID>` | As stored if the UID matches, else 406. |
+| `application/octet-stream` (no transfer syntax) | Uncompressed little-endian pixels (`transfer-syntax=1.2.840.10008.1.2.1`). Native little-endian data as stored; big-endian data byte-swapped (Bits Allocated 16 or 32); supported encapsulated frames decoded on demand to native little-endian. Unsupported encapsulated formats give 406. |
+| `application/octet-stream; transfer-syntax=*` | As stored (or the HTJ2K copy when `[htj2k] prefer_for_wildcard = true`); if encapsulated and not accepted otherwise, may decode to `1.2.840.10008.1.2.1`. Each part's `Content-Type` carries `transfer-syntax=<UID>`. |
+| `application/octet-stream; transfer-syntax=<UID>` | As stored if the UID matches; else the HTJ2K copy for `.202`; else transcoded on demand when `<UID>` is a supported target (`1.2.840.10008.1.2.1`, `1.2.840.10008.1.2.5`, `1.2.840.10008.1.2.4.50`, `1.2.840.10008.1.2.4.203`); else 406. |
 | `image/jphc`, with no transfer syntax, `*`, `1.2.840.10008.1.2.4.201` or `1.2.840.10008.1.2.4.202` | The HTJ2K copy (`.202`) when the instance is eligible and copies are on; each part is `image/jphc; transfer-syntax=1.2.840.10008.1.2.4.202`. An instance already stored as HTJ2K is sent as stored (no copy is made of it). Else, 406. |
-| `application/octet-stream; transfer-syntax=1.2.840.10008.1.2.4.202` | The HTJ2K copy, as above, else 406. |
+| `image/jphc; transfer-syntax=1.2.840.10008.1.2.4.203` | Stored as `.203` if already HTJ2K Lossy, else transcoded on demand to HTJ2K Lossy (`.203`) for eligible 1-sample frames, else 406. |
 | `*/*`, `image/*` or `application/*`, with `transfer-syntax=1.2.840.10008.1.2.4.202` or `.201` | The HTJ2K copy (an `application/*` range gets `application/octet-stream` parts, the others `image/jphc`). When no copy can be served, that range is not acceptable and the next range in `Accept` is tried, else 406. An instance already stored in that syntax is sent as stored. |
-| `image/jpeg`, `image/jls`, `image/jp2`, `image/jxl`, `image/dicom-rle` (with or without a transfer syntax), and `image/jphc` with another transfer syntax | As stored if the stored transfer syntax belongs to that media type (and matches the requested one, if given), else 406. |
+| `*/*`, `image/*` or `application/*`, with `transfer-syntax=1.2.840.10008.1.2.4.203`, `1.2.840.10008.1.2.5`, `1.2.840.10008.1.2.4.50`, or `1.2.840.10008.1.2.1` | As stored if matching, else transcoded on demand when eligible (`application/*` yields `application/octet-stream`; `*/*` and `image/*` yield `image/jphc`, `image/dicom-rle`, or `image/jpeg` respectively; `1.2.840.10008.1.2.1` yields `application/octet-stream` except for `image/*`), else 406. |
+| `image/dicom-rle` (no syntax, `*`, or `1.2.840.10008.1.2.5`) | As stored if RLE, else transcoded on demand to RLE Lossless (`1.2.840.10008.1.2.5`) when eligible, else 406. |
+| `image/jpeg` (no syntax, `*`, or `1.2.840.10008.1.2.4.50`) | As stored if JPEG (any supported JPEG syntax for no syntax/`*`), else transcoded on demand to JPEG Baseline (`1.2.840.10008.1.2.4.50`) when eligible, else 406. |
+| `image/jls`, `image/jp2`, `image/jxl` (with or without a transfer syntax), and `image/jpeg` / `image/jphc` with other transfer syntaxes | As stored if the stored transfer syntax belongs to that media type (and matches the requested one, if given), else 406. |
 | `*/*`, or no `Accept` | As stored: the image media type of the stored transfer syntax, or `application/octet-stream` for native data. With `[htj2k] prefer_for_wildcard = true`, the HTJ2K copy when one can be served, else as stored. |
 
 `Accept` may list several choices, with q-values. The `type` parameter works
 with and without quotes. A bare media type (not wrapped in
 `multipart/related`) gets the frame itself as the body, and only when the
 request names one frame; for more it gets 406.
+
+**On-demand frame transcoding.** Negotiation checks HTJ2K copy eligibility
+first, then stored passthrough, and falls back to on-demand frame transcoding
+when the stored syntax does not directly satisfy `Accept`:
+
+- *Supported sources:* native uncompressed (`1.2.840.10008.1.2`,
+  `1.2.840.10008.1.2.1`, `1.2.840.10008.1.2.2`), RLE Lossless
+  (`1.2.840.10008.1.2.5`), JPEG (`1.2.840.10008.1.2.4.50`, `.51`, `.57`, `.70`),
+  and HTJ2K (`1.2.840.10008.1.2.4.201`, `.202`, `.203`), with 8 or 16
+  `BitsAllocated`, `1 <= BitsStored <= BitsAllocated`, `1` or `3`
+  `SamplesPerPixel` (`BitsAllocated = 8` for 3-sample JPEG sources), and at most
+  67,108,864 pixels per frame.
+- *Supported targets:*
+  - `1.2.840.10008.1.2.1` (Explicit VR Little Endian): decodes encapsulated
+    sources (1 or 3 samples, 8 or 16 bit) to native little-endian pixel bytes.
+  - `1.2.840.10008.1.2.5` (RLE Lossless): encodes 1- or 3-sample, 8- or 16-bit
+    frames as PS3.5 Annex G PackBits RLE segments.
+  - `1.2.840.10008.1.2.4.50` (JPEG Baseline): encodes 1-sample (8- or 16-bit)
+    and 3-sample 8-bit frames. 16-bit or signed grayscale frames are scaled to
+    8-bit using the frame's Modality LUT (`RescaleSlope` / `RescaleIntercept`)
+    and VOI window (`WindowCenter` / `WindowWidth`, or sample min/max).
+  - `1.2.840.10008.1.2.4.202` (HTJ2K Lossless RPCL): served from cached or
+    on-demand HTJ2K copies for eligible 1-sample native frames (and supported in
+    `slicestream-codec` for 1-sample frames).
+  - `1.2.840.10008.1.2.4.203` (HTJ2K Lossy, 9/7 irreversible wavelet in RPCL
+    order): requires explicit `transfer-syntax=1.2.840.10008.1.2.4.203`;
+    supported for 1-sample 8- or 16-bit frames.
+- JPEG-LS (`image/jls`), JPEG 2000 Part 1 (`image/jp2`), and JPEG XL
+  (`image/jxl`) are not transcoded on demand and are served only when already
+  stored in that syntax.
 
 **HTJ2K answers.** `[htj2k] prefer_for_wildcard` (default `false`) decides
 what `transfer-syntax=*`, `*/*` and a missing `Accept` get: by default the
@@ -589,13 +630,55 @@ A path that is not a bulk value of the instance gets 404. For an instance
 with no recorded offsets (not scanned yet), the file is parsed and the value
 of the element at that path is sent.
 
+**Rendered and thumbnail (`/rendered`, `/thumbnail`).** Both resources
+rasterize DICOM frames (native uncompressed, RLE Lossless, JPEG Baseline/Extended/Lossless,
+and HTJ2K) to `image/jpeg` or `image/png`, applying Modality LUT
+(`RescaleSlope` / `RescaleIntercept`), VOI LUT windowing (`MONOCHROME1`
+inverted), and optional viewport cropping/resizing.
+
+- *Representative selection:* study- and series-level `/rendered` and `/thumbnail`
+  select the middle image instance in storage/slice order and its middle
+  frame. Instance-level `/thumbnail` selects the middle frame of that instance;
+  instance-level `/rendered` renders every frame of the instance. Frame-level
+  `/rendered` renders the 1-based frame list `{list}` (same syntax as
+  `/frames/{list}`); frame-level `/thumbnail` accepts only a single 1-based
+  frame number (`400` for malformed or multi-frame `{list}`).
+- *Query parameters:*
+  - `window=center,width[,function]`: finite floats with `width > 0` and
+    optional `LINEAR` (default) or `LINEAR_EXACT` function (case-sensitive;
+    other functions return `400`). When omitted, uses the frame's stored
+    `WindowCenter`/`WindowWidth` if valid, or falls back to the rescaled
+    sample min/max range.
+  - `viewport=vw,vh[,sx,sy,sw,sh]`: target dimensions `vw`, `vh` in `1..=8192`,
+    with optional finite source-space crop `(sx, sy, sw, sh)` (omitted
+    `sx`/`sy` default to `0`; non-zero `sw`/`sh` required if crop is present;
+    negative `sw` or `sh` flips horizontally or vertically). When omitted on
+    `/thumbnail`, defaults to `128x128` aspect-fit.
+  - `quality=1..=100`: JPEG quality (default `90`); ignored for PNG output.
+  - Repeated `window`, `viewport`, or `quality` parameters, out-of-range values,
+    or invalid percent-encoding return `400`. Unknown query parameters are
+    ignored per PS3.18 8.3.
+- *`Accept` negotiation:* supports `image/jpeg` and `image/png`. Single-part
+  responses (all `/thumbnail` routes, study/series `/rendered`, single-frame
+  instance/frame `/rendered`) accept bare `image/jpeg`, `image/png`, `image/*`,
+  `*/*`, or no `Accept` (defaulting wildcards to `image/jpeg`), as well as
+  `multipart/related; type="image/jpeg"` or `type="image/png"`. Multi-frame
+  `/rendered` requires `multipart/related` (or `image/*` / `*/*` / missing
+  `Accept`, which select `multipart/related; type="image/jpeg"`). Bare
+  `image/jpeg` / `image/png` on multi-frame `/rendered`, `q=0`, or unsupported
+  media types return `406`.
+- *Unsupported source codecs:* frames stored in a transfer syntax or pixel
+  format that cannot be decoded for rendering (such as JPEG-LS, JPEG 2000 Part 1,
+  or JPEG XL) return `415`.
+
 | HTTP status | Meaning |
 |---|---|
-| 200 | Instances, metadata, frames or bulk data found |
-| 400 | A malformed frame list: not digits, an empty item, or more than 4,096 numbers |
-| 404 | Unknown study, series or instance, or a series that is not in that study. Also: a frame number of 0 or above Number of Frames; frames of an object that is not an image; frames or Pixel Data of an image without Pixel Data (`no pixel data`); a bulk data path the instance does not have. |
+| 200 | Instances, metadata, frames, bulk data, rendered images or thumbnails found |
+| 400 | A malformed frame list: not digits, an empty item, or more than 4,096 numbers; invalid `/rendered` or `/thumbnail` query parameters; or multi-frame `{list}` on `/thumbnail` |
+| 404 | Unknown study, series or instance, or a series that is not in that study. Also: a frame number of 0 or above Number of Frames; frames/rendered/thumbnail of an object that is not an image; frames or Pixel Data of an image without Pixel Data (`no pixel data`); a bulk data path the instance does not have. |
 | 206 | A satisfiable `Range` on a single HTJ2K frame |
-| 406 | No acceptable media type or transfer syntax (also a bare media type for several instances or frames, and an explicit HTJ2K request that cannot be served from a copy) |
+| 406 | No acceptable media type or transfer syntax (also a bare media type for several instances, frames, or multi-frame `/rendered`, and an explicit HTJ2K request that cannot be served from a copy) |
+| 415 | Stored transfer syntax or pixel format cannot be decoded for `/rendered` or `/thumbnail` |
 | 416 | A `Range` outside the HTJ2K frame answer; `Content-Range: bytes */<length>` |
 | 500 | An instance has no metadata (for example its object is over 64 MiB). Frames that cannot be located: encapsulated pixel data with no usable offset table (`frame boundaries unknown`), with more than 1,048,576 fragments (`too many fragments (N)`, N the number of fragments), or pixel data shorter than its frames (`pixel data truncated`, `pixel data too short`). A stored file that cannot be read. The plain-text body says why. |
 | 503 | Frames or bulk data of an instance that was overwritten twice while the request read it. Try again. |

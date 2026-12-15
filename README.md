@@ -2,13 +2,15 @@
 
 **A fast, memory-safe DICOM server in Rust that streams slices to the browser in the order the user scrolls through them.**
 
-> Status: early (v0.1). The streaming core works end to end, with a browser test console.
-> Instances can be stored over STOW-RS, a single-file upload or DIMSE C-STORE
-> (on local disk or S3/GCS/Azure object storage with a local LRU cache), and read
-> back over DICOMweb (QIDO-RS and WADO-RS) or DIMSE Query/Retrieve (C-FIND,
-> C-MOVE, C-GET), so [OHIF](#use-with-ohif) and standard PACS/modalities work with
-> no plugin. Study stability tracking (`GET /api/studies`, SSE `study_stable`
-> events) is included.
+> Status: early (v0.1, M4 complete). The streaming core, progressive HTJ2K
+> codec pipeline, and browser WASM decoder work end to end, with a browser test
+> console. Instances can be stored over STOW-RS, a single-file upload, or DIMSE
+> C-STORE (on local disk or S3/GCS/Azure object storage with a local LRU cache),
+> and read back over DICOMweb (QIDO-RS and WADO-RS, including `/rendered`,
+> `/thumbnail`, and on-demand frame transcoding) or DIMSE Query/Retrieve
+> (C-FIND, C-MOVE, C-GET), so [OHIF](#use-with-ohif) and standard
+> PACS/modalities work with no plugin. Study stability tracking
+> (`GET /api/studies`, SSE `study_stable` events) is included.
 > Not for clinical use.
 
 ![The slicestream test console after uploading a 120-slice phantom](docs/images/console.png)
@@ -47,8 +49,9 @@ custom protocol only helps if clients can adopt it in a few lines of code.
 | Simple deployment | One static binary, small Docker image, low memory use. |
 
 Trade-offs: the Rust medical-imaging ecosystem is younger than DCMTK or pydicom.
-Some codecs (JPEG 2000, HTJ2K) still mean wrapping C libraries (OpenJPEG, OpenJPH)
-for now.
+HTJ2K runs in pure Rust via vendored `openjph-core` (on both server and WASM,
+with no C/C++ toolchain required), alongside RLE Lossless and JPEG Baseline,
+while some codecs such as JPEG-LS and JPEG 2000 Part 1 remain unimplemented.
 
 ## What works today
 
@@ -63,10 +66,19 @@ for now.
   and study stability tracking (`stable_at`). At ingest it records where each
   frame and each large value sits in the file, and stores the instance's DICOM
   JSON.
-- `slicestream-dicomweb`: QIDO-RS query parsing, `Accept` negotiation,
+- `slicestream-dicomweb`: QIDO-RS query parsing, `/rendered` and `/thumbnail`
+  query parsing (`window`, `viewport`, `quality`), `Accept` negotiation
+  (including `image/jpeg`, `image/png`, and on-demand frame transcoding),
   the `multipart/related` writer, `Range` parsing and URL helpers.
-- `slicestream-codec`: lossless HTJ2K (RPCL) encoding of native monochrome
-  frames, with a sample-by-sample check of every copy.
+- `slicestream-codec`: lossless and lossy HTJ2K (`openjph-core`, with
+  sample-by-sample verification of lossless RPCL copies), DICOM RLE Lossless,
+  JPEG Baseline, on-demand frame transcoding (`Explicit VR Little Endian`,
+  `RLE Lossless`, `JPEG Baseline`, `HTJ2K Lossless RPCL`, `HTJ2K Lossy`), and
+  `/rendered` / `/thumbnail` rasterization (`PNG` and `JPEG` with Modality/VOI
+  windowing and viewport scaling/cropping).
+- `slicestream-wasm`: standalone `wasm32` HTJ2K decoder and DICOM grayscale
+  windowing kernel (`openjph-core`), compiled to `web/lib/htj2k_decoder.wasm`
+  for progressive in-browser rendering.
 - `slicestream-archive`: opens ZIP, 7z, RAR, tar, tar.gz and plain gzip
   files (nested in any combination) and finds DICOM and NIfTI files inside,
   with limits against zip bombs.
@@ -77,8 +89,9 @@ for now.
   the `GET /api/events/studies` SSE stream), and a WebSocket stream that changes
   its send order on every scroll event. It also accepts STOW-RS uploads, serves
   the DICOMweb read routes (QIDO-RS search; WADO-RS instances, metadata, frames
-  and bulk data), and runs the DIMSE SCP. The series list comes from the storage
-  index, so new instances are streamable at once.
+  with on-demand transcoding, bulk data, `/rendered`, and `/thumbnail`), and
+  runs the DIMSE SCP. The series list comes from the storage index, so new
+  instances are streamable at once.
 - `web/`: a dependency-free browser test console, served by the server itself:
   - **Upload**: drop files or a folder and send them one request each, over
     STOW-RS or as single files, with an optional bearer token.
@@ -90,8 +103,10 @@ for now.
   - **Process**: live CPU, memory, disk, ingest latency and connection counts
     for the server process, with the last five minutes as charts.
   - **Stored series**: every series in storage, updated as instances arrive.
-  - **Viewer**: click a series to scroll through it (mouse wheel or arrow keys)
-    over the streaming WebSocket.
+  - **Viewer**: click a series to scroll through it (mouse wheel, arrow keys,
+    or scrub bar) over the streaming WebSocket, decoding native grayscale frames
+    and progressive HTJ2K (`?progressive=htj2k`) in-browser via
+    `slicestream-wasm` (`web/lib/htj2k_decoder.wasm`).
 
 - Archive ingest: DICOM inside archives goes through the normal ingest path.
   NIfTI volumes are stored as they are and linked to a patient or study when
@@ -172,8 +187,35 @@ Every setting has a default. To change them, copy
 | GET | `/dicom-web/studies/{study}/metadata` | WADO-RS: DICOM JSON of every instance of the study |
 | GET | `/dicom-web/studies/{study}/series/{series}/metadata` | WADO-RS: DICOM JSON of every instance of the series |
 | GET | `/dicom-web/studies/{study}/series/{series}/instances/{instance}/metadata` | WADO-RS: DICOM JSON of one instance |
-| GET | `/dicom-web/studies/{study}/series/{series}/instances/{instance}/frames/{list}` | WADO-RS: frames, for example `frames/1,3` |
+| GET | `/dicom-web/studies/{study}/series/{series}/instances/{instance}/frames/{list}` | WADO-RS: frames (e.g. `frames/1,3`), as stored, from HTJ2K copy, or transcoded on demand (`Explicit VR LE`, `RLE`, `JPEG Baseline`, `HTJ2K Lossless/Lossy`) |
 | GET | `/dicom-web/studies/{study}/series/{series}/instances/{instance}/bulk/{path}` | WADO-RS: one bulk data value (the `BulkDataURI`s in the metadata) |
+| GET | `/dicom-web/studies/{study}/rendered` | WADO-RS: rendered representative image (`image/jpeg` or `image/png`) |
+| GET | `/dicom-web/studies/{study}/series/{series}/rendered` | WADO-RS: rendered representative image of the series |
+| GET | `/dicom-web/studies/{study}/series/{series}/instances/{instance}/rendered` | WADO-RS: rendered frame(s) of one instance |
+| GET | `/dicom-web/studies/{study}/series/{series}/instances/{instance}/frames/{list}/rendered` | WADO-RS: rendered frame(s) (`multipart/related` for multiple frames) |
+| GET | `/dicom-web/studies/{study}/thumbnail` | WADO-RS: thumbnail of the study's representative image (default `128x128` aspect-fit) |
+| GET | `/dicom-web/studies/{study}/series/{series}/thumbnail` | WADO-RS: thumbnail of the series' representative image |
+| GET | `/dicom-web/studies/{study}/series/{series}/instances/{instance}/thumbnail` | WADO-RS: thumbnail of one instance's representative frame |
+| GET | `/dicom-web/studies/{study}/series/{series}/instances/{instance}/frames/{list}/thumbnail` | WADO-RS: thumbnail of a single frame |
+
+Examples of `/rendered`, `/thumbnail`, and on-demand frame transcoding:
+
+```sh
+# Rendered PNG with explicit VOI window and 512x512 viewport
+curl -H 'Accept: image/png' \
+  'http://127.0.0.1:8080/dicom-web/studies/{study}/series/{series}/instances/{instance}/frames/1/rendered?window=40,400&viewport=512,512' \
+  -o frame1.png
+
+# Series thumbnail (JPEG, default 128x128 aspect-fit, quality 85)
+curl -H 'Accept: image/jpeg' \
+  'http://127.0.0.1:8080/dicom-web/studies/{study}/series/{series}/thumbnail?quality=85' \
+  -o thumb.jpg
+
+# On-demand frame transcode to Lossy HTJ2K (1.2.840.10008.1.2.4.203) or RLE Lossless
+curl -H 'Accept: image/jphc; transfer-syntax=1.2.840.10008.1.2.4.203' \
+  'http://127.0.0.1:8080/dicom-web/studies/{study}/series/{series}/instances/{instance}/frames/1' \
+  -o frame1.j2c
+```
 
 The `/dicom-web` GET routes follow PS3.18. Media types, matching keys,
 status codes and every deviation are listed in
@@ -439,13 +481,14 @@ Set `enabled = false` to turn the SCP off.
 ```
 crates/slicestream-core     transport-agnostic library (index, frames, scheduler, protocol)
 crates/slicestream-store    ingest pipeline, blob store, SQLite index and instance scan
-crates/slicestream-dicomweb QIDO-RS parsing, Accept negotiation, multipart writer
+crates/slicestream-dicomweb QIDO-RS/WADO-RS query parsing, Accept negotiation, multipart writer
 crates/slicestream-archive  archive walking (ZIP/7z/RAR/tar/gzip), NIfTI header parsing
-crates/slicestream-codec    lossless HTJ2K encoding and verification (vendored openjph-core)
+crates/slicestream-codec    HTJ2K (lossless/lossy, openjph-core), RLE, JPEG Baseline, transcoding, PNG/JPEG rendering
+crates/slicestream-wasm     in-browser WASM HTJ2K decoder and grayscale windowing (openjph-core)
 crates/slicestream-dimse    DIMSE C-ECHO / C-STORE / C-FIND / C-MOVE / C-GET SCP
 crates/slicestream-server   reference HTTP + WebSocket server (axum/tokio)
 slicestream.example.toml    configuration with every default
-web/                        browser test console (upload, metrics, series, viewer)
+web/                        browser test console (upload, metrics, series, progressive WASM viewer)
 docs/ARCHITECTURE.md        target architecture and roadmap
 docs/PROTOCOL.md            language-neutral wire protocol spec
 docs/CONFORMANCE.md         DICOM conformance: DIMSE, STOW-RS, DICOMweb read

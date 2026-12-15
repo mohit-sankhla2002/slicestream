@@ -2680,9 +2680,13 @@ dependencies = [
 name = "slicestream-codec"
 version = "0.1.0"
 dependencies = [
+ "crc32fast",
  "dicom-core",
  "dicom-dictionary-std",
  "dicom-object",
+ "flate2",
+ "jpeg-decoder",
+ "jpeg-encoder",
  "openjph-core",
  "slicestream-core",
  "thiserror",
@@ -2810,6 +2814,13 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "slicestream-wasm"
+version = "0.1.0"
+dependencies = [
+ "openjph-core",
 ]
 
 [[package]]
