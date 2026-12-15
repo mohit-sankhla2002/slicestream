@@ -14,6 +14,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use slicestream_core::protocol::{self, ClientMessage};
 use slicestream_core::{PrefetchScheduler, Series};
+use slicestream_store::Ingestor;
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TryRecvError;
 
@@ -66,7 +67,8 @@ pub async fn stream_series(
             crate::progressive::run_progressive(socket, series, state).await
         } else {
             let scheduler = PrefetchScheduler::new(series.len(), state.scheduler);
-            run(socket, series, scheduler).await
+            let ingestor = Arc::clone(&state.ingestor);
+            run(socket, series, scheduler, ingestor).await
         };
         if let Err(e) = result {
             tracing::debug!("stream closed: {e}");
@@ -78,6 +80,7 @@ async fn run(
     socket: WebSocket,
     series: Arc<Series>,
     mut sched: PrefetchScheduler,
+    ingestor: Arc<Ingestor>,
 ) -> anyhow::Result<()> {
     let (mut tx, rx) = socket.split();
 
@@ -116,8 +119,7 @@ async fn run(
                 }
             };
 
-            let s = series.clone();
-            let frame = match tokio::task::spawn_blocking(move || s.load_frame(index)).await? {
+            let frame = match crate::catalog::load_slice_frame(&ingestor, &series, index).await {
                 Ok(f) => f,
                 Err(e) => {
                     tracing::warn!(index, "failed to load frame: {e}");

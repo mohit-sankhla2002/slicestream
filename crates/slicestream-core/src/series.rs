@@ -23,6 +23,7 @@ pub struct SliceRef {
     instance_number: Option<i64>,
     location: Option<FrameLocation>,
     instance: Option<i64>,
+    blob: Option<[u8; 32]>,
 }
 
 /// An ordered stack of slices belonging to one SeriesInstanceUID.
@@ -65,6 +66,7 @@ impl SliceRef {
             instance_number,
             location: None,
             instance: None,
+            blob: None,
         }
     }
 
@@ -89,6 +91,17 @@ impl SliceRef {
     /// The store's instance id, if recorded.
     pub fn instance(&self) -> Option<i64> {
         self.instance
+    }
+
+    /// Record the blob SHA-256 hash so async storage backends can address the blob.
+    pub fn with_blob(mut self, blob: [u8; 32]) -> SliceRef {
+        self.blob = Some(blob);
+        self
+    }
+
+    /// The blob SHA-256 hash, if recorded.
+    pub fn blob(&self) -> Option<[u8; 32]> {
+        self.blob
     }
 
     fn sort_key(&self) -> (f64, i64, u32) {

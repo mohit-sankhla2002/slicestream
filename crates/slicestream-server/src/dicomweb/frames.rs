@@ -10,7 +10,6 @@
 //! boundary is fixed per frame so that ranges from separate requests fit
 //! together.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::body::{Body, Bytes};
@@ -19,16 +18,14 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::Response;
 use futures_util::{Stream, stream};
 use slicestream_codec::eligibility;
-use slicestream_core::frame::{
-    FrameLocation, read_frame_at, read_frame_bytes, swap_to_little_endian,
-};
+use slicestream_core::frame::{read_frame_bytes, swap_to_little_endian};
 use slicestream_core::{Error as FrameError, FrameInfo};
 use slicestream_dicomweb::{
     ByteRange, FrameSource, Multipart, negotiate_frames, parse_range, resolve,
 };
 use slicestream_store::{
-    BlobHash, BlobKind, CopyFrames, CopyState, FrameTable, IngestError, Ingestor, InstanceRef,
-    StoredData,
+    BlobHash, BlobKind, BlobStore, CopyFrames, CopyState, FrameTable, IngestError, Ingestor,
+    InstanceRef, StoredData,
 };
 
 use super::{accept_ranges, find_instance_data, plain};
@@ -205,7 +202,8 @@ pub(super) async fn respond(
         Some(found) => found,
         None => {
             let reader = Arc::new(FrameReader {
-                path: state.ingestor.blobs().path_of(&inst.blob, BlobKind::Dicom),
+                blobs: state.ingestor.blobs().clone(),
+                blob: inst.blob,
                 source: stored,
                 info: info.clone(),
                 big_endian: inst.transfer_syntax == EXPLICIT_BE,
@@ -299,9 +297,10 @@ async fn copy_first_frame(
     info: &FrameInfo,
     number: u32,
 ) -> Result<(Arc<FrameReader>, Bytes), CopyFailure> {
-    let htj2k_reader = |path, source| {
+    let htj2k_reader = |blob, source| {
         Arc::new(FrameReader {
-            path,
+            blobs: state.ingestor.blobs().clone(),
+            blob,
             source,
             info: info.clone(),
             big_endian: false,
@@ -312,12 +311,11 @@ async fn copy_first_frame(
     let copy = state.ingestor.index().copy_for(inst.id, &inst.blob).await;
     match copy.map_err(|e| CopyFailure::Response(Box::new(encode_failed(IngestError::Index(e)))))? {
         Some(CopyState::Ready { blob, frames }) => {
-            let path = state.ingestor.blobs().path_of(&blob, BlobKind::Htj2k);
-            let reader = htj2k_reader(path, Source::Copy(frames));
+            let reader = htj2k_reader(blob, Source::Copy(frames));
             match reader.read(number).await {
                 Ok(f) => return Ok((reader, f)),
                 Err(e) => tracing::warn!(
-                    path = %reader.path.display(),
+                    blob = %reader.blob.to_hex(),
                     "HTJ2K copy unreadable, encoding the frames now: {e}"
                 ),
             }
@@ -331,7 +329,7 @@ async fn copy_first_frame(
         None => {}
     }
     let reader = htj2k_reader(
-        state.ingestor.blobs().path_of(&inst.blob, BlobKind::Dicom),
+        inst.blob,
         Source::Transient {
             ingestor: Arc::clone(&state.ingestor),
             id: inst.id,
@@ -491,8 +489,8 @@ fn read_failed(reader: &FrameReader, e: &FrameError) -> Response {
         FrameError::MissingAttribute(_) => plain(StatusCode::NOT_FOUND, "no pixel data".into()),
         FrameError::Unsupported(reason) => plain(StatusCode::INTERNAL_SERVER_ERROR, reason.clone()),
         _ => {
-            // I/O and parse errors name the blob path: log them, do not send them.
-            tracing::error!(path = %reader.path.display(), "frame unreadable: {e}");
+            // I/O and parse errors may name paths: log the blob hash, do not send them.
+            tracing::error!(blob = %reader.blob.to_hex(), "frame unreadable: {e}");
             plain(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "the stored file could not be read".into(),
@@ -511,7 +509,8 @@ fn join_failed(e: tokio::task::JoinError) -> FrameError {
 
 /// Reads the frames of one instance in the byte order the plan asks for.
 struct FrameReader {
-    path: PathBuf,
+    blobs: BlobStore,
+    blob: BlobHash,
     source: Source,
     info: FrameInfo,
     /// Stored as Explicit VR Big Endian.
@@ -521,43 +520,67 @@ struct FrameReader {
 }
 
 impl FrameReader {
-    /// Frame `number` (1-based): encoded now, or read on the blocking pool.
+    /// Frame `number` (1-based): encoded now, or read from the blob store.
     async fn read(self: &Arc<Self>, number: u32) -> Result<Bytes, ReadError> {
         if let Source::Transient { ingestor, id, blob } = &self.source {
             return encode_now(ingestor, *id, blob, number).await;
         }
-        let me = Arc::clone(self);
-        tokio::task::spawn_blocking(move || me.read_blocking(number))
-            .await
-            .unwrap_or_else(|e| Err(join_failed(e)))
-            .map_err(ReadError::Frame)
-    }
-
-    fn read_blocking(&self, number: u32) -> Result<Bytes, FrameError> {
         let frame = number - 1;
         let (data, parsed) = match &self.source {
             Source::Table(table) => {
                 let loc = table.location(frame).ok_or_else(|| {
-                    FrameError::Unsupported(format!("frame {number} is not in the frame table"))
+                    ReadError::Frame(FrameError::Unsupported(format!(
+                        "frame {number} is not in the frame table"
+                    )))
                 })?;
-                (read_frame_at(&self.path, &loc)?, false)
+                let data = self
+                    .blobs
+                    .read_frame_at(&self.blob, BlobKind::Dicom, &loc)
+                    .await
+                    .map_err(ReadError::Frame)?;
+                (data, false)
             }
-            Source::Parse => (read_frame_bytes(&self.path, frame, &self.info)?, true),
+            Source::Parse => {
+                let local = self
+                    .blobs
+                    .local_file(&self.blob, BlobKind::Dicom)
+                    .await
+                    .map_err(|source| {
+                        ReadError::Frame(FrameError::Io {
+                            path: self.blobs.path_of(&self.blob, BlobKind::Dicom),
+                            source,
+                        })
+                    })?;
+                let info = self.info.clone();
+                let data = tokio::task::spawn_blocking(move || {
+                    let res = read_frame_bytes(local.path(), frame, &info);
+                    drop(local);
+                    res
+                })
+                .await
+                .unwrap_or_else(|e| Err(join_failed(e)))
+                .map_err(ReadError::Frame)?;
+                (data, true)
+            }
             Source::Copy(frames) => {
                 let f = frames.0.get(frame as usize).ok_or_else(|| {
-                    FrameError::Unsupported(format!("frame {number} is not in the HTJ2K copy"))
+                    ReadError::Frame(FrameError::Unsupported(format!(
+                        "frame {number} is not in the HTJ2K copy"
+                    )))
                 })?;
-                let loc = FrameLocation::Bytes {
-                    offset: f.offset,
-                    len: f.len,
-                };
-                (read_frame_at(&self.path, &loc)?, false)
+                let data = self
+                    .blobs
+                    .read_range(&self.blob, BlobKind::Htj2k, f.offset, f.len)
+                    .await
+                    .map_err(|source| {
+                        ReadError::Frame(FrameError::Io {
+                            path: self.blobs.path_of(&self.blob, BlobKind::Htj2k),
+                            source,
+                        })
+                    })?;
+                (data, false)
             }
-            Source::Transient { .. } => {
-                return Err(FrameError::Unsupported(
-                    "an encoded frame is not read from a file".into(),
-                ));
-            }
+            Source::Transient { .. } => unreachable!("handled above"),
         };
         // The parse decodes big-endian OW pixel data into native-endian
         // words. Put them back in stored order, which the plan starts from.
@@ -639,7 +662,7 @@ fn part_stream(parts: Parts) -> impl Stream<Item = std::io::Result<Bytes>> {
             }
             Err(e) => {
                 tracing::error!(
-                    path = %p.reader.path.display(),
+                    blob = %p.reader.blob.to_hex(),
                     frame = number,
                     "frame unreadable mid-stream: {e}"
                 );
@@ -684,11 +707,18 @@ mod tests {
     /// (which may name paths) is only logged.
     #[tokio::test]
     async fn failed_read_task_text_is_generic() {
+        let dir = tempfile::tempdir().unwrap();
+        let blobs = BlobStore::open(&slicestream_store::StorageConfig {
+            root: dir.path().to_path_buf(),
+            ..Default::default()
+        })
+        .unwrap();
         let e = tokio::task::spawn_blocking(|| panic!("secret /srv/objects/ab/cd"))
             .await
             .unwrap_err();
         let reader = FrameReader {
-            path: PathBuf::from("/srv/objects/ab/cd"),
+            blobs,
+            blob: BlobHash([0u8; 32]),
             source: Source::Parse,
             info: FrameInfo {
                 rows: 1,

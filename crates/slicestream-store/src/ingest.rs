@@ -26,9 +26,9 @@ use tokio::sync::{Mutex, broadcast};
 use tracing::{error, warn};
 
 use crate::{
-    BlobHash, BlobKind, DuplicatePolicy, FsBlobStore, HeaderError, Index, InstanceHeader,
-    InstanceRecord, InstanceScan, NiftiMeta, SpoolError, SpooledBlob, StorageConfig, TempBlob,
-    UpsertOutcome, scan_instance,
+    BlobHash, BlobKind, BlobStore, DuplicatePolicy, HeaderError, Index, InstanceHeader,
+    InstanceRecord, InstanceScan, NiftiMeta, SpoolError, SpooledBlob, StorageBackend,
+    StorageConfig, StudyStableEvent, TempBlob, TieredCache, UpsertOutcome, scan_instance,
 };
 
 /// Capacity of the [`StoredEvent`] broadcast channel.
@@ -365,10 +365,11 @@ fn lock_root(root: &Path) -> Result<std::fs::File, IngestError> {
 /// in its own task and therefore needs owned (`Arc`) access.
 #[derive(Debug)]
 pub(crate) struct Shared {
-    pub(crate) blobs: FsBlobStore,
+    pub(crate) blobs: BlobStore,
     pub(crate) index: Index,
     on_duplicate: DuplicatePolicy,
     events: broadcast::Sender<StoredEvent>,
+    stable_events: broadcast::Sender<StudyStableEvent>,
     stats: crate::stats::Stats,
     /// Serializes commit → upsert → cleanup per SOP Instance UID (striped).
     /// Identical bytes imply the same SOP Instance UID, so every operation
@@ -485,8 +486,7 @@ impl Shared {
     ) -> Result<Stored, IngestError> {
         let _guard = self.lock_for(&rec.header.sop_instance_uid).lock().await;
 
-        let blobs = self.blobs.clone();
-        let new_blob = blocking(move || blobs.commit(spooled, BlobKind::Dicom)).await??;
+        let new_blob = self.blobs.commit(spooled, BlobKind::Dicom).await?;
         rec.blob = new_blob;
 
         #[cfg(test)]
@@ -562,15 +562,26 @@ impl Shared {
         }
         #[cfg(test)]
         let panic_in_scan = TestHooks::panics(&self.hooks.panic_in_scan, id);
-        let path = self.blobs.path_of(&blob, BlobKind::Dicom);
-        let scan = tokio::task::spawn_blocking(move || {
-            #[cfg(test)]
-            if panic_in_scan {
-                panic!("injected scan panic");
+        let scan = match self.blobs.local_file(&blob, BlobKind::Dicom).await {
+            Ok(local) => {
+                tokio::task::spawn_blocking(move || {
+                    #[cfg(test)]
+                    if panic_in_scan {
+                        panic!("injected scan panic");
+                    }
+                    let res = scan_instance(local.path());
+                    drop(local);
+                    res
+                })
+                .await
             }
-            scan_instance(&path)
-        })
-        .await;
+            Err(e) => {
+                let problem = format!("cannot scan stored blob: {e}");
+                warn!(id, blob = %blob.to_hex(), %problem, "recording scan failure");
+                self.index.write_scan_failure(id, &blob, &problem).await?;
+                return Ok(());
+            }
+        };
         let problem = match scan {
             Ok(Ok(scan)) => match self.index.write_scan(id, &blob, &scan).await {
                 Ok(written) => {
@@ -645,8 +656,7 @@ impl Shared {
         };
         let _guard = self.lock_for(&hash.to_hex()).lock().await;
 
-        let blobs = self.blobs.clone();
-        let blob = blocking(move || blobs.commit(spooled, kind)).await??;
+        let blob = self.blobs.commit(spooled, kind).await?;
         match self.index.insert_nifti(&blob, size, &meta, upload_id).await {
             Ok((id, duplicate)) => Ok(StoredNifti {
                 id,
@@ -667,17 +677,13 @@ impl Shared {
     pub(crate) async fn discard_unreferenced(self: &Arc<Self>, hash: BlobHash, kind: BlobKind) {
         match self.index.blob_in_use(&hash).await {
             Ok(false) => {
-                let shared = Arc::clone(self);
-                match blocking(move || {
-                    #[cfg(test)]
-                    shared.hooks.before_delete();
-                    shared.blobs.delete(&hash, kind)
-                })
-                .await
+                #[cfg(test)]
                 {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => warn!(blob = %hash.to_hex(), error = %e, "failed to delete blob"),
-                    Err(e) => warn!(blob = %hash.to_hex(), error = %e, "failed to delete blob"),
+                    let shared = Arc::clone(self);
+                    let _ = blocking(move || shared.hooks.before_delete()).await;
+                }
+                if let Err(e) = self.blobs.delete(&hash, kind).await {
+                    warn!(blob = %hash.to_hex(), error = %e, "failed to delete blob");
                 }
             }
             Ok(true) => {}
@@ -696,20 +702,65 @@ impl Ingestor {
     /// `Ingestor` in this process) already owns the root. The lock is held
     /// until the `Ingestor` is dropped.
     pub async fn open(cfg: StorageConfig) -> Result<Arc<Ingestor>, IngestError> {
+        cfg.validate()
+            .map_err(|m| IngestError::Storage(io::Error::new(io::ErrorKind::InvalidInput, m)))?;
         let root = cfg.root.clone();
+        let cfg_for_blobs = cfg.clone();
         let (root_lock, blobs) = blocking(move || -> Result<_, IngestError> {
             let lock = lock_root(&root)?;
-            Ok((lock, FsBlobStore::open(&root)?))
+            Ok((lock, BlobStore::open(&cfg_for_blobs)?))
         })
         .await??;
+        Self::finish_open(cfg, root_lock, blobs).await
+    }
+
+    /// Open storage backed by an explicit [`object_store::ObjectStore`] (for
+    /// testing or custom object-store setups).
+    pub async fn open_with_object_store(
+        cfg: StorageConfig,
+        store: Arc<dyn object_store::ObjectStore>,
+        prefix: String,
+    ) -> Result<Arc<Ingestor>, IngestError> {
+        let root = cfg.root.clone();
+        let cache_cfg = cfg.cache.clone();
+        let kind = match cfg.backend {
+            StorageBackend::S3 => "s3",
+            StorageBackend::Gcs => "gcs",
+            StorageBackend::Azure => "azure",
+            StorageBackend::Memory | StorageBackend::Filesystem => "memory",
+        };
+        let (root_lock, blobs) = blocking(move || -> Result<_, IngestError> {
+            let lock = lock_root(&root)?;
+            let cache = if cache_cfg.enabled && cache_cfg.max_bytes > 0 {
+                let dir = cache_cfg.dir.unwrap_or_else(|| root.join("cache"));
+                Some(Arc::new(TieredCache::open(&dir, cache_cfg.max_bytes)?))
+            } else {
+                None
+            };
+            Ok((
+                lock,
+                BlobStore::from_object_store(&root, store, prefix, kind, cache)?,
+            ))
+        })
+        .await??;
+        Self::finish_open(cfg, root_lock, blobs).await
+    }
+
+    async fn finish_open(
+        cfg: StorageConfig,
+        root_lock: std::fs::File,
+        blobs: BlobStore,
+    ) -> Result<Arc<Ingestor>, IngestError> {
         let index = Index::open(&cfg.root.join("index.sqlite")).await?;
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
+        let (stable_events, _) = broadcast::channel(EVENT_CAPACITY);
         let locks = (0..LOCK_STRIPES).map(|_| Mutex::new(())).collect();
         let shared = Arc::new(Shared {
             blobs,
             index,
             on_duplicate: cfg.on_duplicate,
             events,
+            stable_events,
             stats: Default::default(),
             locks,
             copy_queue: Default::default(),
@@ -737,11 +788,15 @@ impl Ingestor {
         self.shared.events.subscribe()
     }
 
+    pub fn subscribe_stable(&self) -> broadcast::Receiver<StudyStableEvent> {
+        self.shared.stable_events.subscribe()
+    }
+
     pub fn index(&self) -> &Index {
         &self.shared.index
     }
 
-    pub fn blobs(&self) -> &FsBlobStore {
+    pub fn blobs(&self) -> &BlobStore {
         &self.shared.blobs
     }
 
@@ -922,6 +977,30 @@ impl Ingestor {
         self.shared.finish_scan(task).await
     }
 
+    /// Mark up to `limit` studies whose `updated_at` is at least `stable_age`
+    /// in the past as stable, logging and broadcasting each transition.
+    pub async fn check_stable_studies(
+        &self,
+        stable_age: std::time::Duration,
+        limit: i64,
+    ) -> Result<Vec<StudyStableEvent>, IngestError> {
+        let age = chrono::Duration::from_std(stable_age)
+            .map_err(|e| IngestError::Storage(io::Error::new(io::ErrorKind::InvalidInput, e)))?;
+        let cutoff = (chrono::Utc::now() - age)
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let events = self.shared.index.mark_stable_studies(&cutoff, limit).await?;
+        for ev in &events {
+            tracing::info!(
+                study = %ev.study_instance_uid,
+                instances = ev.instance_count,
+                stable_at = %ev.stable_at,
+                "study marked stable"
+            );
+            let _ = self.shared.stable_events.send(ev.clone());
+        }
+        Ok(events)
+    }
+
     /// Startup-only crash recovery: remove every file in `tmp/`, mark
     /// `running` uploads `aborted`, then delete committed blobs (any kind)
     /// whose hash no `instances` or `nifti_volumes` row references.
@@ -937,18 +1016,16 @@ impl Ingestor {
         // If the index cannot be read completely this fails and nothing is
         // deleted.
         let referenced: HashSet<BlobHash> = self.shared.index.blob_hashes().await?;
-        let blobs = self.shared.blobs.clone();
-        let orphans_removed = blocking(move || -> io::Result<usize> {
-            let mut n = 0;
-            for (hash, kind) in blobs.list()? {
-                if !referenced.contains(&hash) {
-                    blobs.delete(&hash, kind)?;
-                    n += 1;
-                }
+        let mut orphans_removed = 0;
+        for (hash, kind) in self.shared.blobs.list().await? {
+            if !referenced.contains(&hash) {
+                self.shared.blobs.delete(&hash, kind).await?;
+                orphans_removed += 1;
             }
-            Ok(n)
-        })
-        .await??;
+        }
+        let blobs = self.shared.blobs.clone();
+        let referenced_for_cache = referenced;
+        let _ = blocking(move || blobs.prune_cache(&referenced_for_cache)).await??;
         Ok(RecoveryReport {
             tmp_removed,
             orphans_removed,
@@ -1008,6 +1085,7 @@ mod tests {
             root: d.path().join("store"),
             max_instance_bytes: 1 << 30,
             on_duplicate: DuplicatePolicy::Keep,
+            ..StorageConfig::default()
         })
         .await
         .unwrap();
@@ -1092,6 +1170,7 @@ mod tests {
             root: d.path().join("store"),
             max_instance_bytes: 1 << 30,
             on_duplicate: DuplicatePolicy::Keep,
+            ..StorageConfig::default()
         })
         .await
         .unwrap();

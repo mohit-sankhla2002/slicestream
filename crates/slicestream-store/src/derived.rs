@@ -6,12 +6,11 @@ use std::sync::Arc;
 
 use slicestream_codec::{CodecError, Encoded, eligibility, encode_verified};
 use slicestream_core::FrameInfo;
-use slicestream_core::frame::read_frame_at;
 use tracing::{error, warn};
 
 use crate::frames::ByteReader;
 use crate::ingest::{IngestError, Shared, rejects_row};
-use crate::{BlobHash, BlobKind, FrameTable, Ingestor, StoredDataState};
+use crate::{BlobHash, BlobKind, BlobStore, FrameTable, Ingestor, StoredDataState};
 
 /// Capacity of the priority queue of [`Ingestor::prioritize_copy`].
 const PRIORITY_CAPACITY: usize = 1024;
@@ -105,33 +104,56 @@ enum FrameFailure {
     Transient(std::io::Error),
     /// The frame itself is bad, or encoding or verification failed.
     Codec(CodecError),
+    /// The encoder task panicked.
+    Panicked,
 }
 
-/// Read frame `frame` (0-based) of the file at `path` and encode it,
-/// verified. Blocking.
-fn encode_frame(
-    path: &std::path::Path,
+/// Read frame `frame` (0-based) of blob `source` and encode it, verified.
+async fn encode_frame(
+    blobs: &BlobStore,
+    source: &BlobHash,
     table: &FrameTable,
     frame: u32,
     info: &FrameInfo,
+    #[cfg(test)] panics: bool,
 ) -> Result<Encoded, FrameFailure> {
     let bad = |m: String| FrameFailure::Codec(CodecError::BadFrame(m));
     let loc = table
         .location(frame)
         .ok_or_else(|| bad(format!("no frame {}", frame + 1)))?;
-    let bytes = read_frame_at(path, &loc).map_err(|e| match e {
-        // A file that is gone or too short is this instance's problem.
-        slicestream_core::Error::Io { source, .. }
-            if !matches!(
-                source.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::UnexpectedEof
-            ) =>
-        {
-            FrameFailure::Transient(source)
+    let bytes = blobs
+        .read_frame_at(source, BlobKind::Dicom, &loc)
+        .await
+        .map_err(|e| match e {
+            // A file that is gone or too short is this instance's problem.
+            slicestream_core::Error::Io { source, .. }
+                if !matches!(
+                    source.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::UnexpectedEof
+                ) =>
+            {
+                FrameFailure::Transient(source)
+            }
+            e => bad(format!("cannot read frame {}: {e}", frame + 1)),
+        })?;
+    let info = info.clone();
+    tokio::task::spawn_blocking(move || {
+        #[cfg(test)]
+        if panics {
+            panic!("injected encoder panic");
         }
-        e => bad(format!("cannot read frame {}: {e}", frame + 1)),
-    })?;
-    encode_verified(&bytes, info).map_err(FrameFailure::Codec)
+        encode_verified(&bytes, &info)
+    })
+    .await
+    .map_err(|e| {
+        if e.is_panic() {
+            error!(error = %e, "copy encoder failed");
+            FrameFailure::Panicked
+        } else {
+            FrameFailure::Transient(std::io::Error::other(e))
+        }
+    })?
+    .map_err(FrameFailure::Codec)
 }
 
 /// Marks instance `id` as being copied; removed on drop.
@@ -203,7 +225,6 @@ impl Shared {
                 .await;
         }
 
-        let path = self.blobs.path_of(&source, BlobKind::Dicom);
         // Each codestream goes to the spool file as it is made; only the
         // frame table stays in memory.
         let mut temp = self.blobs.create_temp(u64::MAX)?;
@@ -212,17 +233,18 @@ impl Shared {
         for frame in 0..table.count() {
             #[cfg(test)]
             let panics = crate::ingest::TestHooks::panics(&self.hooks.panic_in_encode, id);
-            let (path, table, info) = (path.clone(), table.clone(), info.clone());
-            let encoded = tokio::task::spawn_blocking(move || {
+            let encoded = encode_frame(
+                &self.blobs,
+                &source,
+                &table,
+                frame,
+                &info,
                 #[cfg(test)]
-                if panics {
-                    panic!("injected encoder panic");
-                }
-                encode_frame(&path, &table, frame, &info)
-            })
+                panics,
+            )
             .await;
             let failure = match encoded {
-                Ok(Ok(e)) => {
+                Ok(e) => {
                     temp.write_chunk(&e.codestream).await?;
                     let len = e.codestream.len() as u64;
                     frames.push(CopyFrame {
@@ -233,17 +255,12 @@ impl Shared {
                     offset += len;
                     continue;
                 }
-                Ok(Err(FrameFailure::Transient(e))) => return Err(IngestError::Storage(e)),
-                Ok(Err(FrameFailure::Codec(CodecError::NotEligible(reason)))) => {
+                Err(FrameFailure::Transient(e)) => return Err(IngestError::Storage(e)),
+                Err(FrameFailure::Codec(CodecError::NotEligible(reason))) => {
                     CopyState::NotEligible(reason)
                 }
-                Ok(Err(FrameFailure::Codec(e))) => CopyState::Failed(e.to_string()),
-                Err(e) if e.is_panic() => {
-                    error!(id, error = %e, "copy encoder failed");
-                    CopyState::Failed(ENCODER_FAILED.to_owned())
-                }
-                // Cancelled: nothing is wrong with the instance.
-                Err(e) => return Err(IngestError::Storage(std::io::Error::other(e))),
+                Err(FrameFailure::Codec(e)) => CopyState::Failed(e.to_string()),
+                Err(FrameFailure::Panicked) => CopyState::Failed(ENCODER_FAILED.to_owned()),
             };
             warn!(id, ?failure, "recording copy failure");
             return self.record_copy(id, &source, failure).await;
@@ -259,13 +276,7 @@ impl Shared {
         if self.index.copy_for(id, &source).await?.is_some() {
             return Ok(false);
         }
-        let blobs = self.blobs.clone();
-        let blob = tokio::task::spawn_blocking(move || blobs.commit(spooled, BlobKind::Htj2k))
-            .await
-            .map_err(|e| {
-                error!(id, error = %e, "copy commit task failed");
-                IngestError::Storage(std::io::Error::other(e))
-            })??;
+        let blob = self.blobs.commit(spooled, BlobKind::Htj2k).await?;
         let state = CopyState::Ready {
             blob,
             frames: CopyFrames(frames),
@@ -461,6 +472,19 @@ impl Ingestor {
             Arc::new(tokio::sync::Semaphore::new(permits.max(1)));
     }
 
+    /// The current `Ready` copy of instance `id` made from `blob` and its copy
+    /// blob hash; `None` when there is none.
+    pub async fn copy_blob(
+        &self,
+        id: i64,
+        blob: &BlobHash,
+    ) -> Result<Option<(CopyFrames, BlobHash)>, IngestError> {
+        Ok(match self.shared.index.copy_for(id, blob).await? {
+            Some(CopyState::Ready { blob, frames }) => Some((frames, blob)),
+            _ => None,
+        })
+    }
+
     /// The current `Ready` copy of instance `id` made from `blob` and the
     /// path of its file; `None` when there is none.
     pub async fn copy_frames(
@@ -468,12 +492,10 @@ impl Ingestor {
         id: i64,
         blob: &BlobHash,
     ) -> Result<Option<(CopyFrames, PathBuf)>, IngestError> {
-        Ok(match self.shared.index.copy_for(id, blob).await? {
-            Some(CopyState::Ready { blob, frames }) => {
-                Some((frames, self.shared.blobs.path_of(&blob, BlobKind::Htj2k)))
-            }
-            _ => None,
-        })
+        Ok(self
+            .copy_blob(id, blob)
+            .await?
+            .map(|(frames, copy)| (frames, self.shared.blobs.path_of(&copy, BlobKind::Htj2k))))
     }
 
     /// Encode the 1-based frames `numbers` of instance `id` now, verified,
@@ -503,14 +525,32 @@ impl Ingestor {
             return Err(unparseable(NO_FRAME_TABLE));
         };
         eligibility(&info).map_err(|e| IngestError::Unparseable(e.0))?;
-        let path = self.shared.blobs.path_of(&source, BlobKind::Dicom);
         let mut out = Vec::with_capacity(numbers.len());
         for &number in numbers {
             let frame = match number.checked_sub(1) {
                 Some(f) if f < table.count() => f,
                 _ => return Err(IngestError::Unparseable(format!("no frame {number}"))),
             };
-            let (path, table, info) = (path.clone(), table.clone(), info.clone());
+            let loc = table
+                .location(frame)
+                .ok_or_else(|| IngestError::Unparseable(format!("no frame {number}")))?;
+            let bytes = self
+                .shared
+                .blobs
+                .read_frame_at(&source, BlobKind::Dicom, &loc)
+                .await
+                .map_err(|e| match e {
+                    slicestream_core::Error::Io { source, .. }
+                        if !matches!(
+                            source.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::UnexpectedEof
+                        ) =>
+                    {
+                        IngestError::Storage(source)
+                    }
+                    e => IngestError::Unparseable(format!("cannot read frame {number}: {e}")),
+                })?;
+            let info = info.clone();
             let slots = Arc::clone(&self.shared.encode_slots.lock().unwrap());
             let slot = slots
                 .acquire_owned()
@@ -531,7 +571,7 @@ impl Ingestor {
                 if panics {
                     panic!("injected encoder panic");
                 }
-                encode_frame(&path, &table, frame, &info)
+                encode_verified(&bytes, &info)
             })
             .await
             .map_err(|e| {
@@ -543,10 +583,7 @@ impl Ingestor {
                     IngestError::Storage(std::io::Error::other(e))
                 }
             })?;
-            out.push(encoded.map_err(|e| match e {
-                FrameFailure::Transient(e) => IngestError::Storage(e),
-                FrameFailure::Codec(e) => IngestError::Unparseable(e.to_string()),
-            })?);
+            out.push(encoded.map_err(|e| IngestError::Unparseable(e.to_string()))?);
         }
         self.prioritize_copy(id);
         Ok(out)
@@ -594,6 +631,7 @@ mod tests {
             root: d.path().join("store"),
             max_instance_bytes: 1 << 30,
             on_duplicate: crate::DuplicatePolicy::Keep,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -636,6 +674,7 @@ mod tests {
             root: d.join("store"),
             max_instance_bytes: 1 << 30,
             on_duplicate: crate::DuplicatePolicy::Keep,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -722,6 +761,7 @@ mod tests {
             root: d.path().join("store"),
             max_instance_bytes: 1 << 30,
             on_duplicate: crate::DuplicatePolicy::Keep,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -790,6 +830,7 @@ mod tests {
             root: d.path().join("store"),
             max_instance_bytes: 1 << 30,
             on_duplicate: crate::DuplicatePolicy::Keep,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -823,6 +864,7 @@ mod tests {
             root: d.path().join("store"),
             max_instance_bytes: 1 << 30,
             on_duplicate: crate::DuplicatePolicy::Keep,
+            ..Default::default()
         })
         .await
         .unwrap();

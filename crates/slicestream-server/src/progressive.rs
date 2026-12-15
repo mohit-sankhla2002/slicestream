@@ -29,7 +29,6 @@
 //! as the client holds no preview of it.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -40,7 +39,7 @@ use futures_util::{SinkExt, StreamExt};
 use slicestream_codec::{HTJ2K_RPCL, eligibility, preview_level};
 use slicestream_core::protocol::{self, ClientMessage, FramePart};
 use slicestream_core::{FlowWindow, FrameInfo, Series, SliceRef, Stage, StagedScheduler};
-use slicestream_store::{BlobHash, CopyFrames};
+use slicestream_store::{BlobHash, BlobKind, BlobStore, CopyFrames};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::error::TryRecvError;
 
@@ -92,8 +91,12 @@ struct Codestream {
 }
 
 enum Data {
-    /// In the copy file at `path`, from `offset`.
-    File { path: PathBuf, offset: u64 },
+    /// In the copy blob `hash`, from `offset`.
+    Blob {
+        blobs: BlobStore,
+        hash: BlobHash,
+        offset: u64,
+    },
     /// Encoded for this connection.
     Transient(Bytes),
 }
@@ -132,29 +135,14 @@ impl Codestream {
     async fn read(&self, offset: u64, len: u64) -> anyhow::Result<Bytes> {
         match &self.data {
             Data::Transient(bytes) => Ok(bytes.slice(offset as usize..(offset + len) as usize)),
-            Data::File { path, offset: at } => {
-                let (path, at) = (path.clone(), at + offset);
-                tokio::task::spawn_blocking(move || read_range(&path, at, len)).await?
-            }
+            Data::Blob {
+                blobs,
+                hash,
+                offset: at,
+            } => Ok(blobs
+                .read_range(hash, BlobKind::Htj2k, at + offset, len)
+                .await?),
         }
-    }
-}
-
-/// Bytes `[offset, offset + len)` of the file at `path`, by positioned read.
-fn read_range(path: &Path, offset: u64, len: u64) -> anyhow::Result<Bytes> {
-    #[cfg(unix)]
-    {
-        let loc = slicestream_core::FrameLocation::Bytes { offset, len };
-        Ok(slicestream_core::frame::read_frame_at(path, &loc)?)
-    }
-    #[cfg(not(unix))]
-    {
-        use std::io::{Read, Seek, SeekFrom};
-        let mut file = std::fs::File::open(path)?;
-        file.seek(SeekFrom::Start(offset))?;
-        let mut buf = vec![0; usize::try_from(len)?];
-        file.read_exact(&mut buf)?;
-        Ok(buf.into())
     }
 }
 
@@ -307,7 +295,10 @@ impl Job {
 
 /// The store blob a slice of the series snapshot was read from.
 fn snapshot_blob(slice: &SliceRef) -> Option<BlobHash> {
-    BlobHash::from_hex(slice.path.file_stem()?.to_str()?)
+    slice
+        .blob()
+        .map(BlobHash)
+        .or_else(|| BlobHash::from_hex(slice.path.file_stem()?.to_str()?))
 }
 
 struct Session {
@@ -318,7 +309,7 @@ struct Session {
     started: Instant,
     sources: Sources,
     /// Ready copies, by instance id.
-    copies: HashMap<i64, Arc<(CopyFrames, PathBuf)>>,
+    copies: HashMap<i64, Arc<(CopyFrames, BlobHash)>>,
     /// Where an interrupted stage resumes, by slice.
     resume: HashMap<usize, u64>,
     /// Slices whose parts stopped mid-frame (the codestream became
@@ -464,8 +455,9 @@ impl Session {
                 None
             }
             (Source::Whole, Stage::Final) => {
-                let s = Arc::clone(&self.series);
-                match tokio::task::spawn_blocking(move || s.load_frame(index)).await? {
+                match crate::catalog::load_slice_frame(&self.state.ingestor, &self.series, index)
+                    .await
+                {
                     Ok(frame) => Some(Job::Whole {
                         index,
                         len: frame.data.len() as u64,
@@ -645,8 +637,9 @@ impl Session {
         if let Some(copy) = self.copy_of(id, &blob).await
             && let Some(f) = copy.0.0.get(slice.frame as usize)
         {
-            let data = Data::File {
-                path: copy.1.clone(),
+            let data = Data::Blob {
+                blobs: self.state.ingestor.blobs().clone(),
+                hash: copy.1,
                 offset: f.offset,
             };
             let c = Codestream::new(&slice.info, data, f.len, f.ends.clone(), preview_size);
@@ -705,11 +698,11 @@ impl Session {
     }
 
     /// The `Ready` copy of instance `id` made from `blob`, if any.
-    async fn copy_of(&mut self, id: i64, blob: &BlobHash) -> Option<Arc<(CopyFrames, PathBuf)>> {
+    async fn copy_of(&mut self, id: i64, blob: &BlobHash) -> Option<Arc<(CopyFrames, BlobHash)>> {
         if let Some(c) = self.copies.get(&id) {
             return Some(Arc::clone(c));
         }
-        match self.state.ingestor.copy_frames(id, blob).await {
+        match self.state.ingestor.copy_blob(id, blob).await {
             Ok(Some(copy)) => {
                 let copy = Arc::new(copy);
                 self.copies.insert(id, Arc::clone(&copy));
@@ -843,6 +836,8 @@ mod tests {
 
     // --- sessions over a real store ----------------------------------------
 
+    use std::path::Path;
+
     use crate::SeriesCatalog;
     use crate::config::{Htj2kConfig, Htj2kMode};
     use slicestream_store::{DuplicatePolicy, Ingestor, StorageConfig};
@@ -954,12 +949,12 @@ mod tests {
         let Job::Stage { codestream, .. } = &job else {
             panic!()
         };
-        let Data::File { path, .. } = &codestream.data else {
+        let Data::Blob { blobs, hash, .. } = &codestream.data else {
             panic!("expected the copy")
         };
         let copy = job_bytes(&job).await;
         let at = codestream.preview_end + 3;
-        std::fs::remove_file(path).unwrap();
+        blobs.delete(hash, BlobKind::Htj2k).await.unwrap();
 
         s.recover(1, Stage::Final, at).await;
         let Some(Job::Stage {

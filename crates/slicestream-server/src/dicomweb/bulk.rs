@@ -4,8 +4,7 @@
 //! recorded offsets (not scanned yet) the file is parsed and the element at
 //! the path is taken.
 
-use std::os::unix::fs::FileExt;
-use std::path::{Path as FsPath, PathBuf};
+use std::path::Path as FsPath;
 use std::sync::Arc;
 
 use axum::body::{Body, Bytes};
@@ -15,8 +14,8 @@ use axum::response::Response;
 use dicom_core::value::Value;
 use dicom_core::{Tag, VR};
 use dicom_object::{InMemDicomObject, OpenFileOptions};
+use futures_util::StreamExt;
 use futures_util::stream::{self, BoxStream};
-use futures_util::{Stream, StreamExt};
 use slicestream_dicomweb::{FrameSource, Multipart, negotiate_frames};
 use slicestream_store::BlobKind;
 
@@ -27,14 +26,12 @@ use crate::AppState;
 /// Path of the top-level Pixel Data element.
 const PIXEL_DATA: &str = "7FE00010";
 
-const READ_CHUNK: u64 = 1 << 20;
-
 pub async fn bulk(
     State(state): State<Arc<AppState>>,
     Path((study, series, sop, path)): Path<(String, String, String, String)>,
     headers: HeaderMap,
 ) -> Response {
-    // `data` belongs to `inst.blob`, so its offsets fit the file read below.
+    // `data` belongs to `inst.blob`, so its offsets fit the blob read below.
     let (inst, data) = match find_instance_data(&state, study, series, sop).await {
         Ok(found) => found,
         Err(r) => return *r,
@@ -42,13 +39,24 @@ pub async fn bulk(
     if path == PIXEL_DATA {
         return frames::respond(&state, &inst, data, Wanted::All, &headers).await;
     }
-    let file = state.ingestor.blobs().path_of(&inst.blob, BlobKind::Dicom);
+    let blobs = state.ingestor.blobs();
     let big_endian = inst.transfer_syntax == EXPLICIT_BE;
     let value = match data {
         Some(data) if data.offsets_valid => match data.bulk.into_iter().find(|b| b.path == path) {
-            Some(b) => match open_range(file, b.offset, b.len).await {
-                Ok(v) => v,
-                Err(r) => return *r,
+            Some(b) => match blobs
+                .read_range_stream(&inst.blob, BlobKind::Dicom, b.offset, b.len)
+                .await
+            {
+                Ok(stream) => BulkValue::Stream { stream, len: b.len },
+                Err(e) => {
+                    tracing::error!(
+                        blob = %inst.blob.to_hex(),
+                        offset = b.offset,
+                        len = b.len,
+                        "bulk value unreadable: {e}"
+                    );
+                    return unreadable();
+                }
             },
             None => return no_value(),
         },
@@ -57,15 +65,24 @@ pub async fn bulk(
             let Some((items, tag)) = parse_path(&path) else {
                 return no_value();
             };
-            let parse = file.clone();
-            let read =
-                tokio::task::spawn_blocking(move || parsed_value(&parse, &items, tag, big_endian))
-                    .await;
+            let local = match blobs.local_file(&inst.blob, BlobKind::Dicom).await {
+                Ok(l) => l,
+                Err(e) => {
+                    tracing::error!(blob = %inst.blob.to_hex(), "blob unreadable: {e}");
+                    return unreadable();
+                }
+            };
+            let read = tokio::task::spawn_blocking(move || {
+                let res = parsed_value(local.path(), &items, tag, big_endian);
+                drop(local);
+                res
+            })
+            .await;
             match read {
                 Ok(Ok(Some(bytes))) => BulkValue::Parsed(Bytes::from(bytes)),
                 Ok(Ok(None)) => return no_value(),
                 Ok(Err(e)) => {
-                    tracing::error!(path = %file.display(), "bulk value unreadable: {e}");
+                    tracing::error!(blob = %inst.blob.to_hex(), "bulk value unreadable: {e}");
                     return unreadable();
                 }
                 Err(e) => {
@@ -131,10 +148,9 @@ fn unreadable() -> Response {
 }
 
 enum BulkValue {
-    /// `len` bytes at `offset` of an open file.
-    Range {
-        file: Arc<std::fs::File>,
-        offset: u64,
+    /// Streamed byte range from the blob store.
+    Stream {
+        stream: BoxStream<'static, std::io::Result<Bytes>>,
         len: u64,
     },
     /// Taken from a whole-file parse.
@@ -144,86 +160,17 @@ enum BulkValue {
 impl BulkValue {
     fn len(&self) -> u64 {
         match self {
-            Self::Range { len, .. } => *len,
+            Self::Stream { len, .. } => *len,
             Self::Parsed(b) => b.len() as u64,
         }
     }
 
     fn into_stream(self) -> BoxStream<'static, std::io::Result<Bytes>> {
         match self {
-            Self::Range { file, offset, len } => range_stream(file, offset, len).boxed(),
+            Self::Stream { stream, .. } => stream,
             Self::Parsed(b) => stream::once(std::future::ready(Ok(b))).boxed(),
         }
     }
-}
-
-/// Open the blob and check it holds `len` bytes at `offset`, so a missing
-/// or short file is a 500 rather than a broken body.
-async fn open_range(path: PathBuf, offset: u64, len: u64) -> Result<BulkValue, Box<Response>> {
-    let opened = tokio::task::spawn_blocking(move || {
-        let file = std::fs::File::open(&path)?;
-        let size = file.metadata()?.len();
-        Ok::<_, std::io::Error>((path, file, size))
-    })
-    .await
-    .map_err(std::io::Error::other)
-    .and_then(|r| r);
-    match opened {
-        Ok((_, file, size)) if offset.checked_add(len).is_some_and(|end| end <= size) => {
-            Ok(BulkValue::Range {
-                file: Arc::new(file),
-                offset,
-                len,
-            })
-        }
-        Ok((path, _, size)) => {
-            tracing::error!(
-                path = %path.display(),
-                offset,
-                len,
-                size,
-                "bulk value lies outside the stored file"
-            );
-            Err(Box::new(unreadable()))
-        }
-        Err(e) => {
-            tracing::error!("blob unreadable: {e}");
-            Err(Box::new(unreadable()))
-        }
-    }
-}
-
-/// `len` bytes at `offset`, in positioned reads of at most 1 MiB on the
-/// blocking pool. A short read ends the stream with an error.
-fn range_stream(
-    file: Arc<std::fs::File>,
-    offset: u64,
-    len: u64,
-) -> impl Stream<Item = std::io::Result<Bytes>> {
-    stream::unfold(Some((file, offset, len)), |state| async move {
-        let (file, at, left) = state?;
-        if left == 0 {
-            return None;
-        }
-        let n = left.min(READ_CHUNK);
-        let reader = Arc::clone(&file);
-        let read = tokio::task::spawn_blocking(move || {
-            let mut buf = vec![0u8; n as usize];
-            reader
-                .read_exact_at(&mut buf, at)
-                .map(|()| Bytes::from(buf))
-        })
-        .await
-        .map_err(std::io::Error::other)
-        .and_then(|r| r);
-        match read {
-            Ok(chunk) => Some((Ok(chunk), Some((file, at + n, left - n)))),
-            Err(e) => {
-                tracing::error!("bulk value unreadable mid-stream: {e}");
-                Some((Err(e), None))
-            }
-        }
-    })
 }
 
 /// A bulk path in the form the metadata uses: `GGGGEEEE` (upper-case hex),

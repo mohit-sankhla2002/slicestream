@@ -1,5 +1,5 @@
 //! Server configuration: one TOML file with `[storage]`, `[http]`,
-//! `[dimse]`, `[archives]`, `[dicomweb]` and `[htj2k]`.
+//! `[dimse]`, `[archives]`, `[dicomweb]`, `[htj2k]` and `[stability]`.
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -21,6 +21,7 @@ pub struct Config {
     pub archives: ArchivesConfig,
     pub dicomweb: DicomwebConfig,
     pub htj2k: Htj2kConfig,
+    pub stability: StabilityConfig,
 }
 
 impl Config {
@@ -41,6 +42,9 @@ impl Config {
 
     /// Check values that parse but make no sense.
     pub fn validate(&self) -> anyhow::Result<()> {
+        self.storage
+            .validate()
+            .map_err(|m| anyhow::anyhow!("{m}"))?;
         if let Some(url) = &self.http.public_url {
             let rest = url
                 .strip_prefix("http://")
@@ -56,6 +60,12 @@ impl Config {
         }
         if self.htj2k.preview_size == 0 {
             bail!("[htj2k] preview_size must be at least 1");
+        }
+        if self.stability.stable_age_secs == 0 {
+            bail!("[stability] stable_age_secs must be at least 1");
+        }
+        if self.stability.check_interval_secs == 0 {
+            bail!("[stability] check_interval_secs must be at least 1");
         }
         Ok(())
     }
@@ -258,6 +268,29 @@ impl Htj2kConfig {
     }
 }
 
+/// Study stability tracking (`[stability]`). Every field has a default, so
+/// `[stability]` may be empty.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct StabilityConfig {
+    /// Run the background study stability worker.
+    pub enabled: bool,
+    /// Seconds without new instances before a study is marked stable (at least 1).
+    pub stable_age_secs: u64,
+    /// Seconds between stability sweeps (at least 1).
+    pub check_interval_secs: u64,
+}
+
+impl Default for StabilityConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            stable_age_secs: 60,
+            check_interval_secs: 5,
+        }
+    }
+}
+
 #[cfg(test)]
 mod htj2k_tests {
     use super::*;
@@ -298,5 +331,115 @@ mod htj2k_tests {
         let mut c = Config::default();
         c.htj2k.preview_size = 0;
         assert!(c.validate().is_err());
+    }
+}
+
+#[cfg(test)]
+mod stability_and_storage_tests {
+    use super::*;
+    use slicestream_store::StorageBackend;
+
+    #[test]
+    fn stability_defaults() {
+        let c: Config = toml::from_str("[stability]\n").unwrap();
+        assert!(c.stability.enabled);
+        assert_eq!(c.stability.stable_age_secs, 60);
+        assert_eq!(c.stability.check_interval_secs, 5);
+        assert_eq!(c.stability, Config::default().stability);
+        assert!(c.validate().is_ok());
+    }
+
+    #[test]
+    fn stability_custom_and_unknown_field() {
+        let c: Config = toml::from_str(
+            "[stability]\nenabled = false\nstable_age_secs = 120\ncheck_interval_secs = 10\n",
+        )
+        .unwrap();
+        assert!(!c.stability.enabled);
+        assert_eq!(c.stability.stable_age_secs, 120);
+        assert_eq!(c.stability.check_interval_secs, 10);
+        assert!(c.validate().is_ok());
+
+        let err = toml::from_str::<Config>("[stability]\ntypo = 1\n").unwrap_err();
+        assert!(err.to_string().contains("unknown field"), "{err}");
+    }
+
+    #[test]
+    fn validate_rejects_zero_stability_durations() {
+        let mut c = Config::default();
+        c.stability.stable_age_secs = 0;
+        let err = c.validate().unwrap_err();
+        assert!(err.to_string().contains("stable_age_secs"), "{err}");
+
+        let mut c = Config::default();
+        c.stability.check_interval_secs = 0;
+        let err = c.validate().unwrap_err();
+        assert!(err.to_string().contains("check_interval_secs"), "{err}");
+    }
+
+    #[test]
+    fn storage_toml_parsing_and_validation() {
+        let c: Config = toml::from_str(
+            r#"
+[storage]
+backend = "s3"
+
+[storage.object_store]
+bucket = "dicom-archive"
+prefix = "site-a/"
+region = "us-east-1"
+endpoint = "http://127.0.0.1:9000"
+allow_http = true
+path_style = true
+
+[storage.cache]
+enabled = true
+dir = "/tmp/dicom-cache"
+max_bytes = 1048576
+"#,
+        )
+        .unwrap();
+        assert_eq!(c.storage.backend, StorageBackend::S3);
+        assert_eq!(c.storage.object_store.bucket, "dicom-archive");
+        assert_eq!(c.storage.object_store.prefix, "site-a/");
+        assert_eq!(c.storage.object_store.region.as_deref(), Some("us-east-1"));
+        assert_eq!(
+            c.storage.object_store.endpoint.as_deref(),
+            Some("http://127.0.0.1:9000")
+        );
+        assert!(c.storage.object_store.allow_http);
+        assert!(c.storage.object_store.path_style);
+        assert!(c.storage.cache.enabled);
+        assert_eq!(
+            c.storage.cache.dir,
+            Some(PathBuf::from("/tmp/dicom-cache"))
+        );
+        assert_eq!(c.storage.cache.max_bytes, 1_048_576);
+        assert!(c.validate().is_ok());
+
+        let missing_bucket: Config = toml::from_str(
+            r#"
+[storage]
+backend = "s3"
+"#,
+        )
+        .unwrap();
+        let err = missing_bucket.validate().unwrap_err();
+        assert!(err.to_string().contains("bucket"), "{err}");
+
+        let disallowed_http: Config = toml::from_str(
+            r#"
+[storage]
+backend = "s3"
+
+[storage.object_store]
+bucket = "b"
+endpoint = "http://127.0.0.1:9000"
+allow_http = false
+"#,
+        )
+        .unwrap();
+        let err = disallowed_http.validate().unwrap_err();
+        assert!(err.to_string().contains("allow_http"), "{err}");
     }
 }

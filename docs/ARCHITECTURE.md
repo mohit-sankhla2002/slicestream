@@ -38,7 +38,7 @@ without custom code, and with backends written in any language.
 slicestream-core       index, frame extraction, scheduler, protocol      (exists)
 slicestream-server     axum binary: wires everything together             (exists)
 slicestream-archive    ZIP/7z/RAR/tar/gzip walker, NIfTI header            (exists)
-slicestream-store      ingest, filesystem blobs, SQLite index, scan        (exists; object_store planned)
+slicestream-store      ingest, blob store, SQLite index, scan           (exists; filesystem, object_store S3/GCS/Azure/memory, tiered local cache)
 slicestream-index      Index trait: SQLite (sqlx), PostgreSQL              planned
 slicestream-dicomweb   QIDO-RS parsing, Accept negotiation, multipart      (exists)
 slicestream-dimse      C-ECHO/C-STORE SCP                                  (exists; C-FIND/C-MOVE/C-GET planned)
@@ -91,11 +91,14 @@ data source. A byte-offset index is built at ingest, so frames and bulk data
 are served with `pread`; the WebSocket stream and `/api/series` frames use it
 too. Stores from before M1 are indexed in the background.
 
-**M2 — Storage and ingest (done for the filesystem).** STOW-RS, SQLite index,
-filesystem storage, de-duplication and an `import` command are done.
-Archive and NIfTI ingest is done too: ZIP, 7z, RAR, tar and gzip files, nested,
-through `POST /api/archives`, the console and `import`. S3
-storage and study "stable" detection are still open.
+**M2 — Storage and ingest (done).** STOW-RS, SQLite index, de-duplication, and
+an `import` command are done, along with archive and NIfTI ingest (ZIP, 7z,
+RAR, tar and gzip files, nested, through `POST /api/archives`, the console, and
+`import`). Blob storage supports both the local filesystem and `object_store`
+backends (S3, GCS, Azure, and in-memory) with a bounded LRU local disk cache.
+Study "stable" detection tracks `stable_at` after a quiet window, broadcasts
+`StudyStableEvent`, and exposes `GET /api/studies`, `GET /api/studies/{uid}`,
+and the `GET /api/events/studies` SSE stream.
 
 **M3 — DIMSE (C-ECHO and C-STORE SCP done).** C-ECHO and the C-STORE SCP are
 done, so modalities and other PACS can push to the server. C-FIND, C-MOVE and
@@ -162,8 +165,10 @@ benchmarks against Orthanc and dcm4chee.
   window instead (see PROTOCOL.md). The acks come from the client, so the
   window also covers a proxy's buffer.
 - The console viewer renders only native (uncompressed) grayscale.
-- Storage is the local filesystem only, and the series list is rebuilt from
-  the index on demand.
+- Blob storage supports the local filesystem and `object_store` backends (S3,
+  GCS, Azure, in-memory) with a bounded local LRU disk cache, while
+  `index.sqlite` and `LOCK` remain local to `[storage] root`. The series list
+  is rebuilt from the index on demand.
 - One process owns a storage root. `serve` and `import` take an exclusive
   lock on `<root>/LOCK`; a second process on the same root fails at startup.
   Use `import` only while the server is stopped; while it runs, upload through

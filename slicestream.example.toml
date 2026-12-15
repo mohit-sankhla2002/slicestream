@@ -1,7 +1,28 @@
 [storage]
-root = "storage"                 # tmp/, objects/, index.sqlite live here
+root = "storage"                 # tmp/, objects/, index.sqlite, LOCK live here
 max_instance_bytes = 2147483648  # 2 GiB
 on_duplicate = "keep"            # keep | overwrite
+backend = "filesystem"           # filesystem | s3 | gcs | azure | memory
+
+# Object storage settings used when [storage] backend is s3, gcs, azure, or memory.
+# [storage.object_store]
+# bucket = ""                    # required for s3, gcs, and azure
+# prefix = ""                    # optional key prefix prepended to object keys
+# region = "us-east-1"           # S3 region
+# endpoint = "http://127.0.0.1:9000"  # custom S3/emulator endpoint
+# allow_http = false             # required to permit plain http:// endpoints
+# path_style = false             # use path-style addressing (endpoint/bucket/key)
+# account = ""                   # Azure storage account name
+# access_key_id = ""             # access key ID or Azure account key name
+# secret_access_key = ""         # secret access key or Azure account key
+# session_token = ""             # temporary STS session token
+# service_account_path = ""      # path to GCS service-account JSON file
+
+# Local tiered LRU disk cache for remote object backends (ignored on filesystem).
+[storage.cache]
+enabled = true
+# dir = "storage/cache"          # default: <storage.root>/cache
+max_bytes = 10737418240          # 10 GiB (0 disables caching)
 
 [http]
 addr = "127.0.0.1:8080"
@@ -55,3 +76,11 @@ workers = 0               # instances encoded at once by the worker, and frames 
 preview_size = 256        # longest side of the first progressive preview, in pixels
 preview_ahead = 32        # slices whose preview goes before any final stage (progressive stream)
 prefer_for_wildcard = false  # true: transfer-syntax=*, */* and no Accept get HTJ2K copies
+
+# Study stability detection: marks a study stable after no new or replaced
+# instance arrives for stable_age_secs (identical or kept duplicates do not
+# reset stability) and emits study_stable events on GET /api/events/studies.
+[stability]
+enabled = true
+stable_age_secs = 60             # quiet window before a study is marked stable
+check_interval_secs = 5          # how often unstable studies are checked

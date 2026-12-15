@@ -160,6 +160,7 @@ pub struct SeriesRow {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize)]
 pub struct StorageCounts {
     pub studies: i64,
+    pub stable_studies: i64,
     pub series: i64,
     pub instances: i64,
     /// Total bytes over distinct blobs (a shared blob counts once).
@@ -291,7 +292,7 @@ fn to_u64(v: i64, what: &str) -> Result<u64, sqlx::Error> {
     u64::try_from(v).map_err(|_| decode_err(format!("invalid {what} {v}")))
 }
 
-fn now() -> String {
+pub(crate) fn now() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
@@ -350,7 +351,6 @@ impl Index {
                                   patient_sex)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
              ON CONFLICT(study_instance_uid) DO UPDATE SET
-               updated_at = excluded.updated_at,
                study_time = COALESCE(studies.study_time, excluded.study_time),
                study_id = COALESCE(studies.study_id, excluded.study_id),
                referring_physician_name = COALESCE(studies.referring_physician_name,
@@ -489,6 +489,16 @@ impl Index {
                 UpsertOutcome::Replaced { previous: existing }
             }
         };
+        if matches!(
+            outcome,
+            UpsertOutcome::Inserted | UpsertOutcome::Replaced { .. }
+        ) {
+            sqlx::query("UPDATE studies SET updated_at = ?2, stable_at = NULL WHERE id = ?1")
+                .bind(study_id)
+                .bind(&ts)
+                .execute(&mut *tx)
+                .await?;
+        }
         tx.commit().await?;
         Ok(outcome)
     }
@@ -559,6 +569,7 @@ impl Index {
     pub async fn storage_counts(&self) -> Result<StorageCounts, sqlx::Error> {
         let row = sqlx::query(
             "SELECT (SELECT COUNT(*) FROM studies),
+                    (SELECT COUNT(*) FROM studies WHERE stable_at IS NOT NULL),
                     (SELECT COUNT(*) FROM series),
                     (SELECT COUNT(*) FROM instances),
                     (SELECT COALESCE(SUM(sz), 0) FROM
@@ -572,12 +583,13 @@ impl Index {
         .await?;
         Ok(StorageCounts {
             studies: row.try_get(0)?,
-            series: row.try_get(1)?,
-            instances: row.try_get(2)?,
-            objects_bytes: row.try_get(3)?,
-            objects_count: row.try_get(4)?,
-            nifti_count: row.try_get(5)?,
-            nifti_bytes: row.try_get(6)?,
+            stable_studies: row.try_get(1)?,
+            series: row.try_get(2)?,
+            instances: row.try_get(3)?,
+            objects_bytes: row.try_get(4)?,
+            objects_count: row.try_get(5)?,
+            nifti_count: row.try_get(6)?,
+            nifti_bytes: row.try_get(7)?,
         })
     }
 

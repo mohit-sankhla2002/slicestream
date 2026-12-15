@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 use slicestream_core::series::SeriesSummary;
-use slicestream_core::{Series, SliceRef};
-use slicestream_store::{BlobKind, Ingestor, SeriesRow};
+use slicestream_core::{Frame, Series, SliceRef};
+use slicestream_store::{BlobHash, BlobKind, Ingestor, SeriesRow};
 use tokio::sync::RwLock;
 use tokio::sync::broadcast::error::RecvError;
 
@@ -116,7 +116,8 @@ impl SeriesCatalog {
                     r.slice_position,
                     r.instance_number,
                 )
-                .with_instance(r.id);
+                .with_instance(r.id)
+                .with_blob(r.blob.0);
                 slices.push(match table.and_then(|t| t.location(frame)) {
                     Some(loc) => slice.with_location(loc),
                     None => slice,
@@ -166,4 +167,63 @@ impl SeriesCatalog {
             }
         });
     }
+}
+
+/// Load one frame of `series` using [`BlobStore`](slicestream_store::BlobStore)
+/// asynchronously when the slice has a recorded blob hash, falling back to
+/// [`Series::load_frame`] otherwise.
+pub async fn load_slice_frame(
+    ingestor: &Ingestor,
+    series: &Arc<Series>,
+    index: usize,
+) -> slicestream_core::Result<Frame> {
+    let slice = series.slice(index)?;
+    if let Some(raw) = slice.blob() {
+        let hash = BlobHash(raw);
+        if let Some(loc) = slice.location() {
+            let data = ingestor
+                .blobs()
+                .read_frame_at(&hash, BlobKind::Dicom, loc)
+                .await?;
+            return Ok(Frame {
+                index,
+                info: slice.info.clone(),
+                data,
+            });
+        }
+        let local = ingestor
+            .blobs()
+            .local_file(&hash, BlobKind::Dicom)
+            .await
+            .map_err(|source| slicestream_core::Error::Io {
+                path: slice.path.clone(),
+                source,
+            })?;
+        let err_path = slice.path.clone();
+        let (frame, info) = (slice.frame, slice.info.clone());
+        let info_ret = info.clone();
+        let data = tokio::task::spawn_blocking(move || {
+            let data = slicestream_core::frame::read_frame_bytes(local.path(), frame, &info);
+            drop(local);
+            data
+        })
+        .await
+        .map_err(|e| slicestream_core::Error::Io {
+            path: err_path,
+            source: std::io::Error::other(e),
+        })??;
+        return Ok(Frame {
+            index,
+            info: info_ret,
+            data,
+        });
+    }
+    let series = Arc::clone(series);
+    let err_path = slice.path.clone();
+    tokio::task::spawn_blocking(move || series.load_frame(index))
+        .await
+        .map_err(|e| slicestream_core::Error::Io {
+            path: err_path,
+            source: std::io::Error::other(e),
+        })?
 }

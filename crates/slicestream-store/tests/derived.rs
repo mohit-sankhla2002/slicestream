@@ -19,6 +19,7 @@ fn config(root: &Path, on_duplicate: DuplicatePolicy) -> StorageConfig {
         root: root.to_path_buf(),
         max_instance_bytes: 2_147_483_648,
         on_duplicate,
+        ..StorageConfig::default()
     }
 }
 
@@ -185,13 +186,16 @@ async fn recovery_keeps_ready_copies() {
     let (ing, _ids, idx) = open(d.path(), DuplicatePolicy::Keep).await;
     let (id, _, src) = idx.copy_candidates(1).await.unwrap().remove(0);
 
-    let commit = |bytes: &[u8]| {
-        let mut r = bytes;
+    let copy = {
+        let mut r = b"copy bytes".as_slice();
         let s = ing.blobs().spool_sync(&mut r, 1 << 20).unwrap();
-        ing.blobs().commit(s, BlobKind::Htj2k).unwrap()
+        ing.blobs().commit(s, BlobKind::Htj2k).await.unwrap()
     };
-    let copy = commit(b"copy bytes");
-    let stray = commit(b"unreferenced copy");
+    let stray = {
+        let mut r = b"unreferenced copy".as_slice();
+        let s = ing.blobs().spool_sync(&mut r, 1 << 20).unwrap();
+        ing.blobs().commit(s, BlobKind::Htj2k).await.unwrap()
+    };
     let state = CopyState::Ready {
         blob: copy,
         frames: frames(),
@@ -212,6 +216,7 @@ async fn recovery_keeps_ready_copies() {
     assert!(
         ing.blobs()
             .list()
+            .await
             .unwrap()
             .contains(&(copy, BlobKind::Htj2k))
     );

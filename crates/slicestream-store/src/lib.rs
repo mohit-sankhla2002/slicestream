@@ -2,6 +2,8 @@
 #![forbid(unsafe_code)]
 
 mod blob;
+mod blob_store;
+mod cache;
 mod config;
 mod derived;
 mod frames;
@@ -12,6 +14,7 @@ mod json;
 mod part10;
 mod qido;
 mod scan;
+mod stability;
 mod stats;
 
 #[cfg(test)]
@@ -20,7 +23,9 @@ mod stats;
 mod phantom;
 
 pub use blob::{BlobHash, BlobKind, FsBlobStore, SpoolError, SpooledBlob, TempBlob};
-pub use config::StorageConfig;
+pub use blob_store::{BlobStore, LocalBlob};
+pub use cache::{CacheStats, TieredCache};
+pub use config::{ObjectStoreConfig, StorageBackend, StorageConfig, TieredCacheConfig};
 pub use derived::{CopyFrame, CopyFrames, CopyState};
 pub use frames::FrameTable;
 pub use header::{HeaderError, InstanceHeader, read_header};
@@ -40,4 +45,5 @@ pub use scan::{
     BULK_BINARY_MIN, BulkValue, InstanceData, InstanceScan, MAX_FRAGMENTS, MAX_METADATA_BYTES,
     SCAN_VERSION, ScanLimits, ScanTrace, scan_instance, scan_instance_traced, scan_instance_with,
 };
+pub use stability::{StudyStableEvent, StudyStatusRow};
 pub use stats::IngestStats;

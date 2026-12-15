@@ -54,6 +54,7 @@ socket2 = { version = "0.6.5", features = ["all"] }
 dicom-dictionary-std = "0.10.1"
 dicom-transfer-syntax-registry = "0.10.1"
 flate2 = "1.1.11"
+object_store = { version = "0.12", default-features = false }
 tar = "0.4.46"
 dicom-ul = { version = "0.10.1", features = ["async"] }
 http-body-util = "0.1.5"

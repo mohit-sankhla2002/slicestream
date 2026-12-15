@@ -83,7 +83,10 @@ pub fn app(state: Arc<AppState>) -> Router {
         .route("/api/series", get(routes::list_series))
         .route("/api/series/{uid}", get(routes::get_series))
         .route("/api/series/{uid}/frames/{index}", get(routes::get_frame))
-        .route("/api/series/{uid}/stream", get(stream::stream_series));
+        .route("/api/series/{uid}/stream", get(stream::stream_series))
+        .route("/api/studies", get(routes::list_studies))
+        .route("/api/studies/{uid}", get(routes::get_study))
+        .route("/api/events/studies", get(routes::study_events));
     if state.dicomweb.enabled {
         read = read.merge(dicomweb::routes());
     }
@@ -265,6 +268,14 @@ pub async fn start(config: Config, shutdown: CancellationToken) -> anyhow::Resul
             scope,
         ))
     });
+    let stability = config.stability.enabled.then(|| {
+        tokio::spawn(study_stability_worker(
+            Arc::clone(&ingestor),
+            shutdown.clone(),
+            Duration::from_secs(config.stability.stable_age_secs),
+            Duration::from_secs(config.stability.check_interval_secs),
+        ))
+    });
     if config.dicomweb.enabled && !http_addr.ip().is_loopback() {
         tracing::warn!(
             "DICOMweb read routes are unauthenticated: anyone who can reach {http_addr} can read patient data (see SECURITY.md)"
@@ -367,27 +378,37 @@ pub async fn start(config: Config, shutdown: CancellationToken) -> anyhow::Resul
             }
             drop(jobs);
         }
-        // Let the sampler, the backfill and the copy worker release the
-        // storage lock before reporting stopped. The workers stop after
-        // their current batch or group; both are joined under one grace.
+        // Let the sampler, the backfill, the copy worker, and the stability
+        // worker release the storage lock before reporting stopped. The
+        // workers stop after their current batch or group; all are joined
+        // under one grace.
         if let Some(h) = sampler {
             let _ = h.await;
         }
         let workers = async {
-            let (backfill, copier) = tokio::join!(backfill, async {
-                match copier {
-                    Some(c) => c.await.map(Some),
-                    None => Ok(None),
-                }
-            });
-            drop((backfill, copier));
+            let (backfill, copier, stability) = tokio::join!(
+                backfill,
+                async {
+                    match copier {
+                        Some(c) => c.await.map(Some),
+                        None => Ok(None),
+                    }
+                },
+                async {
+                    match stability {
+                        Some(s) => s.await.map(Some),
+                        None => Ok(None),
+                    }
+                },
+            );
+            drop((backfill, copier, stability));
         };
         if tokio::time::timeout(HTTP_SHUTDOWN_GRACE, workers)
             .await
             .is_err()
         {
             tracing::warn!(
-                "metadata backfill or HTJ2K copy worker still running after the grace period"
+                "metadata backfill, HTJ2K copy, or study stability worker still running after the grace period"
             );
         }
         http_result.and(dimse_result)
@@ -525,6 +546,36 @@ async fn copy_worker(
     tracing::info!(copied, "HTJ2K copy worker stopped for shutdown");
 }
 
+/// Periodically sweeps the index for studies whose `updated_at` is at least
+/// `stable_age` in the past and marks them stable, broadcasting each
+/// transition.
+async fn study_stability_worker(
+    ingestor: Arc<Ingestor>,
+    shutdown: CancellationToken,
+    stable_age: Duration,
+    check_interval: Duration,
+) {
+    while !shutdown.is_cancelled() {
+        tokio::select! {
+            _ = shutdown.cancelled() => break,
+            _ = tokio::time::sleep(check_interval) => {}
+        }
+        loop {
+            match ingestor.check_stable_studies(stable_age, 128).await {
+                Ok(events) => {
+                    if events.len() < 128 || shutdown.is_cancelled() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "study stability check failed");
+                    break;
+                }
+            }
+        }
+    }
+}
+
 /// Flatten a server task's join result.
 fn joined<E>(name: &str, r: Result<Result<(), E>, tokio::task::JoinError>) -> anyhow::Result<()>
 where
@@ -633,7 +684,7 @@ mod tests {
         drop(ingestor);
         Ingestor::open(slicestream_store::StorageConfig {
             root: dir.path().join("store"),
-            ..Default::default()
+            ..slicestream_store::StorageConfig::default()
         })
         .await
         .expect("the storage lock is released");
@@ -680,7 +731,7 @@ mod tests {
         let root = dir.join("store");
         let ingestor = Ingestor::open(slicestream_store::StorageConfig {
             root: root.clone(),
-            ..Default::default()
+            ..slicestream_store::StorageConfig::default()
         })
         .await
         .unwrap();
@@ -767,6 +818,50 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), task)
             .await
             .expect("shutdown ends the wait")
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn study_stability_worker_marks_and_stops_on_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        phantom::write_phantom(&src, 1, 16).unwrap();
+        let ingestor = Ingestor::open(slicestream_store::StorageConfig {
+            root: dir.path().join("store"),
+            ..slicestream_store::StorageConfig::default()
+        })
+        .await
+        .unwrap();
+        ingestor
+            .import_file(&src.join("IM00001.dcm"))
+            .await
+            .unwrap();
+
+        let mut rx = ingestor.subscribe_stable();
+        let shutdown = CancellationToken::new();
+        let worker = tokio::spawn(study_stability_worker(
+            Arc::clone(&ingestor),
+            shutdown.clone(),
+            Duration::from_millis(10),
+            Duration::from_millis(20),
+        ));
+
+        let ev = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("stability worker emitted event")
+            .unwrap();
+        let status = ingestor
+            .index()
+            .study_status(&ev.study_instance_uid)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(status.stable);
+
+        shutdown.cancel();
+        tokio::time::timeout(Duration::from_secs(5), worker)
+            .await
+            .expect("stability worker stops on shutdown")
             .unwrap();
     }
 }

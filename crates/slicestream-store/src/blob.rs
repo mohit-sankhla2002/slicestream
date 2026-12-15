@@ -85,7 +85,7 @@ impl BlobKind {
 
     /// Parse a committed blob's file name: exactly `<64 lowercase hex>.<ext>`,
     /// i.e. a name [`FsBlobStore::path_of`] could have produced.
-    fn parse_file_name(name: &str) -> Option<(BlobHash, BlobKind)> {
+    pub(crate) fn parse_file_name(name: &str) -> Option<(BlobHash, BlobKind)> {
         let (stem, ext) = name.split_once('.')?;
         let kind = BlobKind::ALL.into_iter().find(|k| k.ext() == ext)?;
         let hash = BlobHash::from_hex(stem)?;
@@ -173,6 +173,13 @@ pub struct SpooledBlob {
 impl SpooledBlob {
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Transfer ownership of the spooled file path out of `SpooledBlob` without
+    /// deleting it on drop.
+    pub(crate) fn into_path(mut self) -> PathBuf {
+        self.committed = true;
+        std::mem::take(&mut self.path)
     }
 }
 

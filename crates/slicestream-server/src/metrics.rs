@@ -115,6 +115,9 @@ pub struct StorageSample {
     /// Only present in [`Snapshot`]; history samples carry `None`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub root: Option<String>,
+    /// Only present in [`Snapshot`]; history samples carry `None`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backend: Option<&'static str>,
     pub objects_bytes: Option<i64>,
     pub objects_count: Option<i64>,
     /// NIfTI volumes, stored apart from the DICOM objects.
@@ -124,8 +127,15 @@ pub struct StorageSample {
     pub tmp_bytes: Option<u64>,
     pub volume_free_bytes: Option<u64>,
     pub studies: Option<i64>,
+    pub stable_studies: Option<i64>,
     pub series: Option<i64>,
     pub instances: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_hits: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_misses: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -194,12 +204,14 @@ struct StaticInfo {
     http_addr: String,
     dimse_addr: Option<String>,
     root: String,
+    backend: &'static str,
 }
 
 impl Metrics {
     pub fn latest(&self) -> Option<Snapshot> {
         let mut sample = self.ring.lock().ok()?.last()?.clone();
         sample.storage.root = Some(self.static_info.root.clone());
+        sample.storage.backend = Some(self.static_info.backend);
         Some(Snapshot {
             pid: self.static_info.pid,
             version: env!("CARGO_PKG_VERSION"),
@@ -277,10 +289,16 @@ async fn read_storage(ing: &Ingestor) -> StorageSample {
             s.nifti_count = Some(c.nifti_count);
             s.nifti_bytes = Some(c.nifti_bytes);
             s.studies = Some(c.studies);
+            s.stable_studies = Some(c.stable_studies);
             s.series = Some(c.series);
             s.instances = Some(c.instances);
         }
         Err(e) => tracing::debug!(error = %e, "metrics: storage_counts failed"),
+    }
+    if let Some(cs) = ing.blobs().cache_stats() {
+        s.cache_bytes = Some(cs.bytes);
+        s.cache_hits = Some(cs.hits);
+        s.cache_misses = Some(cs.misses);
     }
     let root = ing.config().root.clone();
     match tokio::task::spawn_blocking(move || read_files(&root)).await {
@@ -362,6 +380,7 @@ pub fn spawn_sampler(
             http_addr: sources.http_addr.to_string(),
             dimse_addr: sources.dimse_addr.map(|a| a.to_string()),
             root: sources.ingestor.config().root.display().to_string(),
+            backend: sources.ingestor.blobs().backend_kind(),
         },
     });
     let m = Arc::clone(&metrics);
@@ -566,8 +585,13 @@ mod tests {
     fn snapshot_json_shape() {
         let mut s = sample();
         s.storage.root = Some("storage".into());
+        s.storage.backend = Some("s3");
         s.storage.nifti_count = Some(2);
         s.storage.nifti_bytes = Some(4096);
+        s.storage.stable_studies = Some(3);
+        s.storage.cache_bytes = Some(1024);
+        s.storage.cache_hits = Some(5);
+        s.storage.cache_misses = Some(1);
         let snap = Snapshot {
             pid: 7,
             version: "0.1.0",
@@ -597,16 +621,26 @@ mod tests {
         assert_eq!(v["ingest"]["latency_ms"]["p50"], 1.0);
         assert!(v["ingest"]["latency_ms"]["p95"].is_null());
         assert_eq!(v["storage"]["root"], "storage");
+        assert_eq!(v["storage"]["backend"], "s3");
         assert_eq!(v["storage"]["nifti_count"], 2);
         assert_eq!(v["storage"]["nifti_bytes"], 4096);
+        assert_eq!(v["storage"]["stable_studies"], 3);
+        assert_eq!(v["storage"]["cache_bytes"], 1024);
+        assert_eq!(v["storage"]["cache_hits"], 5);
+        assert_eq!(v["storage"]["cache_misses"], 1);
         assert!(v["dimse_addr"].is_null());
 
         let h = serde_json::to_value(sample()).unwrap();
         assert!(h.get("pid").is_none());
         assert!(h["storage"].get("root").is_none());
+        assert!(h["storage"].get("backend").is_none());
+        assert!(h["storage"].get("cache_bytes").is_none());
+        assert!(h["storage"].get("cache_hits").is_none());
+        assert!(h["storage"].get("cache_misses").is_none());
         assert!(h["storage"]["objects_bytes"].is_null());
         assert!(h["storage"]["nifti_count"].is_null());
         assert!(h["storage"]["nifti_bytes"].is_null());
+        assert!(h["storage"]["stable_studies"].is_null());
     }
 
     #[test]
@@ -621,7 +655,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ing = Ingestor::open(slicestream_store::StorageConfig {
             root: dir.path().to_path_buf(),
-            ..Default::default()
+            ..slicestream_store::StorageConfig::default()
         })
         .await
         .unwrap();
@@ -647,9 +681,50 @@ mod tests {
         }
         shutdown.cancel();
         let snap = snap.expect("first sample");
+        assert_eq!(snap.sample.storage.backend, Some("filesystem"));
         assert_eq!(snap.sample.storage.instances, Some(0));
+        assert_eq!(snap.sample.storage.stable_studies, Some(0));
+        assert!(snap.sample.storage.cache_bytes.is_none());
         assert!(snap.sample.storage.volume_free_bytes.is_some());
         assert!(snap.sample.process.rss_bytes > 0);
         assert_eq!(m.history().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn sampler_reports_memory_backend_and_cache_stats() {
+        let dir = tempfile::tempdir().unwrap();
+        let ing = Ingestor::open(slicestream_store::StorageConfig {
+            root: dir.path().to_path_buf(),
+            backend: slicestream_store::StorageBackend::Memory,
+            ..slicestream_store::StorageConfig::default()
+        })
+        .await
+        .unwrap();
+        let shutdown = CancellationToken::new();
+        let (m, _handle) = spawn_sampler(
+            MetricsSources {
+                ingestor: ing,
+                gauges: Arc::new(Gauges::default()),
+                dimse_active: None,
+                dimse_max: None,
+                http_addr: "127.0.0.1:8080".parse().unwrap(),
+                dimse_addr: None,
+            },
+            shutdown.clone(),
+        );
+        let mut snap = None;
+        for _ in 0..50 {
+            snap = m.latest();
+            if snap.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        shutdown.cancel();
+        let snap = snap.expect("first sample");
+        assert_eq!(snap.sample.storage.backend, Some("memory"));
+        assert_eq!(snap.sample.storage.cache_bytes, Some(0));
+        assert_eq!(snap.sample.storage.cache_hits, Some(0));
+        assert_eq!(snap.sample.storage.cache_misses, Some(0));
     }
 }

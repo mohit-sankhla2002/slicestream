@@ -445,6 +445,12 @@ body early; the client sees a broken stream.
 |---|---|
 | `[storage] max_instance_bytes` | 2147483648 (2 GiB) |
 | `[storage] on_duplicate` | `keep` (or `overwrite`) |
+| `[storage] backend` | `filesystem` (`filesystem`, `s3`, `gcs`, `azure`, `memory`) |
+| `[storage.cache] enabled` | `true` |
+| `[storage.cache] max_bytes` | 10737418240 (10 GiB; `0` disables caching) |
+| `[stability] enabled` | `true` |
+| `[stability] stable_age_secs` | 60 |
+| `[stability] check_interval_secs` | 5 |
 | `[http] max_request_bytes` | 17179869184 (16 GiB) |
 | `[http] cors_allowed_origins` | empty (no CORS) |
 | `[http] allowed_hosts` | empty (loopback names and the host of `addr`) |
@@ -545,6 +551,54 @@ One process owns a storage root. `serve` and `import` take an exclusive
 advisory lock on `<root>/LOCK` and fail at startup if another process holds
 it. `import` is for a stopped server; while the server runs, send instances
 through STOW-RS, `POST /api/instances` or C-STORE.
+
+## Object storage and tiered cache
+
+Blobs can be stored on the local `filesystem` (default) or in an `object_store`
+backend (`s3`, `gcs`, `azure`, or `memory`). In all cases `index.sqlite`,
+`LOCK`, and the spool `tmp/` directory remain local under `[storage] root`.
+
+- **Object keys:** committed blobs are content-addressed under
+  `<prefix>/objects/<aa>/<bb>/<sha256>.<ext>` (or `objects/<aa>/<bb>/<sha256>.<ext>`
+  when `[storage.object_store] prefix` is empty), where `<aa>` and `<bb>` are
+  the first two byte pairs of the lowercase SHA-256 hex digest and `<ext>` is
+  `dcm`, `nii`, `nii.gz`, or `j2cs`.
+- **Multipart streaming:** uploads up to 8 MiB use a single object `PUT`; blobs
+  larger than 8 MiB are streamed from the local spool file in 8 MiB parts via
+  multipart upload without buffering the whole instance in memory.
+- **Tiered local cache:** remote backends (`s3`, `gcs`, `azure`, `memory`) use
+  a write-through and read-through bounded LRU disk cache under
+  `[storage.cache] dir` (default `<storage.root>/cache`). Newly committed
+  objects and cache-miss downloads that fit within `max_bytes` (default 10 GiB)
+  are inserted into the cache, evicting least-recently-used entries to stay
+  within budget; reads stream from the cached file on hit or range-read from
+  the object store on miss. Setting `enabled = false` or `max_bytes = 0`
+  disables caching.
+- **Startup orphan GC:** on startup before writes are accepted, recovery sweeps
+  `tmp/` (and cache `tmp/`), marks any `running` archive uploads `aborted`,
+  deletes committed objects (in both the backend and cache) whose hash is not
+  referenced by `instances`, `nifti_volumes`, or `derived_htj2k`, prunes
+  unreferenced cache files, and trims cached entries to `max_bytes` (oldest
+  mtime first).
+
+## Study stability detection
+
+When `[stability] enabled = true` (default), a background checker polls every
+`check_interval_secs` (default 5 s) for unstable studies whose quiet window
+`stable_age_secs` (default 60 s) has elapsed:
+
+- **Reset on new or replaced instances:** inserting a new instance or replacing
+  an existing instance (`on_duplicate = "overwrite"`) updates the study's
+  `updated_at` timestamp and clears `stable_at` (`NULL`), restarting the quiet
+  window.
+- **Duplicates do not reset stability:** identical duplicates and kept
+  duplicates (`on_duplicate = "keep"`) leave `updated_at` and `stable_at`
+  unchanged, so resending an already stored instance never resets stability.
+- **Transition and SSE events:** once `updated_at` is at least
+  `stable_age_secs` in the past, the study's `stable_at` timestamp is set and a
+  `study_stable` event is broadcast on the `GET /api/events/studies` SSE stream.
+  Current stability status and counts are exposed via `GET /api/studies`
+  (`?stable=true|false`, `limit`, `offset`) and `GET /api/studies/{uid}`.
 
 ## Interoperability testing
 

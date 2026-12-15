@@ -3,8 +3,10 @@
 **A fast, memory-safe DICOM server in Rust that streams slices to the browser in the order the user scrolls through them.**
 
 > Status: early (v0.1). The streaming core works end to end, with a browser test console.
-> Instances can be stored over STOW-RS, a single-file upload or DIMSE C-STORE, and read
+> Instances can be stored over STOW-RS, a single-file upload or DIMSE C-STORE
+> (on local disk or S3/GCS/Azure object storage with a local LRU cache), and read
 > back over DICOMweb (QIDO-RS and WADO-RS), so [OHIF](#use-with-ohif) works with no plugin.
+> Study stability tracking (`GET /api/studies`, SSE `study_stable` events) is included;
 > DIMSE query/retrieve is on the [roadmap](docs/ARCHITECTURE.md#roadmap).
 > Not for clinical use.
 
@@ -54,10 +56,12 @@ for now.
   `InstanceNumber`. It extracts native or encapsulated frames, including
   multi-frame files with a Basic Offset Table. It contains the scroll-aware
   `PrefetchScheduler` and the wire protocol.
-- `slicestream-store`: crash-safe ingest into content-addressed blobs plus a
-  SQLite index, with de-duplication and startup recovery. At ingest it
-  records where each frame and each large value sits in the file, and stores
-  the instance's DICOM JSON.
+- `slicestream-store`: crash-safe ingest into content-addressed blobs (local
+  filesystem or `object_store` for S3, GCS, Azure and in-memory, with a bounded
+  LRU local disk cache) plus a SQLite index, de-duplication, startup recovery,
+  and study stability tracking (`stable_at`). At ingest it records where each
+  frame and each large value sits in the file, and stores the instance's DICOM
+  JSON.
 - `slicestream-dicomweb`: QIDO-RS query parsing, `Accept` negotiation,
   the `multipart/related` writer, `Range` parsing and URL helpers.
 - `slicestream-codec`: lossless HTJ2K (RPCL) encoding of native monochrome
@@ -67,11 +71,12 @@ for now.
   with limits against zip bombs.
 - `slicestream-dimse`: a C-STORE / C-ECHO storage SCP (default port 11112).
 - `slicestream-server`: an axum server with a JSON API, single-frame HTTP fetch,
-  and a WebSocket stream that changes its send order on every scroll event.
-  It also accepts STOW-RS uploads, serves the DICOMweb read routes
-  (QIDO-RS search; WADO-RS instances, metadata, frames and bulk data), and
-  runs the DIMSE SCP. The series list comes from the storage index, so new
-  instances are streamable at once.
+  study stability endpoints (`GET /api/studies`, `GET /api/studies/{uid}`, and
+  the `GET /api/events/studies` SSE stream), and a WebSocket stream that changes
+  its send order on every scroll event. It also accepts STOW-RS uploads, serves
+  the DICOMweb read routes (QIDO-RS search; WADO-RS instances, metadata, frames
+  and bulk data), and runs the DIMSE SCP. The series list comes from the storage
+  index, so new instances are streamable at once.
 - `web/`: a dependency-free browser test console, served by the server itself:
   - **Upload**: drop files or a folder and send them one request each, over
     STOW-RS or as single files, with an optional bearer token.
@@ -143,6 +148,9 @@ Every setting has a default. To change them, copy
 | POST | `/api/instances` | Store one Part-10 file sent as `application/dicom`; returns JSON |
 | POST | `/api/archives` | Store an archive (ZIP, 7z, RAR, tar, tar.gz, gzip), a NIfTI file or one DICOM file sent as the raw body. Returns 202 `{"job", "upload_id"}`. Send the file name in `x-filename`, percent-encoded UTF-8 (`encodeURIComponent(name)`). Errors: 400 unsupported file, 401 bad token, 413 too large, 503 job queue full, 507 not enough free disk space. |
 | GET | `/api/archives/{job}` | Progress and results of a job: `status` (`queued`, `running`, `done`, `aborted`), counts, per-entry results and a patient summary. 404 for an unknown job. Shows patient names, no token, no CORS. |
+| GET | `/api/studies` | JSON list of studies with stability status and counts. Query params: `?stable=true\|false`, `limit`, `offset`. |
+| GET | `/api/studies/{uid}` | Study stability status (`stable`, `stable_at`) and series/instance/byte counts |
+| GET | `/api/events/studies` | SSE stream of `study_stable` events |
 | GET | `/api/series` | JSON list of series summaries |
 | GET | `/api/series/{uid}` | One series summary |
 | GET | `/api/series/{uid}/frames/{index}` | Raw frame bytes. Metadata is in the `x-slicestream-frame-info` header. |
@@ -192,6 +200,40 @@ server by another name (for example when binding `0.0.0.0`), list it in
 Archive uploads can be turned off with `[archives] enabled = false` (both
 routes then return 404). Limits are in the `[archives]` section of
 [`slicestream.example.toml`](slicestream.example.toml).
+
+### Object storage and study stability
+
+Blobs default to the local filesystem under `[storage] root`, and can also be
+stored in S3, GCS, Azure, or memory (`object_store`) with a bounded local LRU
+disk cache (`index.sqlite` and `LOCK` always remain local under `root`):
+
+```toml
+[storage]
+backend = "s3"
+
+[storage.object_store]
+bucket = "my-dicom-bucket"
+prefix = "pacs"
+region = "us-east-1"
+
+[storage.cache]
+enabled = true
+max_bytes = 10737418240  # 10 GiB
+```
+
+Study stability detection marks a study stable once no new or replaced instance
+arrives for `stable_age_secs` (duplicates do not reset stability), and emits
+`study_stable` events on `GET /api/events/studies`:
+
+```toml
+[stability]
+enabled = true
+stable_age_secs = 60
+check_interval_secs = 5
+```
+
+See [docs/CONFORMANCE.md](docs/CONFORMANCE.md#object-storage-and-tiered-cache)
+for key layout, multipart streaming, cache behavior, and stability rules.
 
 ## Use with OHIF
 

@@ -20,6 +20,7 @@ fn config(root: &Path) -> StorageConfig {
         root: root.to_path_buf(),
         max_instance_bytes: 2_147_483_648,
         on_duplicate: DuplicatePolicy::Keep,
+        ..StorageConfig::default()
     }
 }
 
@@ -266,6 +267,7 @@ async fn recover_removes_orphans_and_tmp() {
     let orphan = ing
         .blobs()
         .commit(t.finish().await.unwrap(), BlobKind::Dicom)
+        .await
         .unwrap();
     std::fs::write(root.join("tmp/stray.part"), b"junk").unwrap();
 
@@ -572,10 +574,12 @@ async fn recover_keeps_indexed_nifti_and_removes_orphans() {
     let stray_nii = ing
         .blobs()
         .commit(spool_bytes(&ing, &nifti_bytes(9)), BlobKind::Nifti)
+        .await
         .unwrap();
     let stray_dcm = ing
         .blobs()
         .commit(spool_bytes(&ing, b"orphan dicom"), BlobKind::Dicom)
+        .await
         .unwrap();
     // A file whose name is not a blob name is never touched.
     let foreign = root.join("objects").join("README");
@@ -621,6 +625,7 @@ async fn recover_fails_closed_on(table: &str) {
     let stray = ing
         .blobs()
         .commit(spool_bytes(&ing, b"unreferenced"), BlobKind::Dicom)
+        .await
         .unwrap();
 
     let pool =

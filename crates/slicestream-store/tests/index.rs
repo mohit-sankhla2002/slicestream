@@ -218,6 +218,7 @@ async fn storage_counts_after_inserts() {
         idx.storage_counts().await.unwrap(),
         StorageCounts {
             studies: 1,
+            stable_studies: 0,
             series: 2,
             instances: 3,
             objects_bytes: 600,
@@ -365,6 +366,7 @@ async fn storage_counts_include_nifti() {
         idx.storage_counts().await.unwrap(),
         StorageCounts {
             studies: 1,
+            stable_studies: 0,
             series: 2,
             instances: 3,
             objects_bytes: 600,
