@@ -2718,12 +2718,16 @@ dependencies = [
 name = "slicestream-dimse"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "dicom-core",
  "dicom-dictionary-std",
  "dicom-object",
  "dicom-transfer-syntax-registry",
  "dicom-ul",
+ "futures-util",
+ "object_store",
  "serde",
+ "slicestream-dicomweb",
  "slicestream-store",
  "tempfile",
  "thiserror",

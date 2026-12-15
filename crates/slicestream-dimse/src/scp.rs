@@ -1,9 +1,11 @@
-//! C-STORE / C-ECHO service class provider.
+//! C-STORE / C-ECHO / C-FIND / C-MOVE / C-GET service class provider.
 //!
 //! One tokio task per association. Command PDVs are reassembled by
-//! [`PdvAssembler`]; data PDVs stream straight into a [`TempBlob`] behind a
-//! Part-10 prefix, so an instance is never held in memory.
+//! [`PdvAssembler`]; incoming C-STORE data PDVs stream straight into a
+//! [`TempBlob`] behind a Part-10 prefix, and outbound C-MOVE/C-GET datasets
+//! stream from [`BlobStore`] in PDV chunks without buffering whole instances.
 
+use std::collections::BTreeMap;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -11,14 +13,22 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use dicom_dictionary_std::uids;
-use dicom_transfer_syntax_registry::TransferSyntaxRegistry;
-use dicom_ul::Pdu;
-use dicom_ul::association::server::{AccessControl, DefaultNegotiation};
-use dicom_ul::association::{Association, AsyncServerAssociation, ServerAssociationOptions};
+use dicom_object::InMemDicomObject;
+use dicom_transfer_syntax_registry::entries::{
+    EXPLICIT_VR_LITTLE_ENDIAN, IMPLICIT_VR_LITTLE_ENDIAN,
+};
+use dicom_transfer_syntax_registry::{TransferSyntaxIndex, TransferSyntaxRegistry};
+use dicom_ul::association::server::{AccessControl, Negotiation};
+use dicom_ul::association::{
+    Association, AsyncAssociation, AsyncServerAssociation, ClientAssociationOptions,
+    ServerAssociationOptions,
+};
 use dicom_ul::pdu::{
     AssociationRJServiceUserReason, PDataValue, PDataValueType, PresentationContextNegotiated,
-    PresentationContextResultReason, UserIdentity,
+    PresentationContextResultReason, RequestorRoles, UserIdentity,
 };
+use dicom_ul::Pdu;
+use futures_util::StreamExt;
 use slicestream_store::{Expectations, IngestSource, Ingestor, TempBlob, write_part10_prefix};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -27,25 +37,54 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, debug, field, info, info_span, warn};
 
+use crate::transfer::{
+    TransferMode, failed_sop_dataset, max_pdv_payload, parse_retrieve_identifier, pdv_chunks,
+    read_instance_dataset_stream, select_presentation_context,
+};
 use crate::{
-    DimseRequest, PdvAssembler, PdvEvent, ScpConfig, echo_rsp, failure_rsp, parse_command,
-    store_rsp,
+    DimseRequest, PdvAssembler, PdvEvent, ScpConfig, SubOpCounts, echo_rsp, failure_rsp, find,
+    find_rsp, get_rsp, move_rsp, parse_command, parse_store_rsp_status, store_rq, store_rsp,
 };
 
 /// How long in-flight associations may run after shutdown is requested.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
 /// Largest command set we reassemble.
 const MAX_COMMAND_BYTES: usize = 64 * 1024;
+/// Largest Q/R identifier dataset we reassemble.
+const MAX_IDENTIFIER_BYTES: usize = 1024 * 1024;
 /// Back-off after a failed `accept` (e.g. out of file descriptors).
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 
 const STATUS_SUCCESS: u16 = 0x0000;
+const STATUS_PENDING: u16 = 0xFF00;
+const STATUS_CANCEL: u16 = 0xFE00;
+const STATUS_SUBOPS_WARNING: u16 = 0xB000;
 const STATUS_OUT_OF_RESOURCES: u16 = 0xA700;
+const STATUS_UNABLE_TO_PERFORM_SUBOPS: u16 = 0xA702;
+const STATUS_MOVE_DESTINATION_UNKNOWN: u16 = 0xA801;
 const STATUS_CANNOT_UNDERSTAND: u16 = 0xC000;
 const STATUS_UNRECOGNIZED_OPERATION: u16 = 0x0211;
 
-type Options = ServerAssociationOptions<'static, PeerAllowList, DefaultNegotiation>;
+type Options = ServerAssociationOptions<'static, PeerAllowList, QrNegotiation>;
 type ServerAssoc = AsyncServerAssociation<TcpStream>;
+
+/// Accept SCU/SCP role selection requested by peers (needed for C-GET sub-stores).
+#[derive(Debug, Clone, Copy, Default)]
+struct QrNegotiation;
+
+impl Negotiation for QrNegotiation {
+    fn negotiate_roles(
+        &self,
+        _sop_class_uid: &str,
+        scu_role: bool,
+        scp_role: bool,
+    ) -> Option<RequestorRoles> {
+        Some(RequestorRoles {
+            scu: scu_role,
+            scp: scp_role,
+        })
+    }
+}
 
 /// AE title checks: Called AE Title (optional) and a Calling AE allow-list.
 #[derive(Debug, Clone)]
@@ -112,14 +151,15 @@ impl StoreScp {
     /// Accept associations until `shutdown` is cancelled, then let in-flight
     /// associations finish for up to 30 s before aborting them.
     pub async fn run(self, shutdown: CancellationToken) -> io::Result<()> {
-        let options = Arc::new(build_options(&self.cfg));
+        let cfg = Arc::new(self.cfg);
+        let options = Arc::new(build_options(&cfg));
         let timeouts = Timeouts {
-            handshake: Duration::from_secs(self.cfg.handshake_timeout_secs),
-            idle: Duration::from_secs(self.cfg.idle_timeout_secs),
+            handshake: Duration::from_secs(cfg.handshake_timeout_secs),
+            idle: Duration::from_secs(cfg.idle_timeout_secs),
         };
-        let permits = Arc::new(Semaphore::new(self.cfg.max_associations));
+        let permits = Arc::new(Semaphore::new(cfg.max_associations));
         let mut tasks = JoinSet::new();
-        info!(addr = %self.local_addr, ae_title = %self.cfg.ae_title, "DIMSE SCP listening");
+        info!(addr = %self.local_addr, ae_title = %cfg.ae_title, "DIMSE SCP listening");
 
         loop {
             tokio::select! {
@@ -129,7 +169,7 @@ impl StoreScp {
                 accepted = self.listener.accept() => match accepted {
                     Ok((stream, peer)) => {
                         let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
-                            warn!(%peer, max = self.cfg.max_associations,
+                            warn!(%peer, max = cfg.max_associations,
                                 "association limit reached; dropping connection");
                             drop(stream);
                             continue;
@@ -137,11 +177,11 @@ impl StoreScp {
                         tasks.spawn(serve(
                             stream,
                             peer,
+                            Arc::clone(&cfg),
                             Arc::clone(&options),
                             timeouts,
                             Arc::clone(&self.ingestor),
-                            ActiveGuard::new(&self.active),
-                            permit,
+                            (ActiveGuard::new(&self.active), permit),
                         ));
                     }
                     Err(e) => {
@@ -189,8 +229,15 @@ fn build_options(cfg: &ScpConfig) -> Options {
             require_called_ae_title: cfg.require_called_ae_title,
             allowed_peers: cfg.allowed_peers.clone(),
         })
+        .with_negotiation(QrNegotiation)
         .promiscuous(true)
         .with_abstract_syntax(uids::VERIFICATION)
+        .with_abstract_syntax(uids::PATIENT_ROOT_QUERY_RETRIEVE_INFORMATION_MODEL_FIND)
+        .with_abstract_syntax(uids::PATIENT_ROOT_QUERY_RETRIEVE_INFORMATION_MODEL_MOVE)
+        .with_abstract_syntax(uids::PATIENT_ROOT_QUERY_RETRIEVE_INFORMATION_MODEL_GET)
+        .with_abstract_syntax(uids::STUDY_ROOT_QUERY_RETRIEVE_INFORMATION_MODEL_FIND)
+        .with_abstract_syntax(uids::STUDY_ROOT_QUERY_RETRIEVE_INFORMATION_MODEL_MOVE)
+        .with_abstract_syntax(uids::STUDY_ROOT_QUERY_RETRIEVE_INFORMATION_MODEL_GET)
         .max_pdu_length(cfg.max_pdu_length)
         .read_timeout(Duration::from_secs(cfg.read_timeout_secs))
         .write_timeout(Duration::from_secs(cfg.write_timeout_secs));
@@ -227,11 +274,11 @@ impl Drop for ActiveGuard {
 async fn serve(
     stream: TcpStream,
     peer: SocketAddr,
+    cfg: Arc<ScpConfig>,
     options: Arc<Options>,
     timeouts: Timeouts,
     ingestor: Arc<Ingestor>,
-    _active: ActiveGuard,
-    _permit: OwnedSemaphorePermit,
+    _guards: (ActiveGuard, OwnedSemaphorePermit),
 ) {
     let span = info_span!(
         "association",
@@ -256,13 +303,16 @@ async fn serve(
             };
         let calling_ae = assoc.peer_ae_title().trim().to_owned();
         let called_ae = assoc.called_ae_title().trim().to_owned();
+        let peer_max_pdu = assoc.requestor_max_pdu_length();
         let span = tracing::Span::current();
         span.record("calling_ae", calling_ae.as_str());
         span.record("called_ae", called_ae.as_str());
         info!("association established");
         let session = Session {
+            cfg,
             ingestor,
             contexts: assoc.presentation_contexts().to_vec(),
+            peer_max_pdu,
             calling_ae,
             called_ae,
             assembler: PdvAssembler::new(MAX_COMMAND_BYTES),
@@ -276,6 +326,32 @@ async fn serve(
     .await
 }
 
+enum QrOp {
+    Find {
+        message_id: u16,
+        sop_class_uid: String,
+    },
+    Move {
+        message_id: u16,
+        sop_class_uid: String,
+        move_destination: String,
+    },
+    Get {
+        message_id: u16,
+        sop_class_uid: String,
+    },
+}
+
+enum PdAction {
+    None,
+    Send(u8, Vec<u8>),
+    RunQr {
+        pc_id: u8,
+        op: QrOp,
+        ident: Vec<u8>,
+    },
+}
+
 /// Per-association DIMSE state.
 enum State {
     Idle,
@@ -284,6 +360,12 @@ enum State {
         pc_id: u8,
         temp: Box<TempBlob>,
         req: StoreRequest,
+    },
+    /// Collecting the identifier dataset of a C-FIND, C-MOVE, or C-GET.
+    ReceivingIdentifier {
+        pc_id: u8,
+        buf: Vec<u8>,
+        op: QrOp,
     },
     /// Reading and dropping a data set; `response` goes out after the last PDV.
     Discarding {
@@ -313,8 +395,10 @@ impl StoreRequest {
 struct Violation(&'static str);
 
 struct Session {
+    cfg: Arc<ScpConfig>,
     ingestor: Arc<Ingestor>,
     contexts: Vec<PresentationContextNegotiated>,
+    peer_max_pdu: u32,
     calling_ae: String,
     called_ae: String,
     assembler: PdvAssembler,
@@ -323,6 +407,11 @@ struct Session {
     idle_timeout: Duration,
     /// Complete command sets received so far.
     commands: u64,
+}
+
+enum SessionErr {
+    Io(String),
+    Violation(&'static str),
 }
 
 impl Session {
@@ -361,11 +450,25 @@ impl Session {
                 Pdu::PData { data } => {
                     for pdv in data {
                         match self.on_pdv(pdv).await {
-                            Ok(None) => {}
-                            Ok(Some((pc_id, bytes))) => {
+                            Ok(PdAction::None) => {}
+                            Ok(PdAction::Send(pc_id, bytes)) => {
                                 if let Err(e) = assoc.send(&command_pdu(pc_id, bytes)).await {
                                     info!(error = %e, "failed to send response");
                                     return;
+                                }
+                            }
+                            Ok(PdAction::RunQr { pc_id, op, ident }) => {
+                                match self.run_qr(&mut assoc, pc_id, op, &ident).await {
+                                    Ok(()) => {}
+                                    Err(SessionErr::Violation(reason)) => {
+                                        warn!(reason, "protocol violation; aborting association");
+                                        let _ = assoc.abort().await;
+                                        return;
+                                    }
+                                    Err(SessionErr::Io(e)) => {
+                                        info!(error = %e, "Q/R operation ended");
+                                        return;
+                                    }
                                 }
                             }
                             Err(Violation(reason)) => {
@@ -406,8 +509,8 @@ impl Session {
         }
     }
 
-    /// Handle one PDV; returns a command response to send, if any.
-    async fn on_pdv(&mut self, pdv: PDataValue) -> Result<Option<(u8, Vec<u8>)>, Violation> {
+    /// Handle one PDV; returns an action to perform.
+    async fn on_pdv(&mut self, pdv: PDataValue) -> Result<PdAction, Violation> {
         let idle = matches!(self.state, State::Idle);
         match pdv.value_type {
             PDataValueType::Command if !idle => {
@@ -422,7 +525,7 @@ impl Session {
         }
         let event = match self.assembler.push(pdv) {
             Ok(Some(ev)) => ev,
-            Ok(None) => return Ok(None),
+            Ok(None) => return Ok(PdAction::None),
             Err(e) => {
                 warn!(error = %e, "bad command PDV");
                 return Err(Violation("malformed command fragments"));
@@ -437,11 +540,7 @@ impl Session {
         }
     }
 
-    async fn on_command(
-        &mut self,
-        pc_id: u8,
-        bytes: &[u8],
-    ) -> Result<Option<(u8, Vec<u8>)>, Violation> {
+    async fn on_command(&mut self, pc_id: u8, bytes: &[u8]) -> Result<PdAction, Violation> {
         let ts = self.accepted_ts(pc_id).ok_or(Violation(
             "command on a presentation context that was not accepted",
         ))?;
@@ -455,7 +554,7 @@ impl Session {
                 sop_class_uid,
             } => {
                 debug!(message_id, "C-ECHO");
-                Ok(Some((pc_id, echo_rsp(message_id, &sop_class_uid))))
+                Ok(PdAction::Send(pc_id, echo_rsp(message_id, &sop_class_uid)))
             }
             DimseRequest::Store {
                 message_id,
@@ -470,7 +569,7 @@ impl Session {
                 };
                 debug!(message_id, sop_instance_uid = %req.sop_instance_uid, "C-STORE");
                 if !has_dataset {
-                    return Ok(Some((pc_id, req.response(STATUS_CANNOT_UNDERSTAND))));
+                    return Ok(PdAction::Send(pc_id, req.response(STATUS_CANNOT_UNDERSTAND)));
                 }
                 let ts = ts.to_owned();
                 self.state = match self.start_spool(&req, &ts).await {
@@ -484,7 +583,128 @@ impl Session {
                         response: req.response(status),
                     },
                 };
-                Ok(None)
+                Ok(PdAction::None)
+            }
+            DimseRequest::Find {
+                message_id,
+                sop_class_uid,
+                has_dataset,
+            } => {
+                debug!(message_id, sop_class_uid = %sop_class_uid, "C-FIND");
+                if !self.cfg.query_retrieve_enabled {
+                    let rsp = failure_rsp(
+                        0x0020,
+                        message_id,
+                        Some(&sop_class_uid),
+                        STATUS_UNRECOGNIZED_OPERATION,
+                    );
+                    return self.finish_or_discard(pc_id, has_dataset, rsp);
+                }
+                if !has_dataset {
+                    return Ok(PdAction::Send(
+                        pc_id,
+                        find_rsp(message_id, &sop_class_uid, STATUS_CANNOT_UNDERSTAND, false),
+                    ));
+                }
+                self.state = State::ReceivingIdentifier {
+                    pc_id,
+                    buf: Vec::new(),
+                    op: QrOp::Find {
+                        message_id,
+                        sop_class_uid,
+                    },
+                };
+                Ok(PdAction::None)
+            }
+            DimseRequest::Move {
+                message_id,
+                sop_class_uid,
+                move_destination,
+                has_dataset,
+            } => {
+                debug!(
+                    message_id,
+                    sop_class_uid = %sop_class_uid,
+                    move_destination = %move_destination,
+                    "C-MOVE"
+                );
+                if !self.cfg.query_retrieve_enabled {
+                    let rsp = failure_rsp(
+                        0x0021,
+                        message_id,
+                        Some(&sop_class_uid),
+                        STATUS_UNRECOGNIZED_OPERATION,
+                    );
+                    return self.finish_or_discard(pc_id, has_dataset, rsp);
+                }
+                if !has_dataset {
+                    return Ok(PdAction::Send(
+                        pc_id,
+                        move_rsp(
+                            message_id,
+                            &sop_class_uid,
+                            STATUS_CANNOT_UNDERSTAND,
+                            None,
+                            false,
+                        ),
+                    ));
+                }
+                self.state = State::ReceivingIdentifier {
+                    pc_id,
+                    buf: Vec::new(),
+                    op: QrOp::Move {
+                        message_id,
+                        sop_class_uid,
+                        move_destination,
+                    },
+                };
+                Ok(PdAction::None)
+            }
+            DimseRequest::Get {
+                message_id,
+                sop_class_uid,
+                has_dataset,
+            } => {
+                debug!(message_id, sop_class_uid = %sop_class_uid, "C-GET");
+                if !self.cfg.query_retrieve_enabled {
+                    let rsp = failure_rsp(
+                        0x0010,
+                        message_id,
+                        Some(&sop_class_uid),
+                        STATUS_UNRECOGNIZED_OPERATION,
+                    );
+                    return self.finish_or_discard(pc_id, has_dataset, rsp);
+                }
+                if !has_dataset {
+                    return Ok(PdAction::Send(
+                        pc_id,
+                        get_rsp(
+                            message_id,
+                            &sop_class_uid,
+                            STATUS_CANNOT_UNDERSTAND,
+                            None,
+                            false,
+                        ),
+                    ));
+                }
+                self.state = State::ReceivingIdentifier {
+                    pc_id,
+                    buf: Vec::new(),
+                    op: QrOp::Get {
+                        message_id,
+                        sop_class_uid,
+                    },
+                };
+                Ok(PdAction::None)
+            }
+            DimseRequest::Cancel {
+                message_id_being_responded_to,
+            } => {
+                debug!(
+                    message_id_being_responded_to,
+                    "ignoring idle C-CANCEL-RQ"
+                );
+                Ok(PdAction::None)
             }
             DimseRequest::Other {
                 command_field,
@@ -499,13 +719,22 @@ impl Session {
                     sop_class_uid.as_deref(),
                     STATUS_UNRECOGNIZED_OPERATION,
                 );
-                if has_dataset {
-                    self.state = State::Discarding { pc_id, response };
-                    Ok(None)
-                } else {
-                    Ok(Some((pc_id, response)))
-                }
+                self.finish_or_discard(pc_id, has_dataset, response)
             }
+        }
+    }
+
+    fn finish_or_discard(
+        &mut self,
+        pc_id: u8,
+        has_dataset: bool,
+        response: Vec<u8>,
+    ) -> Result<PdAction, Violation> {
+        if has_dataset {
+            self.state = State::Discarding { pc_id, response };
+            Ok(PdAction::None)
+        } else {
+            Ok(PdAction::Send(pc_id, response))
         }
     }
 
@@ -536,36 +765,850 @@ impl Session {
         pc_id: u8,
         chunk: &[u8],
         last: bool,
-    ) -> Result<Option<(u8, Vec<u8>)>, Violation> {
+    ) -> Result<PdAction, Violation> {
         let expected = match &self.state {
-            State::Receiving { pc_id, .. } | State::Discarding { pc_id, .. } => *pc_id,
+            State::Receiving { pc_id, .. }
+            | State::ReceivingIdentifier { pc_id, .. }
+            | State::Discarding { pc_id, .. } => *pc_id,
             State::Idle => unreachable!("checked in on_pdv"),
         };
         if pc_id != expected {
             return Err(Violation("data PDV on a different presentation context"));
         }
 
-        if let State::Receiving { temp, req, .. } = &mut self.state
-            && let Err(e) = temp.write_chunk(chunk).await
-        {
-            warn!(error = %e, sop_instance_uid = %req.sop_instance_uid, "spooling failed; discarding instance");
-            let response = req.response(STATUS_OUT_OF_RESOURCES);
-            // Dropping the TempBlob removes its file.
-            self.state = State::Discarding { pc_id, response };
+        match &mut self.state {
+            State::Receiving { temp, req, .. } => {
+                if let Err(e) = temp.write_chunk(chunk).await {
+                    warn!(error = %e, sop_instance_uid = %req.sop_instance_uid, "spooling failed; discarding instance");
+                    let response = req.response(STATUS_OUT_OF_RESOURCES);
+                    // Dropping the TempBlob removes its file.
+                    self.state = State::Discarding { pc_id, response };
+                }
+            }
+            State::ReceivingIdentifier { buf, op, .. } => {
+                if buf.len().saturating_add(chunk.len()) > MAX_IDENTIFIER_BYTES {
+                    warn!("Q/R identifier exceeds maximum size; discarding");
+                    let response = match op {
+                        QrOp::Find {
+                            message_id,
+                            sop_class_uid,
+                        } => find_rsp(*message_id, sop_class_uid, STATUS_OUT_OF_RESOURCES, false),
+                        QrOp::Move {
+                            message_id,
+                            sop_class_uid,
+                            ..
+                        } => move_rsp(
+                            *message_id,
+                            sop_class_uid,
+                            STATUS_OUT_OF_RESOURCES,
+                            None,
+                            false,
+                        ),
+                        QrOp::Get {
+                            message_id,
+                            sop_class_uid,
+                        } => get_rsp(
+                            *message_id,
+                            sop_class_uid,
+                            STATUS_OUT_OF_RESOURCES,
+                            None,
+                            false,
+                        ),
+                    };
+                    self.state = State::Discarding { pc_id, response };
+                } else {
+                    buf.extend_from_slice(chunk);
+                }
+            }
+            State::Discarding { .. } => {}
+            State::Idle => unreachable!("checked above"),
         }
 
         if !last {
-            return Ok(None);
+            return Ok(PdAction::None);
         }
-        let response = match std::mem::replace(&mut self.state, State::Idle) {
+        match std::mem::replace(&mut self.state, State::Idle) {
             State::Receiving { temp, req, .. } => {
                 let status = self.finish_store(*temp, &req).await;
-                req.response(status)
+                Ok(PdAction::Send(pc_id, req.response(status)))
             }
-            State::Discarding { response, .. } => response,
+            State::ReceivingIdentifier { buf, op, .. } => Ok(PdAction::RunQr {
+                pc_id,
+                op,
+                ident: buf,
+            }),
+            State::Discarding { response, .. } => Ok(PdAction::Send(pc_id, response)),
             State::Idle => unreachable!("state was not idle above"),
+        }
+    }
+
+    async fn run_qr(
+        &mut self,
+        assoc: &mut ServerAssoc,
+        pc_id: u8,
+        op: QrOp,
+        ident_bytes: &[u8],
+    ) -> Result<(), SessionErr> {
+        match op {
+            QrOp::Find {
+                message_id,
+                sop_class_uid,
+            } => {
+                self.handle_find(assoc, pc_id, message_id, &sop_class_uid, ident_bytes)
+                    .await
+            }
+            QrOp::Move {
+                message_id,
+                sop_class_uid,
+                move_destination,
+            } => {
+                self.handle_move(
+                    assoc,
+                    pc_id,
+                    message_id,
+                    &sop_class_uid,
+                    &move_destination,
+                    ident_bytes,
+                )
+                .await
+            }
+            QrOp::Get {
+                message_id,
+                sop_class_uid,
+            } => {
+                self.handle_get(assoc, pc_id, message_id, &sop_class_uid, ident_bytes)
+                    .await
+            }
+        }
+    }
+
+    fn decode_dataset(&self, pc_id: u8, bytes: &[u8]) -> Result<InMemDicomObject, u16> {
+        let ts_uid = self.accepted_ts(pc_id).ok_or(STATUS_CANNOT_UNDERSTAND)?;
+        let ts = TransferSyntaxRegistry
+            .get(ts_uid)
+            .ok_or(STATUS_CANNOT_UNDERSTAND)?;
+        InMemDicomObject::read_dataset_with_ts(bytes, ts).map_err(|_| STATUS_CANNOT_UNDERSTAND)
+    }
+
+    fn encode_dataset(&self, pc_id: u8, obj: &InMemDicomObject) -> Result<Vec<u8>, SessionErr> {
+        let ts_uid = self
+            .accepted_ts(pc_id)
+            .ok_or(SessionErr::Violation("unaccepted presentation context"))?;
+        let ts = TransferSyntaxRegistry
+            .get(ts_uid)
+            .ok_or_else(|| SessionErr::Io(format!("unknown transfer syntax {ts_uid}")))?;
+        let mut buf = Vec::new();
+        obj.write_dataset_with_ts(&mut buf, ts)
+            .map_err(|e| SessionErr::Io(format!("encode response dataset: {e}")))?;
+        Ok(buf)
+    }
+
+    async fn handle_find(
+        &mut self,
+        assoc: &mut ServerAssoc,
+        pc_id: u8,
+        message_id: u16,
+        sop_class_uid: &str,
+        ident_bytes: &[u8],
+    ) -> Result<(), SessionErr> {
+        let ident = match self.decode_dataset(pc_id, ident_bytes) {
+            Ok(obj) => obj,
+            Err(status) => {
+                return send_cmd(
+                    assoc,
+                    pc_id,
+                    find_rsp(message_id, sop_class_uid, status, false),
+                )
+                .await;
+            }
         };
-        Ok(Some((pc_id, response)))
+        let plan = match find::parse_find_identifier(sop_class_uid, &ident) {
+            Ok(p) => p,
+            Err(status) => {
+                return send_cmd(
+                    assoc,
+                    pc_id,
+                    find_rsp(message_id, sop_class_uid, status, false),
+                )
+                .await;
+            }
+        };
+        let index = self.ingestor.index();
+        let retrieve_ae = &self.cfg.ae_title;
+        let matches: Vec<InMemDicomObject> = match plan {
+            find::FindPlan::Patient {
+                patient_id,
+                patient_name,
+                requested,
+            } => match index
+                .find_patients(
+                    patient_id.as_ref(),
+                    patient_name.as_ref(),
+                    self.cfg.max_find_results,
+                )
+                .await
+            {
+                Ok(rows) => rows
+                    .iter()
+                    .map(|r| find::build_patient_match(r, &requested, retrieve_ae))
+                    .collect(),
+                Err(e) => {
+                    warn!(error = %e, "C-FIND patient query failed");
+                    return send_cmd(
+                        assoc,
+                        pc_id,
+                        find_rsp(message_id, sop_class_uid, STATUS_OUT_OF_RESOURCES, false),
+                    )
+                    .await;
+                }
+            },
+            find::FindPlan::Qido {
+                query,
+                level_str,
+                requested,
+            } => match index.qido(&query, self.cfg.max_find_results).await {
+                Ok(page) => page
+                    .rows
+                    .iter()
+                    .map(|r| find::build_qido_match(r, level_str, &requested, retrieve_ae))
+                    .collect(),
+                Err(e) => {
+                    warn!(error = %e, "C-FIND query failed");
+                    return send_cmd(
+                        assoc,
+                        pc_id,
+                        find_rsp(message_id, sop_class_uid, STATUS_OUT_OF_RESOURCES, false),
+                    )
+                    .await;
+                }
+            },
+        };
+
+        let max_payload = max_pdv_payload(self.peer_max_pdu);
+        for obj in &matches {
+            if self.poll_cancel(assoc, message_id).await? {
+                return send_cmd(
+                    assoc,
+                    pc_id,
+                    find_rsp(message_id, sop_class_uid, STATUS_CANCEL, false),
+                )
+                .await;
+            }
+            let payload = self.encode_dataset(pc_id, obj)?;
+            send_cmd(
+                assoc,
+                pc_id,
+                find_rsp(message_id, sop_class_uid, STATUS_PENDING, true),
+            )
+            .await?;
+            send_pdv_chunks(assoc, pc_id, PDataValueType::Data, &payload, max_payload).await?;
+        }
+        send_cmd(
+            assoc,
+            pc_id,
+            find_rsp(message_id, sop_class_uid, STATUS_SUCCESS, false),
+        )
+        .await
+    }
+
+    async fn handle_move(
+        &mut self,
+        assoc: &mut ServerAssoc,
+        pc_id: u8,
+        message_id: u16,
+        sop_class_uid: &str,
+        move_destination: &str,
+        ident_bytes: &[u8],
+    ) -> Result<(), SessionErr> {
+        let Some(dest) = self.cfg.move_destination(move_destination).cloned() else {
+            warn!(move_destination, "unknown C-MOVE destination");
+            return send_cmd(
+                assoc,
+                pc_id,
+                move_rsp(
+                    message_id,
+                    sop_class_uid,
+                    STATUS_MOVE_DESTINATION_UNKNOWN,
+                    None,
+                    false,
+                ),
+            )
+            .await;
+        };
+        let ident = match self.decode_dataset(pc_id, ident_bytes) {
+            Ok(obj) => obj,
+            Err(status) => {
+                return send_cmd(
+                    assoc,
+                    pc_id,
+                    move_rsp(message_id, sop_class_uid, status, None, false),
+                )
+                .await;
+            }
+        };
+        let filter = match parse_retrieve_identifier(sop_class_uid, &ident) {
+            Ok(f) => f,
+            Err(status) => {
+                return send_cmd(
+                    assoc,
+                    pc_id,
+                    move_rsp(message_id, sop_class_uid, status, None, false),
+                )
+                .await;
+            }
+        };
+        let instances = match self.ingestor.index().retrieve_instances(&filter).await {
+            Ok(list) => list,
+            Err(e) => {
+                warn!(error = %e, "C-MOVE retrieve query failed");
+                return send_cmd(
+                    assoc,
+                    pc_id,
+                    move_rsp(
+                        message_id,
+                        sop_class_uid,
+                        STATUS_OUT_OF_RESOURCES,
+                        None,
+                        false,
+                    ),
+                )
+                .await;
+            }
+        };
+        if instances.is_empty() {
+            return send_cmd(
+                assoc,
+                pc_id,
+                move_rsp(
+                    message_id,
+                    sop_class_uid,
+                    STATUS_SUCCESS,
+                    Some(SubOpCounts::default()),
+                    false,
+                ),
+            )
+            .await;
+        }
+
+        let mut by_sop: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for inst in &instances {
+            let list = by_sop.entry(inst.sop_class_uid.clone()).or_default();
+            if !list.iter().any(|t| t == &inst.transfer_syntax) {
+                list.push(inst.transfer_syntax.clone());
+            }
+        }
+        let mut client_opts = ClientAssociationOptions::new()
+            .calling_ae_title(self.cfg.ae_title.clone())
+            .called_ae_title(dest.ae_title.clone())
+            .max_pdu_length(self.cfg.max_pdu_length)
+            .read_timeout(Duration::from_secs(self.cfg.read_timeout_secs))
+            .write_timeout(Duration::from_secs(self.cfg.write_timeout_secs))
+            .connection_timeout(Duration::from_secs(self.cfg.connect_timeout_secs));
+        for (sop_class, mut tss) in by_sop {
+            for fallback in [
+                EXPLICIT_VR_LITTLE_ENDIAN.uid(),
+                IMPLICIT_VR_LITTLE_ENDIAN.uid(),
+            ] {
+                if !tss.iter().any(|t| t == fallback) {
+                    tss.push(fallback.to_owned());
+                }
+            }
+            client_opts = client_opts.with_presentation_context(sop_class, tss);
+        }
+
+        let total = u16::try_from(instances.len()).unwrap_or(u16::MAX);
+        let mut dest_assoc = match client_opts.establish_async(dest.addr.as_str()).await {
+            Ok(a) => a,
+            Err(e) => {
+                warn!(
+                    move_destination = %dest.ae_title,
+                    addr = %dest.addr,
+                    error = %e,
+                    "cannot associate with C-MOVE destination"
+                );
+                let counts = SubOpCounts {
+                    remaining: 0,
+                    completed: 0,
+                    failed: total,
+                    warning: 0,
+                };
+                return send_cmd(
+                    assoc,
+                    pc_id,
+                    move_rsp(
+                        message_id,
+                        sop_class_uid,
+                        STATUS_UNABLE_TO_PERFORM_SUBOPS,
+                        Some(counts),
+                        false,
+                    ),
+                )
+                .await;
+            }
+        };
+
+        let dest_contexts = dest_assoc.presentation_contexts().to_vec();
+        let dest_max_payload = max_pdv_payload(dest_assoc.acceptor_max_pdu_length());
+        let mut counts = SubOpCounts {
+            remaining: total,
+            completed: 0,
+            failed: 0,
+            warning: 0,
+        };
+        let mut failed_uids = Vec::new();
+        let mut cancelled = false;
+        let mut sub_msg_id: u16 = 1;
+
+        for inst in &instances {
+            if self.poll_cancel(assoc, message_id).await? {
+                cancelled = true;
+                break;
+            }
+
+            let ok = match select_presentation_context(
+                &dest_contexts,
+                &inst.sop_class_uid,
+                &inst.transfer_syntax,
+            ) {
+                Some((dest_pc_id, mode)) => {
+                    let msg_id = sub_msg_id;
+                    sub_msg_id = sub_msg_id.wrapping_add(1).max(1);
+                    let rq = store_rq(
+                        msg_id,
+                        &inst.sop_class_uid,
+                        &inst.sop_uid,
+                        Some((&self.calling_ae, message_id)),
+                    );
+                    match self
+                        .send_sub_store(
+                            &mut dest_assoc,
+                            dest_pc_id,
+                            &rq,
+                            inst,
+                            mode,
+                            dest_max_payload,
+                        )
+                        .await
+                    {
+                        Ok(()) => match read_move_store_rsp(&mut dest_assoc).await {
+                            Ok(status) => Ok(status),
+                            Err(e) => {
+                                warn!(error = %e, sop_uid = %inst.sop_uid, "C-MOVE sub-store response failed");
+                                Err(())
+                            }
+                        },
+                        Err(e) => {
+                            warn!(error = %e, sop_uid = %inst.sop_uid, "C-MOVE sub-store send failed");
+                            Err(())
+                        }
+                    }
+                }
+                None => {
+                    warn!(
+                        sop_uid = %inst.sop_uid,
+                        sop_class = %inst.sop_class_uid,
+                        ts = %inst.transfer_syntax,
+                        "no accepted presentation context on C-MOVE destination"
+                    );
+                    Err(())
+                }
+            };
+
+            counts.remaining = counts.remaining.saturating_sub(1);
+            match ok {
+                Ok(0x0000) => counts.completed = counts.completed.saturating_add(1),
+                Ok(s) if (0xB000..=0xBFFF).contains(&s) => {
+                    counts.warning = counts.warning.saturating_add(1);
+                }
+                _ => {
+                    counts.failed = counts.failed.saturating_add(1);
+                    failed_uids.push(inst.sop_uid.clone());
+                }
+            }
+
+            if counts.remaining > 0 {
+                send_cmd(
+                    assoc,
+                    pc_id,
+                    move_rsp(
+                        message_id,
+                        sop_class_uid,
+                        STATUS_PENDING,
+                        Some(counts),
+                        false,
+                    ),
+                )
+                .await?;
+            }
+        }
+
+        let _ = dest_assoc.release().await;
+
+        let final_status = if cancelled {
+            STATUS_CANCEL
+        } else if counts.failed == 0 && counts.warning == 0 {
+            STATUS_SUCCESS
+        } else {
+            STATUS_SUBOPS_WARNING
+        };
+        let has_failed_ds = !failed_uids.is_empty();
+        send_cmd(
+            assoc,
+            pc_id,
+            move_rsp(
+                message_id,
+                sop_class_uid,
+                final_status,
+                Some(counts),
+                has_failed_ds,
+            ),
+        )
+        .await?;
+        if has_failed_ds {
+            let ds = failed_sop_dataset(&failed_uids);
+            let payload = self.encode_dataset(pc_id, &ds)?;
+            send_pdv_chunks(
+                assoc,
+                pc_id,
+                PDataValueType::Data,
+                &payload,
+                max_pdv_payload(self.peer_max_pdu),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn handle_get(
+        &mut self,
+        assoc: &mut ServerAssoc,
+        pc_id: u8,
+        message_id: u16,
+        sop_class_uid: &str,
+        ident_bytes: &[u8],
+    ) -> Result<(), SessionErr> {
+        let ident = match self.decode_dataset(pc_id, ident_bytes) {
+            Ok(obj) => obj,
+            Err(status) => {
+                return send_cmd(
+                    assoc,
+                    pc_id,
+                    get_rsp(message_id, sop_class_uid, status, None, false),
+                )
+                .await;
+            }
+        };
+        let filter = match parse_retrieve_identifier(sop_class_uid, &ident) {
+            Ok(f) => f,
+            Err(status) => {
+                return send_cmd(
+                    assoc,
+                    pc_id,
+                    get_rsp(message_id, sop_class_uid, status, None, false),
+                )
+                .await;
+            }
+        };
+        let instances = match self.ingestor.index().retrieve_instances(&filter).await {
+            Ok(list) => list,
+            Err(e) => {
+                warn!(error = %e, "C-GET retrieve query failed");
+                return send_cmd(
+                    assoc,
+                    pc_id,
+                    get_rsp(
+                        message_id,
+                        sop_class_uid,
+                        STATUS_OUT_OF_RESOURCES,
+                        None,
+                        false,
+                    ),
+                )
+                .await;
+            }
+        };
+        if instances.is_empty() {
+            return send_cmd(
+                assoc,
+                pc_id,
+                get_rsp(
+                    message_id,
+                    sop_class_uid,
+                    STATUS_SUCCESS,
+                    Some(SubOpCounts::default()),
+                    false,
+                ),
+            )
+            .await;
+        }
+
+        let total = u16::try_from(instances.len()).unwrap_or(u16::MAX);
+        let max_payload = max_pdv_payload(self.peer_max_pdu);
+        let mut counts = SubOpCounts {
+            remaining: total,
+            completed: 0,
+            failed: 0,
+            warning: 0,
+        };
+        let mut failed_uids = Vec::new();
+        let mut cancelled = false;
+        let mut sub_msg_id: u16 = 1;
+
+        for inst in &instances {
+            if self.poll_cancel(assoc, message_id).await? {
+                cancelled = true;
+                break;
+            }
+            let Some((store_pc_id, mode)) = select_presentation_context(
+                &self.contexts,
+                &inst.sop_class_uid,
+                &inst.transfer_syntax,
+            ) else {
+                warn!(
+                    sop_uid = %inst.sop_uid,
+                    sop_class = %inst.sop_class_uid,
+                    ts = %inst.transfer_syntax,
+                    "no accepted presentation context for C-GET sub-store"
+                );
+                counts.remaining = counts.remaining.saturating_sub(1);
+                counts.failed = counts.failed.saturating_add(1);
+                failed_uids.push(inst.sop_uid.clone());
+                if counts.remaining > 0 {
+                    send_cmd(
+                        assoc,
+                        pc_id,
+                        get_rsp(
+                            message_id,
+                            sop_class_uid,
+                            STATUS_PENDING,
+                            Some(counts),
+                            false,
+                        ),
+                    )
+                    .await?;
+                }
+                continue;
+            };
+
+            let msg_id = sub_msg_id;
+            sub_msg_id = sub_msg_id.wrapping_add(1).max(1);
+            let rq = store_rq(msg_id, &inst.sop_class_uid, &inst.sop_uid, None);
+            if let Err(e) = self
+                .send_sub_store(assoc, store_pc_id, &rq, inst, mode, max_payload)
+                .await
+            {
+                warn!(error = %e, sop_uid = %inst.sop_uid, "C-GET sub-store send failed");
+                counts.remaining = counts.remaining.saturating_sub(1);
+                counts.failed = counts.failed.saturating_add(1);
+                failed_uids.push(inst.sop_uid.clone());
+            } else {
+                let (status, got_cancel) =
+                    self.wait_get_store_rsp(assoc, message_id).await?;
+                if got_cancel {
+                    cancelled = true;
+                }
+                counts.remaining = counts.remaining.saturating_sub(1);
+                if status == 0x0000 {
+                    counts.completed = counts.completed.saturating_add(1);
+                } else if (0xB000..=0xBFFF).contains(&status) {
+                    counts.warning = counts.warning.saturating_add(1);
+                } else {
+                    counts.failed = counts.failed.saturating_add(1);
+                    failed_uids.push(inst.sop_uid.clone());
+                }
+            }
+
+            if cancelled {
+                break;
+            }
+            if counts.remaining > 0 {
+                send_cmd(
+                    assoc,
+                    pc_id,
+                    get_rsp(
+                        message_id,
+                        sop_class_uid,
+                        STATUS_PENDING,
+                        Some(counts),
+                        false,
+                    ),
+                )
+                .await?;
+            }
+        }
+
+        let final_status = if cancelled {
+            STATUS_CANCEL
+        } else if counts.failed == 0 && counts.warning == 0 {
+            STATUS_SUCCESS
+        } else {
+            STATUS_SUBOPS_WARNING
+        };
+        let has_failed_ds = !failed_uids.is_empty();
+        send_cmd(
+            assoc,
+            pc_id,
+            get_rsp(
+                message_id,
+                sop_class_uid,
+                final_status,
+                Some(counts),
+                has_failed_ds,
+            ),
+        )
+        .await?;
+        if has_failed_ds {
+            let ds = failed_sop_dataset(&failed_uids);
+            let payload = self.encode_dataset(pc_id, &ds)?;
+            send_pdv_chunks(assoc, pc_id, PDataValueType::Data, &payload, max_payload).await?;
+        }
+        Ok(())
+    }
+
+    async fn send_sub_store<A>(
+        &self,
+        assoc: &mut A,
+        pc_id: u8,
+        cmd_bytes: &[u8],
+        inst: &slicestream_store::InstanceRef,
+        mode: TransferMode,
+        max_payload: usize,
+    ) -> Result<(), String>
+    where
+        A: AsyncAssociation<TcpStream> + Send,
+    {
+        send_pdv_chunks(assoc, pc_id, PDataValueType::Command, cmd_bytes, max_payload)
+            .await
+            .map_err(|e| match e {
+                SessionErr::Io(s) => s,
+                SessionErr::Violation(s) => s.to_owned(),
+            })?;
+        let mut stream = read_instance_dataset_stream(self.ingestor.blobs(), inst, mode)
+            .await
+            .map_err(|e| format!("reading instance {}: {e}", inst.sop_uid))?;
+
+        let mut pending: Option<bytes::Bytes> = None;
+        while let Some(item) = stream.next().await {
+            let chunk = item.map_err(|e| format!("streaming instance {}: {e}", inst.sop_uid))?;
+            if chunk.is_empty() {
+                continue;
+            }
+            if let Some(prev) = pending.replace(chunk) {
+                send_slice_chunks(assoc, pc_id, &prev, max_payload, false).await?;
+            }
+        }
+        match pending {
+            Some(last) => send_slice_chunks(assoc, pc_id, &last, max_payload, true).await?,
+            None => {
+                AsyncAssociation::send(
+                    assoc,
+                    &Pdu::PData {
+                        data: vec![PDataValue {
+                            presentation_context_id: pc_id,
+                            value_type: PDataValueType::Data,
+                            is_last: true,
+                            data: Vec::new(),
+                        }],
+                    },
+                )
+                .await
+                .map_err(|e| format!("send empty dataset PDV: {e}"))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Non-blockingly poll `assoc` for a `C-CANCEL-RQ` matching `op_message_id`.
+    async fn poll_cancel(
+        &mut self,
+        assoc: &mut ServerAssoc,
+        op_message_id: u16,
+    ) -> Result<bool, SessionErr> {
+        loop {
+            match tokio::time::timeout(Duration::from_millis(1), assoc.receive()).await {
+                Err(_) => return Ok(false),
+                Ok(Err(e)) => return Err(SessionErr::Io(e.to_string())),
+                Ok(Ok(Pdu::PData { data })) => {
+                    for pdv in data {
+                        if pdv.value_type != PDataValueType::Command {
+                            return Err(SessionErr::Violation(
+                                "unexpected data PDV during Q/R operation",
+                            ));
+                        }
+                        if let Some(PdvEvent::Command { bytes, .. }) = self
+                            .assembler
+                            .push(pdv)
+                            .map_err(|_| SessionErr::Violation("malformed command fragments"))?
+                            && let Ok(DimseRequest::Cancel {
+                                message_id_being_responded_to,
+                            }) = parse_command(&bytes)
+                            && message_id_being_responded_to == op_message_id
+                        {
+                            return Ok(true);
+                        }
+                    }
+                }
+                Ok(Ok(Pdu::ReleaseRQ)) => {
+                    let _ = assoc.send(&Pdu::ReleaseRP).await;
+                    return Err(SessionErr::Io("peer released association".into()));
+                }
+                Ok(Ok(Pdu::AbortRQ { .. })) => {
+                    return Err(SessionErr::Io("peer aborted association".into()));
+                }
+                Ok(Ok(_)) => return Err(SessionErr::Violation("unexpected PDU during Q/R")),
+            }
+        }
+    }
+
+    /// Wait for the `C-STORE-RSP` to an outbound C-GET sub-store, recording any
+    /// interleaved `C-CANCEL-RQ` for `op_message_id`.
+    async fn wait_get_store_rsp(
+        &mut self,
+        assoc: &mut ServerAssoc,
+        op_message_id: u16,
+    ) -> Result<(u16, bool), SessionErr> {
+        let mut cancelled = false;
+        loop {
+            match assoc.receive().await {
+                Err(e) => return Err(SessionErr::Io(e.to_string())),
+                Ok(Pdu::PData { data }) => {
+                    for pdv in data {
+                        if pdv.value_type != PDataValueType::Command {
+                            return Err(SessionErr::Violation(
+                                "unexpected data PDV while waiting for C-STORE-RSP",
+                            ));
+                        }
+                        if let Some(PdvEvent::Command { bytes, .. }) = self
+                            .assembler
+                            .push(pdv)
+                            .map_err(|_| SessionErr::Violation("malformed command fragments"))?
+                        {
+                            match parse_command(&bytes) {
+                                Ok(DimseRequest::Cancel {
+                                    message_id_being_responded_to,
+                                }) if message_id_being_responded_to == op_message_id => {
+                                    cancelled = true;
+                                }
+                                _ => {
+                                    let (_, status) = parse_store_rsp_status(&bytes).map_err(
+                                        |_| SessionErr::Violation("expected C-STORE-RSP"),
+                                    )?;
+                                    return Ok((status, cancelled));
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(Pdu::ReleaseRQ) => {
+                    let _ = assoc.send(&Pdu::ReleaseRP).await;
+                    return Err(SessionErr::Io("peer released association".into()));
+                }
+                Ok(Pdu::AbortRQ { .. }) => {
+                    return Err(SessionErr::Io("peer aborted association".into()));
+                }
+                Ok(_) => return Err(SessionErr::Violation("unexpected PDU during C-GET")),
+            }
+        }
     }
 
     async fn finish_store(&self, temp: TempBlob, req: &StoreRequest) -> u16 {
@@ -607,6 +1650,95 @@ impl Session {
             .iter()
             .find(|pc| pc.id == pc_id && pc.reason == PresentationContextResultReason::Acceptance)
             .map(|pc| pc.transfer_syntax.trim_end_matches(['\0', ' ']))
+    }
+}
+
+async fn send_cmd(assoc: &mut ServerAssoc, pc_id: u8, bytes: Vec<u8>) -> Result<(), SessionErr> {
+    assoc
+        .send(&command_pdu(pc_id, bytes))
+        .await
+        .map_err(|e| SessionErr::Io(e.to_string()))
+}
+
+async fn send_pdv_chunks<A>(
+    assoc: &mut A,
+    pc_id: u8,
+    value_type: PDataValueType,
+    bytes: &[u8],
+    max_payload: usize,
+) -> Result<(), SessionErr>
+where
+    A: AsyncAssociation<TcpStream> + Send,
+{
+    for pdu in pdv_chunks(pc_id, value_type, bytes, max_payload) {
+        AsyncAssociation::send(assoc, &pdu)
+            .await
+            .map_err(|e| SessionErr::Io(e.to_string()))?;
+    }
+    Ok(())
+}
+
+async fn send_slice_chunks<A>(
+    assoc: &mut A,
+    pc_id: u8,
+    bytes: &[u8],
+    max_payload: usize,
+    is_final_chunk: bool,
+) -> Result<(), String>
+where
+    A: AsyncAssociation<TcpStream> + Send,
+{
+    let total = bytes.len();
+    let mut offset = 0;
+    while offset < total {
+        let end = (offset + max_payload).min(total);
+        let is_last = is_final_chunk && end == total;
+        AsyncAssociation::send(
+            assoc,
+            &Pdu::PData {
+                data: vec![PDataValue {
+                    presentation_context_id: pc_id,
+                    value_type: PDataValueType::Data,
+                    is_last,
+                    data: bytes[offset..end].to_vec(),
+                }],
+            },
+        )
+        .await
+        .map_err(|e| format!("send dataset PDV: {e}"))?;
+        offset = end;
+    }
+    Ok(())
+}
+
+async fn read_move_store_rsp<A>(assoc: &mut A) -> Result<u16, String>
+where
+    A: AsyncAssociation<TcpStream> + Send,
+{
+    let mut assembler = PdvAssembler::new(MAX_COMMAND_BYTES);
+    loop {
+        let pdu = AsyncAssociation::receive(assoc)
+            .await
+            .map_err(|e| e.to_string())?;
+        match pdu {
+            Pdu::PData { data } => {
+                for pdv in data {
+                    if pdv.value_type != PDataValueType::Command {
+                        return Err("unexpected data PDV in C-STORE-RSP".into());
+                    }
+                    if let Some(PdvEvent::Command { bytes, .. }) =
+                        assembler.push(pdv).map_err(|e| e.to_string())?
+                    {
+                        let (_, status) =
+                            parse_store_rsp_status(&bytes).map_err(|e| e.to_string())?;
+                        return Ok(status);
+                    }
+                }
+            }
+            Pdu::AbortRQ { .. } => return Err("destination aborted association".into()),
+            Pdu::ReleaseRQ => return Err("destination released association unexpectedly".into()),
+            _ => return Err("unexpected PDU from destination".into()),
+        }
     }
 }
 

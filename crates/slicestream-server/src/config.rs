@@ -45,6 +45,9 @@ impl Config {
         self.storage
             .validate()
             .map_err(|m| anyhow::anyhow!("{m}"))?;
+        self.dimse
+            .validate()
+            .map_err(|m| anyhow::anyhow!("{m}"))?;
         if let Some(url) = &self.http.public_url {
             let rest = url
                 .strip_prefix("http://")

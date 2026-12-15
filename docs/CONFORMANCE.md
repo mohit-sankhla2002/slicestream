@@ -1,9 +1,9 @@
-# DICOM conformance statement (storage ingest and DICOMweb read)
+# DICOM conformance statement (DIMSE, storage ingest, and DICOMweb read)
 
-This statement covers the storage ingest features of slicestream (a DIMSE
-Storage SCP and an HTTP STOW-RS endpoint) and its DICOMweb read routes. It is
-not a full DICOM Conformance Statement per PS3.2. It lists what the server
-accepts and returns.
+This statement covers the DIMSE SCP (Verification, Storage, and Query/Retrieve),
+the HTTP STOW-RS ingest endpoint, and the DICOMweb read routes of slicestream.
+It is not a full DICOM Conformance Statement per PS3.2. It lists what the
+server accepts and returns.
 
 ## Implementation identity
 
@@ -16,16 +16,37 @@ accepts and returns.
 
 ## DIMSE roles
 
-slicestream acts only as an SCP. It never initiates associations.
+For Verification, Storage, and Query/Retrieve (C-FIND, C-MOVE, C-GET),
+slicestream acts as an SCP. For C-MOVE sub-operations, it acts as a Storage SCU
+and initiates an outbound association to the configured destination AE in
+`[[dimse.move_destinations]]`. For C-GET sub-operations, it sends C-STORE-RQ
+messages back over the existing association as an SCU when negotiated via
+SCP/SCU role selection.
 
-| SOP class | Role |
-|---|---|
-| Verification (1.2.840.10008.1.1) | SCP |
-| Any Storage SOP class | SCP |
+| SOP class | UID | Role |
+|---|---|---|
+| Verification | `1.2.840.10008.1.1` | SCP |
+| Any Storage SOP class | — | SCP (and SCU for C-MOVE / C-GET sub-operations) |
+| Patient Root Query/Retrieve Information Model - FIND | `1.2.840.10008.5.1.4.1.2.1.1` | SCP |
+| Patient Root Query/Retrieve Information Model - MOVE | `1.2.840.10008.5.1.4.1.2.1.2` | SCP |
+| Patient Root Query/Retrieve Information Model - GET | `1.2.840.10008.5.1.4.1.2.1.3` | SCP |
+| Study Root Query/Retrieve Information Model - FIND | `1.2.840.10008.5.1.4.1.2.2.1` | SCP |
+| Study Root Query/Retrieve Information Model - MOVE | `1.2.840.10008.5.1.4.1.2.2.2` | SCP |
+| Study Root Query/Retrieve Information Model - GET | `1.2.840.10008.5.1.4.1.2.2.3` | SCP |
 
-Negotiation is promiscuous. The SCP accepts any proposed abstract syntax at
-association time. A C-STORE whose SOP class is not a storage class gets status
-0x0122. Other DIMSE commands get status 0x0211 (unrecognized operation).
+Negotiation is promiscuous. The SCP registers Verification, the six
+Patient/Study Root Q/R SOP classes above, and accepts any other proposed
+abstract syntax (such as any Storage SOP class) at association time. A C-STORE
+whose SOP class is not a storage class gets status `0x0122`. When `[dimse]
+query_retrieve_enabled = false`, C-FIND, C-MOVE, and C-GET requests return
+`0x0211` (unrecognized operation). Other unsupported DIMSE commands also get
+`0x0211`.
+
+**SCP/SCU role selection.** During association negotiation, the SCP accepts the
+peer's requested SCU/SCP role selection sub-items (`scu` and `scp` flags
+echoed as proposed). Peers invoking C-GET must propose SCP role selection (for
+example `scu = true, scp = true` or `scp = true`) on the Storage SOP classes
+they expect to receive over the association.
 
 If `require_called_ae_title` is true (the default), the called AE title must
 match the configured one, or the association is rejected. If `allowed_peers` is
@@ -76,6 +97,155 @@ and nothing is stored.
 | exceeds `max_instance_bytes` | 0xA700 | 0xA700 |
 | disk/index I/O failure | 0xA700 | 0xA700 |
 | unknown DIMSE command | 0x0211 | n/a |
+
+## Query/Retrieve SCP (C-FIND, C-MOVE, C-GET)
+
+Query/Retrieve is enabled by default (`[dimse] query_retrieve_enabled = true`).
+Incoming Q/R identifier datasets are capped at 1 MiB (`0xA700` if exceeded).
+
+### C-FIND
+
+**Query levels.** `QueryRetrieveLevel` `(0008,0052)` is matched
+case-insensitively after trimming whitespace and NUL padding:
+
+- `PATIENT`: supported on Patient Root FIND (`1.2.840.10008.5.1.4.1.2.1.1`)
+  only (`0xA900` on Study Root).
+- `STUDY`, `SERIES`, `IMAGE`: supported on both Patient Root and Study Root
+  FIND (`1.2.840.10008.5.1.4.1.2.2.1`).
+- Missing or any other `QueryRetrieveLevel` returns `0xA900`.
+
+**Matching keys.**
+
+- **`PATIENT` level (Patient Root):** `PatientID` `(0010,0020)` (case-sensitive)
+  and `PatientName` `(0010,0010)` (case-insensitive).
+- **`STUDY`, `SERIES`, and `IMAGE` levels:**
+  - *Study / Patient:* `PatientID` `(0010,0020)`, `PatientName` `(0010,0010)`,
+    `StudyInstanceUID` `(0020,000D)`, `StudyDate` `(0008,0020)`, `StudyTime`
+    `(0008,0030)`, `AccessionNumber` `(0008,0050)`, `StudyID` `(0020,0010)`,
+    `StudyDescription` `(0008,1030)`, `ReferringPhysicianName` `(0008,0090)`,
+    `ModalitiesInStudy` `(0008,0061)`.
+  - *Series:* `SeriesInstanceUID` `(0020,000E)`, `Modality` `(0008,0060)`,
+    `SeriesNumber` `(0020,0011)`, `SeriesDescription` `(0008,103E)`,
+    `PerformedProcedureStepStartDate` `(0040,0244)`,
+    `PerformedProcedureStepStartTime` `(0040,0245)`.
+  - *Instance:* `SOPInstanceUID` `(0008,0018)`, `SOPClassUID` `(0008,0016)`,
+    `InstanceNumber` `(0020,0013)`.
+
+Higher-level keys filter lower-level queries (for example `PatientID` or
+`StudyInstanceUID` at `SERIES` or `IMAGE` level); keys below the query level
+are ignored when filtering.
+
+**Matching rules.**
+
+- **Universal:** zero-length or whitespace-only values match all records.
+- **List matching:** multi-valued elements or backslash-separated (`\`) strings
+  match any listed non-empty value (supported on UID keys, `ModalitiesInStudy`,
+  and other matching keys). For `ModalitiesInStudy`, a study matches when any of
+  its series has any listed modality.
+- **Wildcards:** `*` and `?` match via SQLite `GLOB` (with `[` and `]`
+  escaped as literals).
+- **Ranges:** `from-to` (with either end open, e.g. `20260101-` or `-120000`) on
+  date and time keys (`StudyDate`, `PerformedProcedureStepStartDate`,
+  `StudyTime`, `PerformedProcedureStepStartTime`). A single time value without
+  `-` matches the entire period it names (e.g. `12` matches `120000`–`125959`).
+- **Case sensitivity:** `PatientName` and `ReferringPhysicianName` match
+  case-insensitively (Unicode case-folding for exact, list, and wildcard
+  queries). All other keys are case-sensitive (`SeriesNumber` and
+  `InstanceNumber` compare as integers for exact/list queries).
+
+**Return keys and limits.** Every C-FIND response includes
+`SpecificCharacterSet` (`ISO_IR 192`), `QueryRetrieveLevel`, `RetrieveAETitle`
+(configured `[dimse] ae_title`), `InstanceAvailability` (`ONLINE`), and the
+level's unique key(s) (`PatientID` at `PATIENT`; `StudyInstanceUID` at `STUDY`;
+`StudyInstanceUID` + `SeriesInstanceUID` at `SERIES`; `StudyInstanceUID` +
+`SeriesInstanceUID` + `SOPInstanceUID` at `IMAGE`). Requested tags are
+populated from the index when supported (`PatientName`, `PatientBirthDate`,
+`PatientSex`, `NumberOfPatientRelatedStudies`,
+`NumberOfPatientRelatedSeries`, `NumberOfPatientRelatedInstances` at `PATIENT`;
+and the corresponding Study, Series, and Instance fields including
+`ModalitiesInStudy`, `NumberOfStudyRelatedSeries`,
+`NumberOfStudyRelatedInstances`, `NumberOfSeriesRelatedInstances`,
+`NumberOfFrames`, `Rows`, `Columns`, and `BitsAllocated` at `STUDY`/`SERIES`/
+`IMAGE`); unsupported or unpopulated requested tags are returned with empty
+values. Results are capped at `[dimse] max_find_results` (default `1000`).
+`C-CANCEL-RQ` (`0x0FFF`) is polled between matches and ends the search with
+status `0xFE00`. Pending matches always carry status `0xFF00` (`0xFF01` is not
+used).
+
+### C-MOVE and C-GET
+
+**Identifier matching.** Both Patient Root and Study Root MOVE/GET accept
+`QueryRetrieveLevel` `PATIENT` (Patient Root only), `STUDY`, `SERIES`, and
+`IMAGE`. Unique key values (`PatientID`, `StudyInstanceUID`,
+`SeriesInstanceUID`, `SOPInstanceUID`) may be single values or `\`-separated
+lists; the unique key for the requested level must be non-empty (`0xA900`
+otherwise). Higher-level keys present in the identifier narrow the match.
+Matched instances are transferred in study, series, slice-position,
+instance-number, and internal-id order. If zero instances match, the SCP
+returns `0x0000` immediately with zero sub-operation counts.
+
+**C-MOVE destinations.** `MoveDestination` `(0000,0600)` is matched (trimmed)
+against `[[dimse.move_destinations]]` (`ae_title` and `addr`). An unconfigured
+destination returns `0xA801` (Move Destination Unknown). For a known
+destination, the server opens an outbound association using
+`[dimse] ae_title` as Calling AE Title, `dest.ae_title` as Called AE Title, and
+`[dimse] connect_timeout_secs` (default `30 s`), proposing each matched SOP
+Class UID with its stored transfer syntaxes plus `Explicit VR Little Endian`
+and `Implicit VR Little Endian`. Outbound C-STORE-RQ commands carry
+`MoveOriginatorApplicationEntityTitle` `(0000,1030)` and
+`MoveOriginatorMessageID` `(0000,1031)`. If the outbound association fails, the
+SCP returns `0xA702` with `NumberOfFailedSuboperations` set to the total
+matched count.
+
+**C-GET sub-operations.** C-GET sends C-STORE-RQ sub-operations over the
+existing association using presentation contexts negotiated with SCP/SCU role
+selection (without Move Originator tags).
+
+**Transfer syntax selection.** For each instance to send over C-MOVE or C-GET:
+
+1. **Passthrough:** if the peer accepted a presentation context for the
+   instance's SOP Class UID with the instance's stored transfer syntax, the
+   stored dataset (without the Part-10 128-byte preamble, `DICM` prefix, or
+   group `0002` file meta header) is streamed directly from `BlobStore` in PDV
+   chunks bounded by the peer's `max_pdu_length`.
+2. **Uncompressed fallback re-encoding:** otherwise, if the stored transfer
+   syntax is uncompressed (`Implicit VR Little Endian` `1.2.840.10008.1.2`,
+   `Explicit VR Little Endian` `1.2.840.10008.1.2.1`, or
+   `Explicit VR Big Endian` `1.2.840.10008.1.2.2`), the SCP selects an accepted
+   `Explicit VR Little Endian` context first, or `Implicit VR Little Endian`
+   second, and re-encodes the dataset into that syntax.
+3. **Compressed instances:** if a compressed instance's stored transfer syntax
+   was not accepted by the peer, the instance is not transcoded; its
+   sub-operation is counted as failed and its SOP Instance UID is recorded in
+   `FailedSOPInstanceUIDList`.
+
+**Sub-operation progress, cancellation, and failures.** While
+`NumberOfRemainingSuboperations > 0`, the SCP sends `0xFF00` (Pending) C-MOVE-RSP
+/ C-GET-RSP messages carrying remaining, completed, failed, and warning counts.
+`C-CANCEL-RQ` is polled between sub-operations (and while waiting for C-GET
+C-STORE-RSP) and stops further transfers with final status `0xFE00`. Sub-store
+status `0x0000` increments completed; `0xB000..=0xBFFF` increments warning;
+other statuses, unaccepted presentation contexts, or I/O errors increment
+failed and append the SOP Instance UID to `(0008,0058)`
+`FailedSOPInstanceUIDList`. If any sub-operation failed or warned, the final
+response carries status `0xB000`; when `FailedSOPInstanceUIDList` is non-empty,
+the final response includes a dataset containing `(0008,0058)`.
+
+### Query/Retrieve status codes
+
+| Status | Meaning |
+|---|---|
+| `0x0000` | Success (all matches/sub-operations completed without error or warning, or zero instances matched C-MOVE/C-GET) |
+| `0xFF00` | Pending (C-FIND match dataset follows; C-MOVE/C-GET sub-operation progress counts while remaining > 0) |
+| `0xFE00` | Cancelled in response to `C-CANCEL-RQ` |
+| `0xB000` | Sub-operations complete with one or more failures or warnings; final dataset carries `(0008,0058)` `FailedSOPInstanceUIDList` when any sub-operation failed |
+| `0x0122` | Refused: SOP Class not supported |
+| `0x0211` | Refused: unrecognized operation (including when `[dimse] query_retrieve_enabled = false`) |
+| `0xA700` | Out of resources (identifier > 1 MiB or index query failure) |
+| `0xA702` | Unable to perform sub-operations (failed to establish outbound C-MOVE association) |
+| `0xA801` | Move Destination Unknown (`MoveDestination` not in `[[dimse.move_destinations]]`) |
+| `0xA900` | Identifier does not match SOP Class (missing/invalid `QueryRetrieveLevel`, `PATIENT` on Study Root, or empty unique key list on retrieve) |
+| `0xC000` | Unable to process (missing or unparseable identifier dataset) |
 
 ## HTTP surface
 
@@ -467,6 +637,10 @@ body early; the client sees a broken stream.
 | `[dimse] read_timeout_secs` / `write_timeout_secs` | 60 / 60 |
 | `[dimse] handshake_timeout_secs` | 30 |
 | `[dimse] idle_timeout_secs` | 300 |
+| `[dimse] query_retrieve_enabled` | `true` |
+| `[dimse] max_find_results` | 1000 (at least 1) |
+| `[dimse] move_destinations` | empty (`ae_title`, `addr`) |
+| `[dimse] connect_timeout_secs` | 30 |
 | Shutdown grace for in-flight associations | 30 s |
 
 Duplicates (same SOP Instance UID) return success. With `keep`, the first copy

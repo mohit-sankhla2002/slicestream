@@ -5,9 +5,10 @@
 > Status: early (v0.1). The streaming core works end to end, with a browser test console.
 > Instances can be stored over STOW-RS, a single-file upload or DIMSE C-STORE
 > (on local disk or S3/GCS/Azure object storage with a local LRU cache), and read
-> back over DICOMweb (QIDO-RS and WADO-RS), so [OHIF](#use-with-ohif) works with no plugin.
-> Study stability tracking (`GET /api/studies`, SSE `study_stable` events) is included;
-> DIMSE query/retrieve is on the [roadmap](docs/ARCHITECTURE.md#roadmap).
+> back over DICOMweb (QIDO-RS and WADO-RS) or DIMSE Query/Retrieve (C-FIND,
+> C-MOVE, C-GET), so [OHIF](#use-with-ohif) and standard PACS/modalities work with
+> no plugin. Study stability tracking (`GET /api/studies`, SSE `study_stable`
+> events) is included.
 > Not for clinical use.
 
 ![The slicestream test console after uploading a 120-slice phantom](docs/images/console.png)
@@ -69,7 +70,8 @@ for now.
 - `slicestream-archive`: opens ZIP, 7z, RAR, tar, tar.gz and plain gzip
   files (nested in any combination) and finds DICOM and NIfTI files inside,
   with limits against zip bombs.
-- `slicestream-dimse`: a C-STORE / C-ECHO storage SCP (default port 11112).
+- `slicestream-dimse`: a DIMSE SCP supporting C-ECHO, C-STORE, C-FIND, C-MOVE,
+  and C-GET (default port 11112).
 - `slicestream-server`: an axum server with a JSON API, single-frame HTTP fetch,
   study stability endpoints (`GET /api/studies`, `GET /api/studies/{uid}`, and
   the `GET /api/events/studies` SSE stream), and a WebSocket stream that changes
@@ -113,7 +115,7 @@ cargo run -p slicestream-core --example make_phantom -- data/phantom 120
 # 2. Import it into storage (./storage by default)
 cargo run -p slicestream-server -- import data/phantom
 
-# 3. Serve it (HTTP on 127.0.0.1:8080, DIMSE C-STORE on port 11112)
+# 3. Serve it (HTTP on 127.0.0.1:8080, DIMSE SCP on port 11112)
 cargo run -p slicestream-server -- serve
 
 # 4. Open http://127.0.0.1:8080: the console shows the stored series, live
@@ -421,11 +423,16 @@ works the same.
 
 ## DIMSE
 
-The storage SCP listens on `0.0.0.0:11112` with AE title `SLICESTREAM`
-(`[dimse]` in the config). It handles C-ECHO and C-STORE.
-`allowed_peers` limits which calling AE titles may connect.
-Set `enabled = false` to turn it off.
-See [docs/CONFORMANCE.md](docs/CONFORMANCE.md) for the conformance statement.
+The DIMSE SCP listens on `0.0.0.0:11112` with AE title `SLICESTREAM`
+(`[dimse]` in the config). It handles C-ECHO, C-STORE, and Query/Retrieve
+(Patient Root and Study Root C-FIND, C-MOVE, and C-GET).
+`allowed_peers` limits which calling AE titles may connect,
+`query_retrieve_enabled` toggles Q/R (default `true`), `max_find_results` caps
+C-FIND responses (default `1000`), and `[[dimse.move_destinations]]` maps C-MOVE
+destination AE titles (`ae_title`) to `addr` (`host:port`).
+Set `enabled = false` to turn the SCP off.
+`scripts/interop-dcmtk.sh` runs DCMTK interoperability checks against the SCP
+(see [docs/CONFORMANCE.md](docs/CONFORMANCE.md) for the conformance statement).
 
 ## Project layout
 
@@ -435,7 +442,7 @@ crates/slicestream-store    ingest pipeline, blob store, SQLite index and instan
 crates/slicestream-dicomweb QIDO-RS parsing, Accept negotiation, multipart writer
 crates/slicestream-archive  archive walking (ZIP/7z/RAR/tar/gzip), NIfTI header parsing
 crates/slicestream-codec    lossless HTJ2K encoding and verification (vendored openjph-core)
-crates/slicestream-dimse    DIMSE C-STORE / C-ECHO storage SCP
+crates/slicestream-dimse    DIMSE C-ECHO / C-STORE / C-FIND / C-MOVE / C-GET SCP
 crates/slicestream-server   reference HTTP + WebSocket server (axum/tokio)
 slicestream.example.toml    configuration with every default
 web/                        browser test console (upload, metrics, series, viewer)

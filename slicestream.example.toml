@@ -45,6 +45,14 @@ read_timeout_secs = 60
 write_timeout_secs = 60
 handshake_timeout_secs = 30      # TCP accept -> association established
 idle_timeout_secs = 300          # abort when no DIMSE command arrives
+query_retrieve_enabled = true    # enable C-FIND, C-MOVE, and C-GET SCP
+max_find_results = 1000          # maximum matches per C-FIND request (at least 1)
+connect_timeout_secs = 30        # outbound TCP/association timeout for C-MOVE
+
+# Known C-MOVE destinations (each entry maps a MoveDestination AE title to host:port).
+# [[dimse.move_destinations]]
+# ae_title = "WORKSTATION1"
+# addr = "127.0.0.1:11113"
 
 # Archive and NIfTI uploads: POST /api/archives (ZIP, 7z, RAR, tar, tar.gz,
 # .nii/.nii.gz or a single DICOM file), progress at GET /api/archives/{job}.

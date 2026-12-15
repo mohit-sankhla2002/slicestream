@@ -10,12 +10,15 @@ keywords.workspace = true
 categories.workspace = true
 
 [dependencies]
+bytes = "1"
 dicom-core = "0.10.1"
 dicom-dictionary-std = { version = "0.10.1", features = ["sop-class"] }
 dicom-object = "0.10.1"
 dicom-transfer-syntax-registry = "0.10.1"
 dicom-ul = { version = "0.10.1", features = ["async"] }
+futures-util = "0.3"
 serde = { version = "1.0.229", features = ["derive"] }
+slicestream-dicomweb = { version = "0.1.0", path = "../slicestream-dicomweb" }
 slicestream-store = { version = "0.1.0", path = "../slicestream-store" }
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["macros", "net", "rt", "sync", "time"] }
@@ -23,5 +26,6 @@ tokio-util = "0.7.20"
 tracing = "0.1.44"
 
 [dev-dependencies]
+object_store = { version = "0.12", default-features = false }
 tempfile = "3"
 tokio = { version = "1.54.1", features = ["macros", "net", "rt", "rt-multi-thread", "sync", "time"] }

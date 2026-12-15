@@ -41,7 +41,7 @@ slicestream-archive    ZIP/7z/RAR/tar/gzip walker, NIfTI header            (exis
 slicestream-store      ingest, blob store, SQLite index, scan           (exists; filesystem, object_store S3/GCS/Azure/memory, tiered local cache)
 slicestream-index      Index trait: SQLite (sqlx), PostgreSQL              planned
 slicestream-dicomweb   QIDO-RS parsing, Accept negotiation, multipart      (exists)
-slicestream-dimse      C-ECHO/C-STORE SCP                                  (exists; C-FIND/C-MOVE/C-GET planned)
+slicestream-dimse      C-ECHO/C-STORE/C-FIND/C-MOVE/C-GET SCP              (exists)
 slicestream-codec      lossless HTJ2K copies (vendored openjph-core)       (exists; JPEG-LS, JPEG, RLE transcoding planned)
 slicestream-wasm       browser build of core (scheduler, HTJ2K decode)     planned
 slicestream-ffi        C ABI + cbindgen header                             planned
@@ -100,9 +100,10 @@ Study "stable" detection tracks `stable_at` after a quiet window, broadcasts
 `StudyStableEvent`, and exposes `GET /api/studies`, `GET /api/studies/{uid}`,
 and the `GET /api/events/studies` SSE stream.
 
-**M3 — DIMSE (C-ECHO and C-STORE SCP done).** C-ECHO and the C-STORE SCP are
-done, so modalities and other PACS can push to the server. C-FIND, C-MOVE and
-C-GET through `dicom-ul`, so they can also query it, are still open.
+**M3 — DIMSE (done).** C-ECHO, C-STORE, C-FIND, C-MOVE, and C-GET SCPs are
+done through `dicom-ul`, so modalities and other PACS can push to, query, and
+retrieve from the server (Patient Root and Study Root models, SCP/SCU role
+selection for C-GET, and configured C-MOVE destinations).
 
 **M4 — Progressive codecs.** Part 1 is done: lossless progressive HTJ2K
 copies (RPCL, verified sample by sample, made in the background or on
