@@ -441,9 +441,10 @@ fn transcode_plan(
                 format!("image/jpeg; transfer-syntax={JPEG_BASELINE}"),
             ))
         }
-        JPHC if ts == Some(HTJ2K_LOSSY) && src.can_transcode_htj2k_lossy => {
-            Some((HTJ2K_LOSSY, format!("{JPHC}; transfer-syntax={HTJ2K_LOSSY}")))
-        }
+        JPHC if ts == Some(HTJ2K_LOSSY) && src.can_transcode_htj2k_lossy => Some((
+            HTJ2K_LOSSY,
+            format!("{JPHC}; transfer-syntax={HTJ2K_LOSSY}"),
+        )),
         JLS if (wildcard_ts || ts == Some(JPEGLS_LOSSLESS))
             && src.can_transcode_jpegls_lossless =>
         {
@@ -1081,11 +1082,8 @@ mod tests {
         );
 
         // q-value priority and q=0 exclusion.
-        let p = negotiate_rendered(
-            &parse_accept(Some("image/jpeg;q=0.7, image/png;q=0.9")),
-            1,
-        )
-        .unwrap();
+        let p = negotiate_rendered(&parse_accept(Some("image/jpeg;q=0.7, image/png;q=0.9")), 1)
+            .unwrap();
         assert_eq!(p.format, RenderedFormat::Png);
 
         assert!(negotiate_rendered(&parse_accept(Some("image/jpeg;q=0")), 1).is_err());
@@ -1119,7 +1117,12 @@ mod tests {
         );
         // Non-baseline JPEG is not transcoded when stored is native.
         assert!(
-            frames("image/jpeg; transfer-syntax=1.2.840.10008.1.2.4.70", &native, 1).is_err()
+            frames(
+                "image/jpeg; transfer-syntax=1.2.840.10008.1.2.4.70",
+                &native,
+                1
+            )
+            .is_err()
         );
 
         // HTJ2K lossy requires explicit .203 transfer syntax.
@@ -1137,12 +1140,7 @@ mod tests {
             format!("image/jphc; transfer-syntax={HTJ2K_LOSSY}")
         );
 
-        let p = frames(
-            &format!("*/*; transfer-syntax={HTJ2K_LOSSY}"),
-            &native,
-            2,
-        )
-        .unwrap();
+        let p = frames(&format!("*/*; transfer-syntax={HTJ2K_LOSSY}"), &native, 2).unwrap();
         assert!(!p.single_part);
         assert_eq!(p.transcode_to, Some(HTJ2K_LOSSY));
         assert_eq!(
@@ -1165,7 +1163,10 @@ mod tests {
         // Wildcard */* without explicit ts still serves stored without transcoding.
         let p = frames("*/*", &native, 1).unwrap();
         assert_eq!(p.transcode_to, None);
-        assert_eq!(p.part_content_type, format!("{OCTET}; transfer-syntax={LE}"));
+        assert_eq!(
+            p.part_content_type,
+            format!("{OCTET}; transfer-syntax={LE}")
+        );
 
         // Encapsulated -> native decode.
         let mut enc = FrameSource::new(JPEG, true, 8);

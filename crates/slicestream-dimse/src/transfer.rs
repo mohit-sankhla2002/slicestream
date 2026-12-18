@@ -303,9 +303,7 @@ pub fn failed_sop_dataset(failed_uids: &[String]) -> InMemDicomObject {
 fn is_uncompressed_ts(ts: &str) -> bool {
     matches!(
         ts,
-        uids::IMPLICIT_VR_LITTLE_ENDIAN
-            | uids::EXPLICIT_VR_LITTLE_ENDIAN
-            | "1.2.840.10008.1.2.2"
+        uids::IMPLICIT_VR_LITTLE_ENDIAN | uids::EXPLICIT_VR_LITTLE_ENDIAN | "1.2.840.10008.1.2.2"
     )
 }
 
@@ -404,7 +402,11 @@ mod tests {
             DataElement::new(
                 tags::SOP_INSTANCE_UID,
                 VR::UI,
-                PrimitiveValue::Strs(["1.2.3.4.5".into(), "1.2.3.4.6".into()].into_iter().collect()),
+                PrimitiveValue::Strs(
+                    ["1.2.3.4.5".into(), "1.2.3.4.6".into()]
+                        .into_iter()
+                        .collect(),
+                ),
             ),
         ]);
         let filter = parse_retrieve_identifier(
@@ -495,11 +497,7 @@ mod tests {
         );
         // Uncompressed Explicit VR BE falls back to Explicit VR LE (pc 5) first.
         assert_eq!(
-            select_presentation_context(
-                &contexts,
-                uids::CT_IMAGE_STORAGE,
-                "1.2.840.10008.1.2.2"
-            ),
+            select_presentation_context(&contexts, uids::CT_IMAGE_STORAGE, "1.2.840.10008.1.2.2"),
             Some((5, TransferMode::Reencode(uids::EXPLICIT_VR_LITTLE_ENDIAN)))
         );
         // Compressed TS does not fall back to Reencode when not negotiated.

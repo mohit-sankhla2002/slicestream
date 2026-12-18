@@ -99,9 +99,7 @@ pub fn can_transcode(info: &FrameInfo, target_ts: &str) -> bool {
         | TargetCodec::JpegLsLossless
         | TargetCodec::JpegLsNearLossless => true,
         TargetCodec::Htj2kLossless | TargetCodec::Htj2kLossy => info.samples_per_pixel == 1,
-        TargetCodec::JpegBaseline => {
-            info.samples_per_pixel == 1 || info.bits_allocated == 8
-        }
+        TargetCodec::JpegBaseline => info.samples_per_pixel == 1 || info.bits_allocated == 8,
     }
 }
 
@@ -246,8 +244,7 @@ fn decode_to_native_le(
                 } else {
                     for &v in plane {
                         let bytes = if signed {
-                            (v.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16)
-                                .to_le_bytes()
+                            (v.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16).to_le_bytes()
                         } else {
                             (v.clamp(0, i32::from(u16::MAX)) as u16).to_le_bytes()
                         };
@@ -470,7 +467,10 @@ mod tests {
         // LE 16-bit -> JPEG Baseline
         let jpg = transcode_frame(&le_bytes, &le_info, JPEG_BASELINE, 90).unwrap();
         let dec_jpg = decode_jpeg(&jpg).unwrap();
-        assert_eq!((dec_jpg.width, dec_jpg.height, dec_jpg.samples_per_pixel), (32, 32, 1));
+        assert_eq!(
+            (dec_jpg.width, dec_jpg.height, dec_jpg.samples_per_pixel),
+            (32, 32, 1)
+        );
     }
 
     #[test]
@@ -516,8 +516,7 @@ mod tests {
         let quality = 70u8; // near = ((100 - 70) / 10).max(1) = 3
         let rgb_nl = transcode_frame(&rgb, &rgb_info, JPEGLS_NEAR_LOSSLESS, quality).unwrap();
         let rgb_nl_info = make_info(16, 16, 8, 8, 3, false, JPEGLS_NEAR_LOSSLESS);
-        let rgb_nl_back =
-            transcode_frame(&rgb_nl, &rgb_nl_info, EXPLICIT_VR_LE, quality).unwrap();
+        let rgb_nl_back = transcode_frame(&rgb_nl, &rgb_nl_info, EXPLICIT_VR_LE, quality).unwrap();
         for (&a, &b) in rgb.iter().zip(&rgb_nl_back) {
             assert!(a.abs_diff(b) <= 3);
         }

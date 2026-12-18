@@ -92,16 +92,15 @@ fn non_empty(values: &[String]) -> Vec<&str> {
 
 fn push_match(qb: &mut Qb<'_>, expr: &str, matcher: &Matcher, fold: bool) {
     let normalize = |s: &str| {
-        if fold {
-            fold_name(s)
-        } else {
-            s.to_string()
-        }
+        if fold { fold_name(s) } else { s.to_string() }
     };
     match matcher {
         Matcher::Universal => {}
         Matcher::Single(v) => {
-            qb.push(" AND ").push(expr).push(" = ").push_bind(normalize(v));
+            qb.push(" AND ")
+                .push(expr)
+                .push(" = ")
+                .push_bind(normalize(v));
         }
         Matcher::List(values) => {
             if values.is_empty() {
@@ -121,7 +120,10 @@ fn push_match(qb: &mut Qb<'_>, expr: &str, matcher: &Matcher, fold: bool) {
         }
         Matcher::Wildcard(p) => {
             let pattern = glob_escape(&normalize(p));
-            qb.push(" AND ").push(expr).push(" GLOB ").push_bind(pattern);
+            qb.push(" AND ")
+                .push(expr)
+                .push(" GLOB ")
+                .push_bind(pattern);
         }
         Matcher::Range { .. } => {
             qb.push(" AND 0");
@@ -518,11 +520,7 @@ mod tests {
 
         let by_unicode = f
             .idx
-            .find_patients(
-                None,
-                Some(&Matcher::Single("\u{e4}rztin^anna".into())),
-                100,
-            )
+            .find_patients(None, Some(&Matcher::Single("\u{e4}rztin^anna".into())), 100)
             .await
             .unwrap();
         assert_eq!(by_unicode.len(), 1);
@@ -640,7 +638,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            ids.iter().map(|p| p.patient_id.as_str()).collect::<Vec<_>>(),
+            ids.iter()
+                .map(|p| p.patient_id.as_str())
+                .collect::<Vec<_>>(),
             vec!["P1", "P3"]
         );
 

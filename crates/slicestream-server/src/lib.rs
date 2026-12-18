@@ -280,11 +280,7 @@ pub async fn start(config: Config, shutdown: CancellationToken) -> anyhow::Resul
         ))
     });
     let webhooks = (config.webhooks.enabled && !config.webhooks.endpoints.is_empty()).then(|| {
-        webhooks::spawn_dispatcher(
-            Arc::clone(&ingestor),
-            config.webhooks,
-            shutdown.clone(),
-        )
+        webhooks::spawn_dispatcher(Arc::clone(&ingestor), config.webhooks, shutdown.clone())
     });
     if config.dicomweb.enabled && !http_addr.ip().is_loopback() {
         tracing::warn!(

@@ -49,15 +49,11 @@ impl Config {
         self.storage
             .validate()
             .map_err(|m| anyhow::anyhow!("{m}"))?;
-        self.dimse
-            .validate()
-            .map_err(|m| anyhow::anyhow!("{m}"))?;
+        self.dimse.validate().map_err(|m| anyhow::anyhow!("{m}"))?;
         if let Some(url) = &self.http.public_url
             && !has_http_host(url)
         {
-            bail!(
-                "[http] public_url must start with http:// or https:// and name a host: {url:?}"
-            );
+            bail!("[http] public_url must start with http:// or https:// and name a host: {url:?}");
         }
         if self.dicomweb.max_results == 0 {
             bail!("[dicomweb] max_results must be at least 1");
@@ -505,10 +501,7 @@ max_bytes = 1048576
         assert!(c.storage.object_store.allow_http);
         assert!(c.storage.object_store.path_style);
         assert!(c.storage.cache.enabled);
-        assert_eq!(
-            c.storage.cache.dir,
-            Some(PathBuf::from("/tmp/dicom-cache"))
-        );
+        assert_eq!(c.storage.cache.dir, Some(PathBuf::from("/tmp/dicom-cache")));
         assert_eq!(c.storage.cache.max_bytes, 1_048_576);
         assert!(c.validate().is_ok());
 
@@ -576,7 +569,10 @@ X-Api-Key = "token-123"
         assert_eq!(ep.secret.as_deref(), Some("my-super-secret"));
         assert_eq!(ep.timeout_secs, 10);
         assert_eq!(ep.max_retries, 3);
-        assert_eq!(ep.headers.get("X-Api-Key").map(String::as_str), Some("token-123"));
+        assert_eq!(
+            ep.headers.get("X-Api-Key").map(String::as_str),
+            Some("token-123")
+        );
         assert!(parsed.validate().is_ok());
 
         let dbg = format!("{ep:?}");

@@ -236,8 +236,7 @@ mod tests {
             serde_json::from_str::<ObjectStoreConfig>(r#"{"bogus_option": true}"#).unwrap_err();
         assert!(err.to_string().contains("unknown field"));
 
-        let err =
-            serde_json::from_str::<TieredCacheConfig>(r#"{"max_entries": 10}"#).unwrap_err();
+        let err = serde_json::from_str::<TieredCacheConfig>(r#"{"max_entries": 10}"#).unwrap_err();
         assert!(err.to_string().contains("unknown field"));
     }
 
@@ -251,7 +250,11 @@ mod tests {
             assert!(cfg.validate().is_ok());
         }
 
-        for backend in [StorageBackend::S3, StorageBackend::Gcs, StorageBackend::Azure] {
+        for backend in [
+            StorageBackend::S3,
+            StorageBackend::Gcs,
+            StorageBackend::Azure,
+        ] {
             let empty_bucket = StorageConfig {
                 backend,
                 ..StorageConfig::default()

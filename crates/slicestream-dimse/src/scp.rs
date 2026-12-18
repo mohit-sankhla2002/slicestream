@@ -18,6 +18,7 @@ use dicom_transfer_syntax_registry::entries::{
     EXPLICIT_VR_LITTLE_ENDIAN, IMPLICIT_VR_LITTLE_ENDIAN,
 };
 use dicom_transfer_syntax_registry::{TransferSyntaxIndex, TransferSyntaxRegistry};
+use dicom_ul::Pdu;
 use dicom_ul::association::server::{AccessControl, Negotiation};
 use dicom_ul::association::{
     Association, AsyncAssociation, AsyncServerAssociation, ClientAssociationOptions,
@@ -27,7 +28,6 @@ use dicom_ul::pdu::{
     AssociationRJServiceUserReason, PDataValue, PDataValueType, PresentationContextNegotiated,
     PresentationContextResultReason, RequestorRoles, UserIdentity,
 };
-use dicom_ul::Pdu;
 use futures_util::StreamExt;
 use slicestream_store::{Expectations, IngestSource, Ingestor, TempBlob, write_part10_prefix};
 use tokio::net::{TcpListener, TcpStream};
@@ -345,11 +345,7 @@ enum QrOp {
 enum PdAction {
     None,
     Send(u8, Vec<u8>),
-    RunQr {
-        pc_id: u8,
-        op: QrOp,
-        ident: Vec<u8>,
-    },
+    RunQr { pc_id: u8, op: QrOp, ident: Vec<u8> },
 }
 
 /// Per-association DIMSE state.
@@ -569,7 +565,10 @@ impl Session {
                 };
                 debug!(message_id, sop_instance_uid = %req.sop_instance_uid, "C-STORE");
                 if !has_dataset {
-                    return Ok(PdAction::Send(pc_id, req.response(STATUS_CANNOT_UNDERSTAND)));
+                    return Ok(PdAction::Send(
+                        pc_id,
+                        req.response(STATUS_CANNOT_UNDERSTAND),
+                    ));
                 }
                 let ts = ts.to_owned();
                 self.state = match self.start_spool(&req, &ts).await {
@@ -700,10 +699,7 @@ impl Session {
             DimseRequest::Cancel {
                 message_id_being_responded_to,
             } => {
-                debug!(
-                    message_id_being_responded_to,
-                    "ignoring idle C-CANCEL-RQ"
-                );
+                debug!(message_id_being_responded_to, "ignoring idle C-CANCEL-RQ");
                 Ok(PdAction::None)
             }
             DimseRequest::Other {
@@ -1402,8 +1398,7 @@ impl Session {
                 counts.failed = counts.failed.saturating_add(1);
                 failed_uids.push(inst.sop_uid.clone());
             } else {
-                let (status, got_cancel) =
-                    self.wait_get_store_rsp(assoc, message_id).await?;
+                let (status, got_cancel) = self.wait_get_store_rsp(assoc, message_id).await?;
                 if got_cancel {
                     cancelled = true;
                 }
@@ -1477,12 +1472,18 @@ impl Session {
     where
         A: AsyncAssociation<TcpStream> + Send,
     {
-        send_pdv_chunks(assoc, pc_id, PDataValueType::Command, cmd_bytes, max_payload)
-            .await
-            .map_err(|e| match e {
-                SessionErr::Io(s) => s,
-                SessionErr::Violation(s) => s.to_owned(),
-            })?;
+        send_pdv_chunks(
+            assoc,
+            pc_id,
+            PDataValueType::Command,
+            cmd_bytes,
+            max_payload,
+        )
+        .await
+        .map_err(|e| match e {
+            SessionErr::Io(s) => s,
+            SessionErr::Violation(s) => s.to_owned(),
+        })?;
         let mut stream = read_instance_dataset_stream(self.ingestor.blobs(), inst, mode)
             .await
             .map_err(|e| format!("reading instance {}: {e}", inst.sop_uid))?;
@@ -1590,9 +1591,10 @@ impl Session {
                                     cancelled = true;
                                 }
                                 _ => {
-                                    let (_, status) = parse_store_rsp_status(&bytes).map_err(
-                                        |_| SessionErr::Violation("expected C-STORE-RSP"),
-                                    )?;
+                                    let (_, status) =
+                                        parse_store_rsp_status(&bytes).map_err(|_| {
+                                            SessionErr::Violation("expected C-STORE-RSP")
+                                        })?;
                                     return Ok((status, cancelled));
                                 }
                             }

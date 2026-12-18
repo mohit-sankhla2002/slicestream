@@ -132,8 +132,8 @@ pub fn parse_command(bytes: &[u8]) -> Result<DimseRequest, CommandError> {
         }
         0x0021 => {
             let ds = u16_of(&obj, tags::COMMAND_DATA_SET_TYPE, "CommandDataSetType")?;
-            let move_destination =
-                ae_of(&obj, tags::MOVE_DESTINATION).ok_or(CommandError::Missing("MoveDestination"))?;
+            let move_destination = ae_of(&obj, tags::MOVE_DESTINATION)
+                .ok_or(CommandError::Missing("MoveDestination"))?;
             Ok(DimseRequest::Move {
                 message_id,
                 sop_class_uid: sop_class_uid.ok_or(CommandError::Missing("AffectedSOPClassUID"))?,

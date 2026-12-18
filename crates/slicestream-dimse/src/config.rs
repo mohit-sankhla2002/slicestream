@@ -83,7 +83,9 @@ impl ScpConfig {
         }
         for (idx, dest) in self.move_destinations.iter().enumerate() {
             if dest.ae_title.trim().is_empty() {
-                return Err(format!("move_destinations[{idx}].ae_title must not be empty"));
+                return Err(format!(
+                    "move_destinations[{idx}].ae_title must not be empty"
+                ));
             }
             if dest.addr.trim().is_empty() {
                 return Err(format!("move_destinations[{idx}].addr must not be empty"));

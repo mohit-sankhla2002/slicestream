@@ -6,3 +6,5 @@
 /.superpowers
 /storage
 vendor/openjph-core/target
+__pycache__/
+*.pyc

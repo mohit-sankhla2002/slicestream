@@ -189,7 +189,9 @@ pub unsafe extern "C" fn slicestream_bytes_free(ptr: *mut u8, len: usize) {
 /// returns an error). The returned handle must eventually be freed with
 /// [`slicestream_series_free`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn slicestream_series_open(dir_path: *const c_char) -> *mut SlicestreamSeries {
+pub unsafe extern "C" fn slicestream_series_open(
+    dir_path: *const c_char,
+) -> *mut SlicestreamSeries {
     ffi_catch(ptr::null_mut(), || {
         // SAFETY: Caller guarantees `dir_path` is null or a valid NUL-terminated C string.
         let path_str = match unsafe { cstr_to_str(dir_path, "dir_path") } {
@@ -244,9 +246,7 @@ pub unsafe extern "C" fn slicestream_series_free(series: *mut SlicestreamSeries)
 /// `series` must be `NULL` or a valid pointer returned by
 /// [`slicestream_series_open`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn slicestream_series_slice_count(
-    series: *const SlicestreamSeries,
-) -> usize {
+pub unsafe extern "C" fn slicestream_series_slice_count(series: *const SlicestreamSeries) -> usize {
     ffi_catch(0, || {
         // SAFETY: Caller guarantees `series` is null or a valid `SlicestreamSeries` pointer.
         let s = match unsafe { series_ref(series) } {
@@ -660,7 +660,11 @@ mod tests {
                     VR::US,
                     PrimitiveValue::from(0_u16),
                 ),
-                DataElement::new(tags::RESCALE_INTERCEPT, VR::DS, PrimitiveValue::from("-1024")),
+                DataElement::new(
+                    tags::RESCALE_INTERCEPT,
+                    VR::DS,
+                    PrimitiveValue::from("-1024"),
+                ),
                 DataElement::new(tags::RESCALE_SLOPE, VR::DS, PrimitiveValue::from("1")),
                 DataElement::new(tags::WINDOW_CENTER, VR::DS, PrimitiveValue::from("40")),
                 DataElement::new(tags::WINDOW_WIDTH, VR::DS, PrimitiveValue::from("400")),
@@ -737,14 +741,7 @@ mod tests {
 
             let ts = c"1.2.840.10008.1.2.4.80";
             assert_eq!(
-                slicestream_transcode_frame(
-                    ptr::null(),
-                    0,
-                    ts.as_ptr(),
-                    100,
-                    &mut data,
-                    &mut len
-                ),
+                slicestream_transcode_frame(ptr::null(), 0, ts.as_ptr(), 100, &mut data, &mut len),
                 SLICESTREAM_ERR
             );
             assert!(!read_last_error_str().is_empty());
@@ -803,13 +800,7 @@ mod tests {
             let mut raw_ptr: *mut u8 = ptr::null_mut();
             let mut raw_len: usize = 0;
             assert_eq!(
-                slicestream_series_read_frame(
-                    series,
-                    0,
-                    &mut info_ptr,
-                    &mut raw_ptr,
-                    &mut raw_len
-                ),
+                slicestream_series_read_frame(series, 0, &mut info_ptr, &mut raw_ptr, &mut raw_len),
                 SLICESTREAM_OK,
                 "{}",
                 read_last_error_str()

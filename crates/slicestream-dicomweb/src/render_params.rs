@@ -70,7 +70,9 @@ fn parse_finite_f64(s: &str, name: &str) -> Result<f64, RenderParamError> {
         .parse()
         .map_err(|_| RenderParamError(format!("invalid float for {name}: {s}")))?;
     if !val.is_finite() {
-        return Err(RenderParamError(format!("non-finite float for {name}: {s}")));
+        return Err(RenderParamError(format!(
+            "non-finite float for {name}: {s}"
+        )));
     }
     Ok(val)
 }
@@ -377,7 +379,10 @@ mod tests {
     #[test]
     fn parses_and_validates_quality() {
         assert_eq!(parse_render_query(Some("quality=1")).unwrap().quality, 1);
-        assert_eq!(parse_render_query(Some("quality=100")).unwrap().quality, 100);
+        assert_eq!(
+            parse_render_query(Some("quality=100")).unwrap().quality,
+            100
+        );
         assert_eq!(parse_render_query(Some("quality=75")).unwrap().quality, 75);
 
         for raw in [

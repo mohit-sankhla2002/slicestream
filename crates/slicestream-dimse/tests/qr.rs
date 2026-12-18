@@ -59,9 +59,7 @@ impl Harness {
         Self::start_with_ingestor(dir, ingestor, cfg).await
     }
 
-    async fn start_in_memory(
-        cfg: impl FnOnce(&mut ScpConfig),
-    ) -> (Self, Arc<InMemory>) {
+    async fn start_in_memory(cfg: impl FnOnce(&mut ScpConfig)) -> (Self, Arc<InMemory>) {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("store");
         let scfg = StorageConfig {
@@ -263,7 +261,10 @@ fn get_rq(message_id: u16, sop_class: &str) -> Vec<u8> {
 fn cancel_rq(message_id_being_responded_to: u16) -> Vec<u8> {
     command_bytes(vec![
         us(tags::COMMAND_FIELD, 0x0FFF),
-        us(tags::MESSAGE_ID_BEING_RESPONDED_TO, message_id_being_responded_to),
+        us(
+            tags::MESSAGE_ID_BEING_RESPONDED_TO,
+            message_id_being_responded_to,
+        ),
         us(tags::COMMAND_DATA_SET_TYPE, 0x0101),
     ])
 }
@@ -432,7 +433,13 @@ async fn run_find(
     ident: &InMemDicomObject,
 ) -> (Vec<InMemDicomObject>, u16) {
     let (pc_id, ts_uid) = pc_for(scu, sop_class);
-    send_pdvs(scu, pc_id, PDataValueType::Command, &find_rq(msg_id, sop_class)).await;
+    send_pdvs(
+        scu,
+        pc_id,
+        PDataValueType::Command,
+        &find_rq(msg_id, sop_class),
+    )
+    .await;
     let ident_bytes = encode_dataset(ident, &ts_uid);
     send_pdvs(scu, pc_id, PDataValueType::Data, &ident_bytes).await;
 
@@ -440,7 +447,10 @@ async fn run_find(
     loop {
         let msg = reader.read_message(scu).await;
         assert_eq!(cmd_u16(&msg.cmd, tags::COMMAND_FIELD), 0x8020);
-        assert_eq!(cmd_u16(&msg.cmd, tags::MESSAGE_ID_BEING_RESPONDED_TO), msg_id);
+        assert_eq!(
+            cmd_u16(&msg.cmd, tags::MESSAGE_ID_BEING_RESPONDED_TO),
+            msg_id
+        );
         let status = cmd_u16(&msg.cmd, tags::STATUS);
         if matches!(status, 0xFF00 | 0xFF01) {
             let ds = msg.dataset.expect("pending C-FIND-RSP must carry dataset");
@@ -485,7 +495,10 @@ async fn run_move(
     loop {
         let msg = reader.read_message(scu).await;
         assert_eq!(cmd_u16(&msg.cmd, tags::COMMAND_FIELD), 0x8021);
-        assert_eq!(cmd_u16(&msg.cmd, tags::MESSAGE_ID_BEING_RESPONDED_TO), msg_id);
+        assert_eq!(
+            cmd_u16(&msg.cmd, tags::MESSAGE_ID_BEING_RESPONDED_TO),
+            msg_id
+        );
         let status = cmd_u16(&msg.cmd, tags::STATUS);
         if status == 0xFF00 {
             pending_counts.push(cmd_counts(&msg.cmd));
@@ -785,7 +798,10 @@ async fn c_find_study_root_and_patient_root_levels() {
         .iter()
         .find(|m| str_val(m, tags::PATIENT_ID).as_deref() == Some("PAT001"))
         .expect("PAT001 returned");
-    assert_eq!(str_val(pat1, tags::PATIENT_NAME).as_deref(), Some("Doe^Jane"));
+    assert_eq!(
+        str_val(pat1, tags::PATIENT_NAME).as_deref(),
+        Some("Doe^Jane")
+    );
     assert_eq!(
         str_val(pat1, tags::PATIENT_BIRTH_DATE).as_deref(),
         Some("19800515")
@@ -1204,10 +1220,8 @@ async fn c_find_invalid_or_missing_level_returns_a900() {
     let mut reader = PdvReader::new();
 
     // Missing QueryRetrieveLevel -> 0xA900
-    let missing = InMemDicomObject::from_element_iter([DataElement::empty(
-        tags::STUDY_INSTANCE_UID,
-        VR::UI,
-    )]);
+    let missing =
+        InMemDicomObject::from_element_iter([DataElement::empty(tags::STUDY_INSTANCE_UID, VR::UI)]);
     let (matches, status) = run_find(
         &mut scu,
         &mut reader,
@@ -1282,10 +1296,9 @@ async fn query_retrieve_disabled_rejects_qr() {
 
     // Either the Q/R presentation context was rejected at negotiation or the
     // SCP returns 0x0211 (Unrecognized Operation) when a Q/R command is sent.
-    if let Some((find_pc_id, ts_uid)) = find_pc(
-        &scu,
-        uids::STUDY_ROOT_QUERY_RETRIEVE_INFORMATION_MODEL_FIND,
-    ) {
+    if let Some((find_pc_id, ts_uid)) =
+        find_pc(&scu, uids::STUDY_ROOT_QUERY_RETRIEVE_INFORMATION_MODEL_FIND)
+    {
         send_pdvs(
             &mut scu,
             find_pc_id,
@@ -1309,10 +1322,9 @@ async fn query_retrieve_disabled_rejects_qr() {
         assert_eq!(cmd_u16(&msg.cmd, tags::STATUS), 0x0211);
     }
 
-    if let Some((move_pc_id, ts_uid)) = find_pc(
-        &scu,
-        uids::STUDY_ROOT_QUERY_RETRIEVE_INFORMATION_MODEL_MOVE,
-    ) {
+    if let Some((move_pc_id, ts_uid)) =
+        find_pc(&scu, uids::STUDY_ROOT_QUERY_RETRIEVE_INFORMATION_MODEL_MOVE)
+    {
         send_pdvs(
             &mut scu,
             move_pc_id,
@@ -1602,8 +1614,12 @@ async fn c_move_implicit_vr_le_fallback_reencodes_explicit_vr_le() {
                                                 cmd_u16(&cmd_obj, tags::MOVE_ORIGINATOR_MESSAGE_ID),
                                                 9
                                             );
-                                            store_info =
-                                                Some((pc_id, message_id, sop_class_uid, sop_instance_uid));
+                                            store_info = Some((
+                                                pc_id,
+                                                message_id,
+                                                sop_class_uid,
+                                                sop_instance_uid,
+                                            ));
                                         }
                                         other => panic!("unexpected command {other:?}"),
                                     }
@@ -1701,7 +1717,14 @@ async fn c_move_implicit_vr_le_fallback_reencodes_explicit_vr_le() {
         str_val(&obj, tags::PATIENT_NAME).as_deref(),
         Some("Explicit^Blob")
     );
-    assert_eq!(obj.element(tags::PIXEL_DATA).unwrap().to_bytes().unwrap().len(), 128);
+    assert_eq!(
+        obj.element(tags::PIXEL_DATA)
+            .unwrap()
+            .to_bytes()
+            .unwrap()
+            .len(),
+        128
+    );
 
     scu.release().await.unwrap();
     src.stop().await;
@@ -1803,7 +1826,13 @@ async fn run_get(
     mut on_sub_store: impl FnMut(&str) -> (u16, bool),
 ) -> GetOutcome {
     let (get_pc_id, get_ts_uid) = pc_for(scu, sop_class);
-    send_pdvs(scu, get_pc_id, PDataValueType::Command, &get_rq(msg_id, sop_class)).await;
+    send_pdvs(
+        scu,
+        get_pc_id,
+        PDataValueType::Command,
+        &get_rq(msg_id, sop_class),
+    )
+    .await;
     let ident_bytes = encode_dataset(ident, &get_ts_uid);
     send_pdvs(scu, get_pc_id, PDataValueType::Data, &ident_bytes).await;
 
@@ -1839,7 +1868,10 @@ async fn run_get(
                 received_sops.push((sop_inst_uid, obj, raw_ds));
             }
             0x8010 => {
-                assert_eq!(cmd_u16(&msg.cmd, tags::MESSAGE_ID_BEING_RESPONDED_TO), msg_id);
+                assert_eq!(
+                    cmd_u16(&msg.cmd, tags::MESSAGE_ID_BEING_RESPONDED_TO),
+                    msg_id
+                );
                 let status = cmd_u16(&msg.cmd, tags::STATUS);
                 if status == 0xFF00 {
                     pending_counts.push(cmd_counts(&msg.cmd));
@@ -1939,8 +1971,18 @@ async fn c_get_explicit_and_implicit_fallback_with_role_selection() {
     assert_eq!(out.final_counts.failed, 0);
     assert_eq!(out.received_sops.len(), 2);
     for (uid, obj, _) in &out.received_sops {
-        assert_eq!(str_val(obj, tags::SOP_INSTANCE_UID).as_deref(), Some(uid.as_str()));
-        assert_eq!(obj.element(tags::PIXEL_DATA).unwrap().to_bytes().unwrap().len(), 128);
+        assert_eq!(
+            str_val(obj, tags::SOP_INSTANCE_UID).as_deref(),
+            Some(uid.as_str())
+        );
+        assert_eq!(
+            obj.element(tags::PIXEL_DATA)
+                .unwrap()
+                .to_bytes()
+                .unwrap()
+                .len(),
+            128
+        );
     }
     scu_exp.release().await.unwrap();
 
@@ -1976,7 +2018,14 @@ async fn c_get_explicit_and_implicit_fallback_with_role_selection() {
             &[0x08, 0x00, 0x16, 0x00, 0x1A, 0x00, 0x00, 0x00],
             "Implicit VR LE fallback dataset should use 4-byte implicit lengths"
         );
-        assert_eq!(obj.element(tags::PIXEL_DATA).unwrap().to_bytes().unwrap().len(), 128);
+        assert_eq!(
+            obj.element(tags::PIXEL_DATA)
+                .unwrap()
+                .to_bytes()
+                .unwrap()
+                .len(),
+            128
+        );
     }
     scu_imp.release().await.unwrap();
 

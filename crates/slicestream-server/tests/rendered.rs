@@ -11,9 +11,9 @@ use dicom_dictionary_std::{tags, uids};
 use dicom_object::InMemDicomObject;
 use flate2::read::ZlibDecoder;
 use slicestream_codec::{
-    EXPLICIT_VR_LE, HTJ2K_LOSSY, HTJ2K_RPCL, JPEG_BASELINE, JPEGLS_LOSSLESS,
-    JPEGLS_NEAR_LOSSLESS, RLE_LOSSLESS, decode_jpeg, decode_jpegls, decode_resolution, decode_rle,
-    encode, encode_jpeg_8bit, encode_jpegls, encode_rle,
+    EXPLICIT_VR_LE, HTJ2K_LOSSY, HTJ2K_RPCL, JPEG_BASELINE, JPEGLS_LOSSLESS, JPEGLS_NEAR_LOSSLESS,
+    RLE_LOSSLESS, decode_jpeg, decode_jpegls, decode_resolution, decode_rle, encode,
+    encode_jpeg_8bit, encode_jpegls, encode_rle,
 };
 use slicestream_core::FrameInfo;
 use support::*;
@@ -126,7 +126,11 @@ fn build_gray_obj(
         DataElement::new(tags::PATIENT_ID, VR::LO, s("RENDER_TEST")),
         DataElement::new(tags::STUDY_INSTANCE_UID, VR::UI, s(IMAGE_STUDY)),
         DataElement::new(tags::SERIES_INSTANCE_UID, VR::UI, s(IMAGE_SERIES)),
-        DataElement::new(tags::INSTANCE_NUMBER, VR::IS, s(&instance_number.to_string())),
+        DataElement::new(
+            tags::INSTANCE_NUMBER,
+            VR::IS,
+            s(&instance_number.to_string()),
+        ),
         us(tags::SAMPLES_PER_PIXEL, 1),
         DataElement::new(tags::PHOTOMETRIC_INTERPRETATION, VR::CS, s("MONOCHROME2")),
         DataElement::new(tags::NUMBER_OF_FRAMES, VR::IS, s(&frames.to_string())),
@@ -156,11 +160,7 @@ fn frame_info_gray(rows: u16, cols: u16, bits: u16, ts: &str) -> FrameInfo {
     }
 }
 
-fn encapsulated_part10(
-    mut obj: InMemDicomObject,
-    codestreams: Vec<Vec<u8>>,
-    ts: &str,
-) -> Vec<u8> {
+fn encapsulated_part10(mut obj: InMemDicomObject, codestreams: Vec<Vec<u8>>, ts: &str) -> Vec<u8> {
     let mut table = Vec::new();
     let mut at = 0u32;
     for c in &codestreams {
@@ -233,7 +233,10 @@ async fn rendered_and_thumbnail_all_levels_and_formats() {
         assert_eq!(r.header("content-type"), Some("image/jpeg"));
         assert_is_jpeg(&r.body);
         let jpg = decode_jpeg(&r.body).unwrap();
-        assert_eq!((jpg.width, jpg.height, jpg.samples_per_pixel), (256, 128, 1));
+        assert_eq!(
+            (jpg.width, jpg.height, jpg.samples_per_pixel),
+            (256, 128, 1)
+        );
 
         let r_png = srv.get(&path, &[("Accept", "image/png")]).await;
         assert_eq!(r_png.status, 200, "{path} png: {}", r_png.text());
@@ -350,10 +353,26 @@ async fn rendered_query_params_and_error_status_codes() {
     let non_image_series = "2.25.99990001.1";
     let non_image_sop = "2.25.99990001.1.1";
     let sr = InMemDicomObject::from_element_iter([
-        DataElement::new(tags::SOP_CLASS_UID, VR::UI, PrimitiveValue::from(uids::BASIC_TEXT_SR_STORAGE)),
-        DataElement::new(tags::SOP_INSTANCE_UID, VR::UI, PrimitiveValue::from(non_image_sop)),
-        DataElement::new(tags::STUDY_INSTANCE_UID, VR::UI, PrimitiveValue::from(non_image_study)),
-        DataElement::new(tags::SERIES_INSTANCE_UID, VR::UI, PrimitiveValue::from(non_image_series)),
+        DataElement::new(
+            tags::SOP_CLASS_UID,
+            VR::UI,
+            PrimitiveValue::from(uids::BASIC_TEXT_SR_STORAGE),
+        ),
+        DataElement::new(
+            tags::SOP_INSTANCE_UID,
+            VR::UI,
+            PrimitiveValue::from(non_image_sop),
+        ),
+        DataElement::new(
+            tags::STUDY_INSTANCE_UID,
+            VR::UI,
+            PrimitiveValue::from(non_image_study),
+        ),
+        DataElement::new(
+            tags::SERIES_INSTANCE_UID,
+            VR::UI,
+            PrimitiveValue::from(non_image_series),
+        ),
         DataElement::new(tags::MODALITY, VR::CS, PrimitiveValue::from("SR")),
     ]);
 
@@ -374,7 +393,10 @@ async fn rendered_query_params_and_error_status_codes() {
 
     // window= shifts brightness cleanly.
     let low_win = srv
-        .get(&format!("{f1_url}?window=200,200"), &[("Accept", "image/png")])
+        .get(
+            &format!("{f1_url}?window=200,200"),
+            &[("Accept", "image/png")],
+        )
         .await;
     let high_win = srv
         .get(
@@ -388,11 +410,17 @@ async fn rendered_query_params_and_error_status_codes() {
     let (_, _, _, p_high) = decode_png_ihdr_and_pixels(&high_win.body);
     let sum_low: u64 = p_low.iter().map(|&b| u64::from(b)).sum();
     let sum_high: u64 = p_high.iter().map(|&b| u64::from(b)).sum();
-    assert!(sum_low > sum_high, "low window should be brighter than high window");
+    assert!(
+        sum_low > sum_high,
+        "low window should be brighter than high window"
+    );
 
     // viewport= resize and crop.
     let r_resize = srv
-        .get(&format!("{f1_url}?viewport=32,32"), &[("Accept", "image/png")])
+        .get(
+            &format!("{f1_url}?viewport=32,32"),
+            &[("Accept", "image/png")],
+        )
         .await;
     assert_eq!(r_resize.status, 200);
     let (rw, rh, _, _) = decode_png_ihdr_and_pixels(&r_resize.body);
@@ -410,10 +438,16 @@ async fn rendered_query_params_and_error_status_codes() {
 
     // quality= affects JPEG byte size.
     let q_low = srv
-        .get(&format!("{inst_url}?quality=5"), &[("Accept", "image/jpeg")])
+        .get(
+            &format!("{inst_url}?quality=5"),
+            &[("Accept", "image/jpeg")],
+        )
         .await;
     let q_high = srv
-        .get(&format!("{inst_url}?quality=98"), &[("Accept", "image/jpeg")])
+        .get(
+            &format!("{inst_url}?quality=98"),
+            &[("Accept", "image/jpeg")],
+        )
         .await;
     assert_eq!(q_low.status, 200);
     assert_eq!(q_high.status, 200);
@@ -438,7 +472,13 @@ async fn rendered_query_params_and_error_status_codes() {
         frame_thumbnail_path(IMAGE_STUDY, IMAGE_SERIES, &sop, "xyz"),
     ] {
         let r = srv.get(&bad_url, &[]).await;
-        assert_eq!(r.status, 400, "expected 400 for {bad_url}, got {} ({})", r.status, r.text());
+        assert_eq!(
+            r.status,
+            400,
+            "expected 400 for {bad_url}, got {} ({})",
+            r.status,
+            r.text()
+        );
     }
 
     // 404 Not Found on missing UIDs, out-of-range frames, and non-image instances.
@@ -731,7 +771,10 @@ async fn frames_on_demand_transcoding_rle_htj2k_jpeg_and_native() {
         Some("image/jphc; transfer-syntax=1.2.840.10008.1.2.4.203")
     );
     let dec_plane = decode_resolution(&r_jphc.body, 0).unwrap();
-    assert_eq!((dec_plane.width, dec_plane.height), (u32::from(cols), u32::from(rows)));
+    assert_eq!(
+        (dec_plane.width, dec_plane.height),
+        (u32::from(cols), u32::from(rows))
+    );
     assert_eq!(dec_plane.samples.len(), samples1.len());
 
     // Native -> JPEG Baseline (image/jpeg)
@@ -743,7 +786,10 @@ async fn frames_on_demand_transcoding_rle_htj2k_jpeg_and_native() {
     );
     assert_is_jpeg(&r_jpg.body);
     let dec_jpg = decode_jpeg(&r_jpg.body).unwrap();
-    assert_eq!((dec_jpg.width, dec_jpg.height, dec_jpg.samples_per_pixel), (cols, rows, 1));
+    assert_eq!(
+        (dec_jpg.width, dec_jpg.height, dec_jpg.samples_per_pixel),
+        (cols, rows, 1)
+    );
 
     // Stored RLE -> application/octet-stream (decoded back to native LE)
     let rle_f1 = frames_path(IMAGE_STUDY, IMAGE_SERIES, &sop_rle, "1");
@@ -801,7 +847,10 @@ async fn frames_on_demand_transcoding_rle_htj2k_jpeg_and_native() {
     let r_jls_nl = srv
         .get(
             &native_f1,
-            &[("Accept", "image/jls; transfer-syntax=1.2.840.10008.1.2.4.81")],
+            &[(
+                "Accept",
+                "image/jls; transfer-syntax=1.2.840.10008.1.2.4.81",
+            )],
         )
         .await;
     assert_eq!(r_jls_nl.status, 200, "{}", r_jls_nl.text());

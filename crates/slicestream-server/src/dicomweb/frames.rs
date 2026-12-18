@@ -18,8 +18,8 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::Response;
 use futures_util::{Stream, stream};
 use slicestream_codec::{
-    CodecError, EXPLICIT_VR_LE, HTJ2K_LOSSY, JPEG_BASELINE, JPEGLS_LOSSLESS,
-    JPEGLS_NEAR_LOSSLESS, RLE_LOSSLESS, can_transcode, eligibility, transcode_frame,
+    CodecError, EXPLICIT_VR_LE, HTJ2K_LOSSY, JPEG_BASELINE, JPEGLS_LOSSLESS, JPEGLS_NEAR_LOSSLESS,
+    RLE_LOSSLESS, can_transcode, eligibility, transcode_frame,
 };
 use slicestream_core::frame::{read_frame_bytes, swap_to_little_endian};
 use slicestream_core::{Error as FrameError, FrameInfo};

@@ -250,9 +250,7 @@ impl Harness {
 
     /// Stop the server and sampler, drop the `Ingestor` (releasing `<root>/LOCK`),
     /// and hand back the temp dir, in-memory store, and storage config.
-    async fn stop_keep_state(
-        mut self,
-    ) -> (tempfile::TempDir, Arc<InMemory>, StorageConfig) {
+    async fn stop_keep_state(mut self) -> (tempfile::TempDir, Arc<InMemory>, StorageConfig) {
         self.shutdown.cancel();
         if let Some(t) = self.server_task.take() {
             tokio::time::timeout(Duration::from_secs(10), t)
@@ -376,8 +374,7 @@ async fn full_dicomweb_api_ws_and_progressive_htj2k_over_object_store() {
     const IMG_FRAMES: u32 = 2;
     let frame_len = IMG_SIZE as usize * IMG_SIZE as usize * 2;
     let img_pixels = noise(IMG_FRAMES as usize * frame_len);
-    let img_frame_pixels: Vec<Vec<u8>> =
-        img_pixels.chunks(frame_len).map(<[u8]>::to_vec).collect();
+    let img_frame_pixels: Vec<Vec<u8>> = img_pixels.chunks(frame_len).map(<[u8]>::to_vec).collect();
     let bulk_bytes = bulk_payload(BULK_BINARY_MIN as usize + 1976);
     let img_sop = image_sop(1);
     let img_file = native_image_with_bulk(
@@ -428,7 +425,9 @@ async fn full_dicomweb_api_ws_and_progressive_htj2k_over_object_store() {
         "/dicom-web/studies/{PHANTOM_STUDY}/series/{PHANTOM_SERIES}/instances/{}",
         phantom_sop(0)
     );
-    let r = h.get(&phantom0_path, &[("Accept", "application/dicom")]).await;
+    let r = h
+        .get(&phantom0_path, &[("Accept", "application/dicom")])
+        .await;
     assert_eq!(r.status, 200, "{}", r.text());
     assert!(
         r.header("content-type")
@@ -459,7 +458,10 @@ async fn full_dicomweb_api_ws_and_progressive_htj2k_over_object_store() {
     let r = h
         .get(
             &frame1_path,
-            &[("Accept", "multipart/related; type=\"application/octet-stream\"")],
+            &[(
+                "Accept",
+                "multipart/related; type=\"application/octet-stream\"",
+            )],
         )
         .await;
     assert_eq!(r.status, 200, "{}", r.text());
@@ -559,7 +561,10 @@ async fn full_dicomweb_api_ws_and_progressive_htj2k_over_object_store() {
         let msg = ws_binary(&mut ws).await;
         let (header, payload) = decode_frame(&msg).expect("valid plain frame");
         assert_eq!(header.part, None);
-        assert_eq!(payload, phantom::phantom_pixels(header.index, 3, 32).as_slice());
+        assert_eq!(
+            payload,
+            phantom::phantom_pixels(header.index, 3, 32).as_slice()
+        );
         seen.push(header.index);
     }
     assert_eq!(seen[0], 1);
@@ -593,7 +598,9 @@ async fn full_dicomweb_api_ws_and_progressive_htj2k_over_object_store() {
     while completed.len() < IMG_FRAMES as usize {
         let msg = ws_binary(&mut pws).await;
         let (header, payload) = decode_frame(&msg).expect("valid progressive frame");
-        let part = header.part.expect("progressive message carries part metadata");
+        let part = header
+            .part
+            .expect("progressive message carries part metadata");
         assert_eq!(header.info.transfer_syntax, HTJ2K_RPCL);
         sample_info.get_or_insert_with(|| header.info.clone());
         let buf = partial.entry(header.index).or_default();
@@ -613,7 +620,10 @@ async fn full_dicomweb_api_ws_and_progressive_htj2k_over_object_store() {
         .await
         .unwrap();
     }
-    assert!(part_count >= IMG_FRAMES as usize * 2, "expected preview + final parts");
+    assert!(
+        part_count >= IMG_FRAMES as usize * 2,
+        "expected preview + final parts"
+    );
     let sample_info = sample_info.unwrap();
     for (idx, codestream) in &completed {
         assert_eq!(
@@ -676,7 +686,9 @@ async fn full_dicomweb_api_ws_and_progressive_htj2k_over_object_store() {
 async fn tiered_cache_eviction_hot_cold_and_metrics() {
     // 4 equal-sized instances so a budget of `2 * len` fits 2 slices and
     // reliably evicts older entries as slices 3 and 4 arrive.
-    let instances: Vec<Vec<u8>> = (1..=4).map(|i| dicom_sized(1, 1, 1, 1000 + i, 8192)).collect();
+    let instances: Vec<Vec<u8>> = (1..=4)
+        .map(|i| dicom_sized(1, 1, 1, 1000 + i, 8192))
+        .collect();
     let slice_len = instances[0].len() as u64;
     assert!(instances.iter().all(|b| b.len() as u64 == slice_len));
     let max_bytes = slice_len * 2;
@@ -705,7 +717,12 @@ async fn tiered_cache_eviction_hot_cold_and_metrics() {
     assert_eq!(r.status, 200, "{}", r.text());
     let rows = h.ingestor.index().series_slices(&series).await.unwrap();
     let blob0 = rows[0].blob;
-    assert!(h.ingestor.blobs().path_of(&blob0, BlobKind::Dicom).is_file());
+    assert!(
+        h.ingestor
+            .blobs()
+            .path_of(&blob0, BlobKind::Dicom)
+            .is_file()
+    );
 
     // Hot reads hit the local disk cache.
     for expected_hits in 1..=2 {
@@ -878,7 +895,10 @@ async fn startup_recover_removes_orphan_and_prunes_stale_cache() {
             &hex[0..2],
             &hex[2..4]
         ));
-        store.head(&loc).await.expect("indexed blob intact in store");
+        store
+            .head(&loc)
+            .await
+            .expect("indexed blob intact in store");
         let (len, mut stream) = reopened
             .blobs()
             .read_stream(hash, BlobKind::Dicom)

@@ -385,7 +385,17 @@ mod tests {
 
         insert_instance(
             &idx,
-            &make_record("1.2.10", "1.2.10.1", "1.2.10.1.1", "P10", None, None, None, 42, 10),
+            &make_record(
+                "1.2.10",
+                "1.2.10.1",
+                "1.2.10.1.1",
+                "P10",
+                None,
+                None,
+                None,
+                42,
+                10,
+            ),
         )
         .await;
         set_study_updated_at(&idx, "1.2.10", "2026-01-01T00:00:00.000Z").await;
@@ -405,7 +415,10 @@ mod tests {
 
         let status = idx.study_status("1.2.10").await.unwrap().unwrap();
         assert!(status.stable);
-        assert_eq!(status.stable_at.as_deref(), Some(original_stable_at.as_str()));
+        assert_eq!(
+            status.stable_at.as_deref(),
+            Some(original_stable_at.as_str())
+        );
     }
 
     #[tokio::test]
@@ -469,12 +482,32 @@ mod tests {
         // Study A (oldest, will be stabilized): 2 series, 2 instances, 350 bytes
         insert_instance(
             &idx,
-            &make_record("1.2.30.1", "1.2.30.1.1", "1.2.30.1.1.1", "PA", Some("Alpha"), None, None, 150, 31),
+            &make_record(
+                "1.2.30.1",
+                "1.2.30.1.1",
+                "1.2.30.1.1.1",
+                "PA",
+                Some("Alpha"),
+                None,
+                None,
+                150,
+                31,
+            ),
         )
         .await;
         insert_instance(
             &idx,
-            &make_record("1.2.30.1", "1.2.30.1.2", "1.2.30.1.2.1", "PA", Some("Alpha"), None, None, 200, 32),
+            &make_record(
+                "1.2.30.1",
+                "1.2.30.1.2",
+                "1.2.30.1.2.1",
+                "PA",
+                Some("Alpha"),
+                None,
+                None,
+                200,
+                32,
+            ),
         )
         .await;
         set_study_updated_at(&idx, "1.2.30.1", "2026-01-01T00:00:01.000Z").await;
@@ -482,7 +515,17 @@ mod tests {
         // Study B (middle, will be stabilized): 1 series, 1 instance, 400 bytes
         insert_instance(
             &idx,
-            &make_record("1.2.30.2", "1.2.30.2.1", "1.2.30.2.1.1", "PB", Some("Beta"), None, None, 400, 33),
+            &make_record(
+                "1.2.30.2",
+                "1.2.30.2.1",
+                "1.2.30.2.1.1",
+                "PB",
+                Some("Beta"),
+                None,
+                None,
+                400,
+                33,
+            ),
         )
         .await;
         set_study_updated_at(&idx, "1.2.30.2", "2026-01-01T00:00:02.000Z").await;
@@ -490,7 +533,17 @@ mod tests {
         // Study C (newest, stays unstable): 1 series, 1 instance, 900 bytes
         insert_instance(
             &idx,
-            &make_record("1.2.30.3", "1.2.30.3.1", "1.2.30.3.1.1", "PC", Some("Gamma"), None, None, 900, 34),
+            &make_record(
+                "1.2.30.3",
+                "1.2.30.3.1",
+                "1.2.30.3.1.1",
+                "PC",
+                Some("Gamma"),
+                None,
+                None,
+                900,
+                34,
+            ),
         )
         .await;
         set_study_updated_at(&idx, "1.2.30.3", "2026-01-01T00:00:05.000Z").await;
@@ -523,26 +576,38 @@ mod tests {
         // Filter: stable = Some(true)
         let stable_only = idx.list_studies(Some(true), 10, 0).await.unwrap();
         assert_eq!(
-            stable_only.iter().map(|s| s.study_uid.as_str()).collect::<Vec<_>>(),
+            stable_only
+                .iter()
+                .map(|s| s.study_uid.as_str())
+                .collect::<Vec<_>>(),
             vec!["1.2.30.2", "1.2.30.1"]
         );
 
         // Filter: stable = Some(false)
         let unstable_only = idx.list_studies(Some(false), 10, 0).await.unwrap();
         assert_eq!(
-            unstable_only.iter().map(|s| s.study_uid.as_str()).collect::<Vec<_>>(),
+            unstable_only
+                .iter()
+                .map(|s| s.study_uid.as_str())
+                .collect::<Vec<_>>(),
             vec!["1.2.30.3"]
         );
 
         // Pagination
         let page1 = idx.list_studies(None, 2, 0).await.unwrap();
         assert_eq!(
-            page1.iter().map(|s| s.study_uid.as_str()).collect::<Vec<_>>(),
+            page1
+                .iter()
+                .map(|s| s.study_uid.as_str())
+                .collect::<Vec<_>>(),
             vec!["1.2.30.3", "1.2.30.2"]
         );
         let page2 = idx.list_studies(None, 2, 2).await.unwrap();
         assert_eq!(
-            page2.iter().map(|s| s.study_uid.as_str()).collect::<Vec<_>>(),
+            page2
+                .iter()
+                .map(|s| s.study_uid.as_str())
+                .collect::<Vec<_>>(),
             vec!["1.2.30.1"]
         );
         let page3 = idx.list_studies(None, 2, 5).await.unwrap();
@@ -595,6 +660,9 @@ mod tests {
 
         let after = idx.study_status("1.2.40").await.unwrap().unwrap();
         assert!(after.stable);
-        assert_eq!(after.stable_at.as_deref(), Some(events[0].stable_at.as_str()));
+        assert_eq!(
+            after.stable_at.as_deref(),
+            Some(events[0].stable_at.as_str())
+        );
     }
 }

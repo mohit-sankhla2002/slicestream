@@ -335,7 +335,10 @@ fn populate_qido_tag(obj: &mut InMemDicomObject, row: &QidoRow, tag: Tag) {
             put_opt_str(obj, tag, VR::IS, v.as_deref());
         }
         tags::NUMBER_OF_FRAMES => {
-            let v = row.instance.as_ref().map(|i| i.number_of_frames.to_string());
+            let v = row
+                .instance
+                .as_ref()
+                .map(|i| i.number_of_frames.to_string());
             put_opt_str(obj, tag, VR::IS, v.as_deref());
         }
         tags::ROWS => {
@@ -400,10 +403,7 @@ fn tag_to_key(tag: Tag) -> Option<Key> {
 
 fn element_to_matcher(elem: &DataElement<InMemDicomObject>, key: Key) -> Option<Matcher> {
     if elem.value().multiplicity() == 0
-        || matches!(
-            elem.value().primitive(),
-            Some(PrimitiveValue::Empty) | None
-        )
+        || matches!(elem.value().primitive(), Some(PrimitiveValue::Empty) | None)
     {
         return Some(Matcher::Universal);
     }
@@ -509,7 +509,11 @@ mod tests {
     }
 
     fn matcher_for(query: &QidoQuery, key: Key) -> Option<&Matcher> {
-        query.matches.iter().find(|(k, _)| *k == key).map(|(_, m)| m)
+        query
+            .matches
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, m)| m)
     }
 
     #[test]
@@ -822,10 +826,7 @@ mod tests {
                 .primitive(),
             Some(&PrimitiveValue::Empty)
         );
-        assert_eq!(
-            obj.element(tags::PATIENT_BIRTH_DATE).unwrap().vr(),
-            VR::DA
-        );
+        assert_eq!(obj.element(tags::PATIENT_BIRTH_DATE).unwrap().vr(), VR::DA);
         assert_eq!(
             obj.element(tags::PATIENT_SEX).unwrap().to_str().unwrap(),
             "F"
@@ -853,12 +854,18 @@ mod tests {
         );
         assert_eq!(obj.element(Tag(0x0010, 0x4000)).unwrap().vr(), VR::LT);
         assert_eq!(
-            obj.element(Tag(0x0010, 0x4000)).unwrap().value().primitive(),
+            obj.element(Tag(0x0010, 0x4000))
+                .unwrap()
+                .value()
+                .primitive(),
             Some(&PrimitiveValue::Empty)
         );
         assert_eq!(obj.element(Tag(0x9999, 0x9999)).unwrap().vr(), VR::LO);
         assert_eq!(
-            obj.element(Tag(0x9999, 0x9999)).unwrap().value().primitive(),
+            obj.element(Tag(0x9999, 0x9999))
+                .unwrap()
+                .value()
+                .primitive(),
             Some(&PrimitiveValue::Empty)
         );
     }

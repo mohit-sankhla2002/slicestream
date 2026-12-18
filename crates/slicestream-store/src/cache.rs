@@ -533,9 +533,7 @@ mod tests {
         let cache = TieredCache::open(dir.path(), 0).unwrap();
 
         let (h, tmp) = stage_bytes(&cache, b"hello");
-        let res = cache
-            .insert_from_file(h, BlobKind::Dicom, &tmp, 5)
-            .unwrap();
+        let res = cache.insert_from_file(h, BlobKind::Dicom, &tmp, 5).unwrap();
         assert_eq!(res, None);
         assert_eq!(cache.get_path(&h, BlobKind::Dicom), None);
 

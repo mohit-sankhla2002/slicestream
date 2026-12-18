@@ -103,7 +103,9 @@ pub(crate) fn decode_jpeg_raw(bytes: &[u8]) -> Result<(u16, u16, DecodedJpegRaw)
     match info.pixel_format {
         PixelFormat::L8 => {
             if pixels.len() != pixel_count {
-                return Err(CodecError::BadFrame("unexpected L8 JPEG buffer size".into()));
+                return Err(CodecError::BadFrame(
+                    "unexpected L8 JPEG buffer size".into(),
+                ));
             }
             Ok((info.width, info.height, DecodedJpegRaw::Gray8(pixels)))
         }

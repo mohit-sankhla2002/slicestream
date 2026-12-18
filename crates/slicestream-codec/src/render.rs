@@ -278,9 +278,7 @@ fn decode_frame_pixels(frame_bytes: &[u8], info: &FrameInfo) -> Result<DecodedPi
                 }),
             }
         }
-        "1.2.840.10008.1.2.4.201"
-        | "1.2.840.10008.1.2.4.202"
-        | "1.2.840.10008.1.2.4.203" => {
+        "1.2.840.10008.1.2.4.201" | "1.2.840.10008.1.2.4.202" | "1.2.840.10008.1.2.4.203" => {
             let decoded = decode_htj2k_planes(frame_bytes)?;
             let (width, height, bit_depth, mut planes) = (
                 decoded.width,
@@ -418,12 +416,8 @@ fn apply_viewport(
 
     let (out_w, out_h) = if preserve_aspect {
         let scale = (f64::from(max_w) / reg_w).min(f64::from(max_h) / reg_h);
-        let w = (reg_w * scale)
-            .round()
-            .clamp(1.0, f64::from(max_w)) as u32;
-        let h = (reg_h * scale)
-            .round()
-            .clamp(1.0, f64::from(max_h)) as u32;
+        let w = (reg_w * scale).round().clamp(1.0, f64::from(max_w)) as u32;
+        let h = (reg_h * scale).round().clamp(1.0, f64::from(max_h)) as u32;
         (w, h)
     } else {
         (max_w, max_h)
@@ -502,7 +496,14 @@ pub fn render_frame(
 
     let channels = if is_rgb { 3 } else { 1 };
     let (out_w, out_h, final_pixels) = if let Some(vp) = opts.viewport {
-        apply_viewport(pixels_8bit, src_w, src_h, channels, vp, opts.preserve_aspect)?
+        apply_viewport(
+            pixels_8bit,
+            src_w,
+            src_h,
+            channels,
+            vp,
+            opts.preserve_aspect,
+        )?
     } else {
         (src_w, src_h, pixels_8bit)
     };
@@ -702,7 +703,10 @@ mod tests {
         };
         let rendered_jpg = render_frame(&rle, &rle_info, &jpeg_opts).unwrap();
         let dec_jpg = decode_jpeg(&rendered_jpg).unwrap();
-        assert_eq!((dec_jpg.width, dec_jpg.height, dec_jpg.samples_per_pixel), (16, 16, 1));
+        assert_eq!(
+            (dec_jpg.width, dec_jpg.height, dec_jpg.samples_per_pixel),
+            (16, 16, 1)
+        );
 
         // JPEG -> PNG
         let jpg_info = gray_info(16, 16, 8, crate::jpeg::JPEG_BASELINE);

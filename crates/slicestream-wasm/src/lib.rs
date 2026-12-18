@@ -435,7 +435,10 @@ mod tests {
         // Explicit window: center=40, width=400 => [-160, 240] maps to [0, 255].
         // With slope=1, intercept=-1024: sample=864 -> -160 -> 0; sample=1264 -> 240 -> 255; sample=1064 -> 40 -> 128.
         let rgba = window_to_rgba(&[864, 1064, 1264], 1.0, -1024.0, 40.0, 400.0, false);
-        assert_eq!(rgba, vec![0, 0, 0, 255, 128, 128, 128, 255, 255, 255, 255, 255]);
+        assert_eq!(
+            rgba,
+            vec![0, 0, 0, 255, 128, 128, 128, 255, 255, 255, 255, 255]
+        );
 
         // Inverted (MONOCHROME1).
         let inv = window_to_rgba(&[864, 1264], 1.0, -1024.0, 40.0, 400.0, true);
@@ -443,7 +446,10 @@ mod tests {
 
         // Auto min/max fallback when width <= 0 or NaN.
         let auto = window_to_rgba(&[10, 20, 30], 1.0, 0.0, 0.0, 0.0, false);
-        assert_eq!(auto, vec![0, 0, 0, 255, 128, 128, 128, 255, 255, 255, 255, 255]);
+        assert_eq!(
+            auto,
+            vec![0, 0, 0, 255, 128, 128, 128, 255, 255, 255, 255, 255]
+        );
 
         // Constant samples with invalid width fall back to default (center=40, width=400).
         // Sample 40 -> (40 - (40 - 200)) * 255 / 400 = 127.5 -> 128.
@@ -519,9 +525,8 @@ mod tests {
         let err_ptr = wasm_last_error_ptr();
         assert!(!err_ptr.is_null());
         // SAFETY: `err_ptr` points to `err_len` UTF-8 bytes inside `LAST_ERROR`.
-        let err_msg = unsafe {
-            core::str::from_utf8(core::slice::from_raw_parts(err_ptr, err_len)).unwrap()
-        };
+        let err_msg =
+            unsafe { core::str::from_utf8(core::slice::from_raw_parts(err_ptr, err_len)).unwrap() };
         assert!(!err_msg.is_empty());
     }
 }

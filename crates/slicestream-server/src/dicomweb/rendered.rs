@@ -143,14 +143,13 @@ pub async fn frames_rendered(
     let Some(numbers) = parse_list(&list) else {
         return plain(
             StatusCode::BAD_REQUEST,
-            format!("the frame list must be 1 to {MAX_LISTED} comma-separated decimal frame numbers"),
+            format!(
+                "the frame list must be 1 to {MAX_LISTED} comma-separated decimal frame numbers"
+            ),
         );
     };
     if numbers.contains(&0) {
-        return plain(
-            StatusCode::BAD_REQUEST,
-            "frame numbers must be >= 1".into(),
-        );
+        return plain(StatusCode::BAD_REQUEST, "frame numbers must be >= 1".into());
     }
     let query = match parse_query(raw_query.as_deref()) {
         Ok(q) => q,
@@ -196,7 +195,8 @@ fn parse_single_frame(s: &str) -> Option<u32> {
 }
 
 fn parse_query(raw_query: Option<&str>) -> Result<RenderQuery, Box<Response>> {
-    parse_render_query(raw_query).map_err(|e| Box::new(plain(StatusCode::BAD_REQUEST, e.to_string())))
+    parse_render_query(raw_query)
+        .map_err(|e| Box::new(plain(StatusCode::BAD_REQUEST, e.to_string())))
 }
 
 /// Representative 1-based frame index in `1..=total`.
@@ -232,9 +232,9 @@ async fn find_representative_instance(
         Ok(StoredDataState::Replaced) => {
             find_instance_data(state, inst.study_uid, inst.series_uid, inst.sop_uid).await
         }
-        Err(e) => Err(Box::new(crate::routes::internal_error(&anyhow::Error::new(
-            e,
-        )))),
+        Err(e) => Err(Box::new(crate::routes::internal_error(
+            &anyhow::Error::new(e),
+        ))),
     }
 }
 

@@ -55,18 +55,46 @@ fn query_param(name: &str, schema: Value, description: &str) -> Value {
 
 fn qido_params() -> Value {
     json!([
-        query_param("limit", json!({ "type": "integer", "minimum": 1 }), "Maximum number of results to return."),
-        query_param("offset", json!({ "type": "integer", "minimum": 0 }), "Number of results to skip."),
-        query_param("includefield", json!({ "type": "string" }), "Additional DICOM attributes to include (or 'all')."),
-        query_param("fuzzymatching", json!({ "type": "boolean" }), "DICOMweb fuzzy matching flag (literal matching only).")
+        query_param(
+            "limit",
+            json!({ "type": "integer", "minimum": 1 }),
+            "Maximum number of results to return."
+        ),
+        query_param(
+            "offset",
+            json!({ "type": "integer", "minimum": 0 }),
+            "Number of results to skip."
+        ),
+        query_param(
+            "includefield",
+            json!({ "type": "string" }),
+            "Additional DICOM attributes to include (or 'all')."
+        ),
+        query_param(
+            "fuzzymatching",
+            json!({ "type": "boolean" }),
+            "DICOMweb fuzzy matching flag (literal matching only)."
+        )
     ])
 }
 
 fn render_params() -> Value {
     json!([
-        query_param("viewport", json!({ "type": "string" }), "Target viewport dimensions (vw,vh[,sx,sy,sw,sh])."),
-        query_param("window", json!({ "type": "string" }), "Window center/width override (center,width[,function])."),
-        query_param("quality", json!({ "type": "integer", "minimum": 1, "maximum": 100 }), "Output JPEG quality.")
+        query_param(
+            "viewport",
+            json!({ "type": "string" }),
+            "Target viewport dimensions (vw,vh[,sx,sy,sw,sh])."
+        ),
+        query_param(
+            "window",
+            json!({ "type": "string" }),
+            "Window center/width override (center,width[,function])."
+        ),
+        query_param(
+            "quality",
+            json!({ "type": "integer", "minimum": 1, "maximum": 100 }),
+            "Output JPEG quality."
+        )
     ])
 }
 

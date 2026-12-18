@@ -128,10 +128,7 @@ fn make_frame_info(
     }
 }
 
-fn build_base_obj(
-    info: &FrameInfo,
-    photometric_override: Option<&str>,
-) -> InMemDicomObject {
+fn build_base_obj(info: &FrameInfo, photometric_override: Option<&str>) -> InMemDicomObject {
     let us = |tag, v: u16| DataElement::new(tag, VR::US, PrimitiveValue::from(v));
     let s = |v: &str| PrimitiveValue::from(v);
     let photometric = photometric_override.unwrap_or(&info.photometric_interpretation);
@@ -202,7 +199,9 @@ fn write_encapsulated_part10(
     // DICOM PS3.5 requires even-length encapsulated fragment items.
     // For JPEG-LS, standard padding extends EOI (0xFF 0xD9 -> 0xFF 0xFF 0xD9).
     if !compressed.len().is_multiple_of(2) {
-        if (ts == JPEGLS_LOSSLESS || ts == JPEGLS_NEAR_LOSSLESS) && compressed.ends_with(&[0xFF, 0xD9]) {
+        if (ts == JPEGLS_LOSSLESS || ts == JPEGLS_NEAR_LOSSLESS)
+            && compressed.ends_with(&[0xFF, 0xD9])
+        {
             compressed.pop();
             compressed.push(0xFF);
             compressed.push(0xD9);
@@ -273,7 +272,13 @@ fn rgb8_gradient(rows: u16, cols: u16) -> Vec<u8> {
     out
 }
 
-fn assert_near_lossless_equal(orig: &[u8], dec: &[u8], bits_allocated: u16, max_diff: u16, label: &str) {
+fn assert_near_lossless_equal(
+    orig: &[u8],
+    dec: &[u8],
+    bits_allocated: u16,
+    max_diff: u16,
+    label: &str,
+) {
     assert_eq!(dec.len(), orig.len(), "{label}: length mismatch");
     if bits_allocated == 8 {
         for (idx, (&a, &b)) in orig.iter().zip(dec).enumerate() {
@@ -463,10 +468,7 @@ fn rle_lossless_bidirectional_dcmtk() {
         write_encapsulated_part10(&enc_in, &info, RLE_LOSSLESS, None, rust_rle);
         run_dcmtk("dcmdrle", &["+te"], &enc_in, &dec_out);
         let dcmtk_decoded = read_native_pixels(&dec_out);
-        assert_eq!(
-            dcmtk_decoded, pixels,
-            "Rust->dcmdrle mismatch for {name}"
-        );
+        assert_eq!(dcmtk_decoded, pixels, "Rust->dcmdrle mismatch for {name}");
 
         // Native Part-10 -> dcmcrle -> fragment -> Rust decode_rle
         let native_in = tmp.path(&format!("{name}_native_rle.dcm"));
@@ -483,10 +485,7 @@ fn rle_lossless_bidirectional_dcmtk() {
             RLE_LOSSLESS,
         );
         let rust_decoded = decode_rle(&frag, &rle_info).expect("rust decode_rle");
-        assert_eq!(
-            rust_decoded, pixels,
-            "dcmcrle->Rust mismatch for {name}"
-        );
+        assert_eq!(rust_decoded, pixels, "dcmcrle->Rust mismatch for {name}");
     }
 }
 

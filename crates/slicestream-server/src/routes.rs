@@ -127,10 +127,7 @@ pub async fn list_studies(
 }
 
 /// `GET /api/studies/{uid}`: stability status and aggregates for one study.
-pub async fn get_study(
-    State(state): State<Arc<AppState>>,
-    Path(uid): Path<String>,
-) -> Response {
+pub async fn get_study(State(state): State<Arc<AppState>>, Path(uid): Path<String>) -> Response {
     match state.ingestor.index().study_status(&uid).await {
         Ok(Some(row)) => Json(row).into_response(),
         Ok(None) => StatusCode::NOT_FOUND.into_response(),

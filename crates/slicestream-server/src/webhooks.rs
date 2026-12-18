@@ -317,8 +317,7 @@ async fn deliver_with_retries(
             return false;
         }
 
-        let backoff =
-            Duration::from_millis(100_u64 << attempt.min(5)).min(Duration::from_secs(5));
+        let backoff = Duration::from_millis(100_u64 << attempt.min(5)).min(Duration::from_secs(5));
         tokio::select! {
             _ = shutdown.cancelled() => return false,
             _ = tokio::time::sleep(backoff) => {}

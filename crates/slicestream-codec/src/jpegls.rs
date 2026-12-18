@@ -130,11 +130,7 @@ fn default_thresholds(maxval: i32, near: i32) -> (i32, i32, i32) {
 
     if maxval >= 128 {
         let factor = (maxval.min(4095) + 128) / 256;
-        let t1 = clamp_t(
-            factor * (BASIC_T1 - 2) + 2 + 3 * near,
-            near + 1,
-            maxval,
-        );
+        let t1 = clamp_t(factor * (BASIC_T1 - 2) + 2 + 3 * near, near + 1, maxval);
         let t2 = clamp_t(factor * (BASIC_T2 - 3) + 3 + 5 * near, t1, maxval);
         let t3 = clamp_t(factor * (BASIC_T3 - 4) + 4 + 7 * near, t2, maxval);
         (t1, t2, t3)
@@ -527,12 +523,7 @@ fn decode_regular(
 }
 
 #[inline]
-fn update_regular_context(
-    state: &mut JpegLsState,
-    params: &CodingParams,
-    q: usize,
-    errval: i32,
-) {
+fn update_regular_context(state: &mut JpegLsState, params: &CodingParams, q: usize, errval: i32) {
     state.b[q] += i64::from(errval) * i64::from(2 * params.near + 1);
     state.a[q] += i64::from(errval.abs());
     if state.n[q] == params.reset {
@@ -685,7 +676,11 @@ fn encode_line(
     let mut x = 0usize;
 
     while x < width {
-        let a = if x == 0 { prev_line[0] } else { cur_recon[x - 1] };
+        let a = if x == 0 {
+            prev_line[0]
+        } else {
+            cur_recon[x - 1]
+        };
         let b = prev_line[x];
         let c = if x == 0 { prev_0 } else { prev_line[x - 1] };
         let d = if x + 1 < width {
@@ -761,7 +756,11 @@ fn decode_line(
     let mut x = 0usize;
 
     while x < width {
-        let a = if x == 0 { prev_line[0] } else { cur_recon[x - 1] };
+        let a = if x == 0 {
+            prev_line[0]
+        } else {
+            cur_recon[x - 1]
+        };
         let b = prev_line[x];
         let c = if x == 0 { prev_0 } else { prev_line[x - 1] };
         let d = if x + 1 < width {
@@ -817,14 +816,8 @@ fn decode_line(
             }
 
             if interrupted {
-                let rx = decode_run_interruption(
-                    reader,
-                    state,
-                    params,
-                    run_val,
-                    prev_line[x],
-                    j_rk,
-                )?;
+                let rx =
+                    decode_run_interruption(reader, state, params, run_val, prev_line[x], j_rk)?;
                 cur_recon[x] = rx;
                 x += 1;
             }
@@ -1170,7 +1163,9 @@ pub fn decode_jpegls(bytes: &[u8]) -> Result<DecodedJpegLs, CodecError> {
             }
             MARKER_SOF55 => {
                 if sof.is_some() {
-                    return Err(CodecError::BadFrame("duplicate JPEG-LS SOF55 marker".into()));
+                    return Err(CodecError::BadFrame(
+                        "duplicate JPEG-LS SOF55 marker".into(),
+                    ));
                 }
                 let lf = usize::from(read_u16_be(bytes, pos)?);
                 let seg = bytes
@@ -1303,11 +1298,8 @@ pub fn decode_jpegls(bytes: &[u8]) -> Result<DecodedJpegLs, CodecError> {
                 let mut scan_comps = Vec::with_capacity(ns);
                 for i in 0..ns {
                     let cid = seg[3 + 2 * i];
-                    let comp_idx = hdr
-                        .comp_ids
-                        .iter()
-                        .position(|&c| c == cid)
-                        .ok_or_else(|| {
+                    let comp_idx =
+                        hdr.comp_ids.iter().position(|&c| c == cid).ok_or_else(|| {
                             CodecError::BadFrame(format!("unknown SOS component id {cid}"))
                         })?;
                     if scan_comps.contains(&comp_idx) || decoded_comps[comp_idx] {
@@ -1349,14 +1341,7 @@ pub fn decode_jpegls(bytes: &[u8]) -> Result<DecodedJpegLs, CodecError> {
 
                 let default_maxval = (1i32 << hdr.precision) - 1;
                 let maxval = lse.maxval.unwrap_or(default_maxval);
-                let params = CodingParams::new(
-                    maxval,
-                    near,
-                    lse.t1,
-                    lse.t2,
-                    lse.t3,
-                    lse.reset,
-                )?;
+                let params = CodingParams::new(maxval, near, lse.t1, lse.t2, lse.t3, lse.reset)?;
 
                 let width = usize::from(hdr.width);
                 let height = usize::from(hdr.height);
@@ -1479,14 +1464,7 @@ pub fn decode_jpegls(bytes: &[u8]) -> Result<DecodedJpegLs, CodecError> {
 mod tests {
     use super::*;
 
-    fn make_info(
-        rows: u16,
-        cols: u16,
-        ba: u16,
-        bs: u16,
-        spp: u16,
-        ts: &str,
-    ) -> FrameInfo {
+    fn make_info(rows: u16, cols: u16, ba: u16, bs: u16, spp: u16, ts: &str) -> FrameInfo {
         FrameInfo {
             rows,
             columns: cols,
@@ -1511,7 +1489,9 @@ mod tests {
         let mut s = seed;
         (0..len)
             .map(|_| {
-                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
                 (s >> 24) as u8
             })
             .collect()
@@ -1599,7 +1579,11 @@ mod tests {
         pixels[3 * 128 + 40] = 200; // single interruption
         pixels[6 * 128 + 127] = 10; // interruption at last column
         let enc = encode_jpegls(&pixels, &info, 0).unwrap();
-        assert!(enc.len() < 120, "solid run did not compress: len={}", enc.len());
+        assert!(
+            enc.len() < 120,
+            "solid run did not compress: len={}",
+            enc.len()
+        );
         assert_eq!(decode_jpegls(&enc).unwrap().pixels, pixels);
 
         // 1x1 frame
@@ -1633,7 +1617,11 @@ mod tests {
             {
                 let a = u16::from_le_bytes([a_chunk[0], a_chunk[1]]);
                 let b = u16::from_le_bytes([b_chunk[0], b_chunk[1]]);
-                assert!(a.abs_diff(b) <= near, "12-bit diff {} > {near}", a.abs_diff(b));
+                assert!(
+                    a.abs_diff(b) <= near,
+                    "12-bit diff {} > {near}",
+                    a.abs_diff(b)
+                );
             }
         }
     }
@@ -1698,7 +1686,12 @@ mod tests {
         let dec = decode_jpegls(&codestream).unwrap();
         assert_eq!(dec.pixels, pixels);
         // Ensure standard encode also handles the same frame.
-        assert_eq!(decode_jpegls(&encode_jpegls(&pixels, &info, 0).unwrap()).unwrap().pixels, pixels);
+        assert_eq!(
+            decode_jpegls(&encode_jpegls(&pixels, &info, 0).unwrap())
+                .unwrap()
+                .pixels,
+            pixels
+        );
     }
 
     #[test]
@@ -1710,7 +1703,9 @@ mod tests {
         ));
         // Missing EOI
         assert!(matches!(
-            decode_jpegls(&[0xFF, 0xD8, 0xFF, 0xF7, 0x00, 11, 8, 0, 2, 0, 2, 1, 1, 0x11, 0]),
+            decode_jpegls(&[
+                0xFF, 0xD8, 0xFF, 0xF7, 0x00, 11, 8, 0, 2, 0, 2, 1, 1, 0x11, 0
+            ]),
             Err(CodecError::BadFrame(_))
         ));
         // Truncated scan after valid header

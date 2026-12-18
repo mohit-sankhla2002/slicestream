@@ -342,10 +342,8 @@ impl BlobStore {
                 let mut out = Vec::new();
                 while let Some(item) = stream.next().await {
                     let meta = item.map_err(map_err)?;
-                    if let Some(parsed) = meta
-                        .location
-                        .filename()
-                        .and_then(BlobKind::parse_file_name)
+                    if let Some(parsed) =
+                        meta.location.filename().and_then(BlobKind::parse_file_name)
                     {
                         out.push(parsed);
                     }
@@ -466,12 +464,13 @@ impl BlobStore {
                 {
                     let loc_c = loc.clone();
                     let err_path = path.clone();
-                    let res = tokio::task::spawn_blocking(move || core_read_frame_at(&path, &loc_c))
-                        .await
-                        .map_err(|e| slicestream_core::Error::Io {
-                            path: err_path,
-                            source: io::Error::other(e),
-                        })?;
+                    let res =
+                        tokio::task::spawn_blocking(move || core_read_frame_at(&path, &loc_c))
+                            .await
+                            .map_err(|e| slicestream_core::Error::Io {
+                                path: err_path,
+                                source: io::Error::other(e),
+                            })?;
                     match res {
                         Ok(bytes) => return Ok(bytes),
                         Err(slicestream_core::Error::Io { source, .. })
@@ -544,7 +543,11 @@ impl BlobStore {
                         }
 
                         if let Some(max_off) = max_zero_offset {
-                            let meta = store.head(&obj_loc).await.map_err(map_err).map_err(core_io)?;
+                            let meta = store
+                                .head(&obj_loc)
+                                .await
+                                .map_err(map_err)
+                                .map_err(core_io)?;
                             if max_off > meta.size {
                                 return Err(core_io(io::Error::new(
                                     io::ErrorKind::UnexpectedEof,
@@ -667,12 +670,11 @@ impl BlobStore {
                     }
                     let take = rem.min(STREAM_CHUNK as u64);
                     let path_c = path.clone();
-                    let res = tokio::task::spawn_blocking(move || {
-                        pread_exact_sync(&path_c, cur, take)
-                    })
-                    .await
-                    .map_err(io::Error::other)
-                    .and_then(|r| r);
+                    let res =
+                        tokio::task::spawn_blocking(move || pread_exact_sync(&path_c, cur, take))
+                            .await
+                            .map_err(io::Error::other)
+                            .and_then(|r| r);
                     match res {
                         Ok(bytes) => Some((Ok(bytes), (path, cur + take, rem - take))),
                         Err(e) => Some((Err(e), (path, cur, 0))),
@@ -720,10 +722,9 @@ impl BlobStore {
                             }
                         }
                         match read_object_range(store.as_ref(), &loc, cur, take).await {
-                            Ok(bytes) => Some((
-                                Ok(bytes),
-                                (store, loc, cached_path, cur + take, rem - take),
-                            )),
+                            Ok(bytes) => {
+                                Some((Ok(bytes), (store, loc, cached_path, cur + take, rem - take)))
+                            }
                             Err(e) => Some((Err(e), (store, loc, None, cur, 0))),
                         }
                     },
@@ -1020,15 +1021,16 @@ async fn read_object_range(
     if bytes.len() as u64 != len {
         return Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
-            format!("short range read: expected {len} bytes, got {}", bytes.len()),
+            format!(
+                "short range read: expected {len} bytes, got {}",
+                bytes.len()
+            ),
         ));
     }
     Ok(bytes)
 }
 
-async fn open_file_stream(
-    path: &Path,
-) -> io::Result<(u64, BoxStream<'static, io::Result<Bytes>>)> {
+async fn open_file_stream(path: &Path) -> io::Result<(u64, BoxStream<'static, io::Result<Bytes>>)> {
     let file = tokio::fs::File::open(path).await?;
     let len = file.metadata().await?.len();
     let stream = stream::unfold(Some(file), |state| async move {
@@ -1102,7 +1104,12 @@ mod tests {
         }
     }
 
-    fn memory_config(root: &Path, cache_enabled: bool, max_bytes: u64, prefix: &str) -> StorageConfig {
+    fn memory_config(
+        root: &Path,
+        cache_enabled: bool,
+        max_bytes: u64,
+        prefix: &str,
+    ) -> StorageConfig {
         let mut cfg = StorageConfig {
             root: root.to_path_buf(),
             backend: StorageBackend::Memory,
@@ -1120,7 +1127,10 @@ mod tests {
         let hex = hash.to_hex();
         let expected_tail = format!("objects/ab/ab/{hex}.dcm");
 
-        assert_eq!(object_path("", &hash, BlobKind::Dicom).as_ref(), expected_tail);
+        assert_eq!(
+            object_path("", &hash, BlobKind::Dicom).as_ref(),
+            expected_tail
+        );
         assert_eq!(
             object_path("///", &hash, BlobKind::Dicom).as_ref(),
             expected_tail
@@ -1131,7 +1141,10 @@ mod tests {
         );
         assert_eq!(objects_prefix("").as_ref(), "objects");
         assert_eq!(objects_prefix("/").as_ref(), "objects");
-        assert_eq!(objects_prefix("/tenant/one/").as_ref(), "tenant/one/objects");
+        assert_eq!(
+            objects_prefix("/tenant/one/").as_ref(),
+            "tenant/one/objects"
+        );
     }
 
     #[tokio::test]
@@ -1152,11 +1165,17 @@ mod tests {
 
         // read_range & zero-length checks
         assert_eq!(
-            store.read_range(&hash, BlobKind::Dicom, 100, 50).await.unwrap(),
+            store
+                .read_range(&hash, BlobKind::Dicom, 100, 50)
+                .await
+                .unwrap(),
             &payload[100..150]
         );
         assert_eq!(
-            store.read_range(&hash, BlobKind::Dicom, 4096, 0).await.unwrap(),
+            store
+                .read_range(&hash, BlobKind::Dicom, 4096, 0)
+                .await
+                .unwrap(),
             Bytes::new()
         );
         let err = store
@@ -1216,7 +1235,10 @@ mod tests {
 
         // Hot hit for range, stream, and local_file
         assert_eq!(
-            store.read_range(&hash_a, BlobKind::Dicom, 10, 32).await.unwrap(),
+            store
+                .read_range(&hash_a, BlobKind::Dicom, 10, 32)
+                .await
+                .unwrap(),
             &data_a[10..42]
         );
         let (_, stream_a) = store.read_stream(&hash_a, BlobKind::Dicom).await.unwrap();
@@ -1236,7 +1258,10 @@ mod tests {
 
         // Cold reads on A still work via object store
         assert_eq!(
-            store.read_range(&hash_a, BlobKind::Dicom, 500, 64).await.unwrap(),
+            store
+                .read_range(&hash_a, BlobKind::Dicom, 500, 64)
+                .await
+                .unwrap(),
             &data_a[500..564]
         );
         let (len_a, cold_stream_a) = store.read_stream(&hash_a, BlobKind::Dicom).await.unwrap();
@@ -1259,7 +1284,11 @@ mod tests {
         store.delete(&hash_b, BlobKind::Dicom).await.unwrap();
         assert!(!cache_path_b.exists());
         assert_eq!(
-            store.head_size(&hash_b, BlobKind::Dicom).await.unwrap_err().kind(),
+            store
+                .head_size(&hash_b, BlobKind::Dicom)
+                .await
+                .unwrap_err()
+                .kind(),
             io::ErrorKind::NotFound
         );
     }
@@ -1278,11 +1307,17 @@ mod tests {
 
         assert_eq!(store.head_size(&hash, BlobKind::Nifti).await.unwrap(), 5000);
         assert_eq!(
-            store.read_range(&hash, BlobKind::Nifti, 200, 100).await.unwrap(),
+            store
+                .read_range(&hash, BlobKind::Nifti, 200, 100)
+                .await
+                .unwrap(),
             &payload[200..300]
         );
         assert_eq!(
-            store.read_range(&hash, BlobKind::Nifti, 5000, 0).await.unwrap(),
+            store
+                .read_range(&hash, BlobKind::Nifti, 5000, 0)
+                .await
+                .unwrap(),
             Bytes::new()
         );
         assert_eq!(
@@ -1299,11 +1334,18 @@ mod tests {
         assert!(tmp_path.is_file());
         assert_eq!(std::fs::read(&tmp_path).unwrap(), payload);
         drop(local);
-        assert!(!tmp_path.exists(), "temp local_file must be deleted on drop");
+        assert!(
+            !tmp_path.exists(),
+            "temp local_file must be deleted on drop"
+        );
 
         store.delete(&hash, BlobKind::Nifti).await.unwrap();
         assert_eq!(
-            store.read_range(&hash, BlobKind::Nifti, 0, 10).await.unwrap_err().kind(),
+            store
+                .read_range(&hash, BlobKind::Nifti, 0, 10)
+                .await
+                .unwrap_err()
+                .kind(),
             io::ErrorKind::NotFound
         );
     }
@@ -1391,10 +1433,7 @@ mod tests {
                 .read_frame_at(&hash, BlobKind::Dicom, &bits_loc)
                 .await
                 .unwrap();
-            assert_eq!(
-                &got_bits[..],
-                &extract_bits(&data[10..], 11, 13)[..]
-            );
+            assert_eq!(&got_bits[..], &extract_bits(&data[10..], 11, 13)[..]);
 
             // Fragments
             let frags_loc = FrameLocation::Fragments(vec![(5, 12), (40, 8), (100, 15)]);
@@ -1474,7 +1513,10 @@ mod tests {
             .read_range_stream(&hash, BlobKind::Dicom, offset as u64, len as u64)
             .await
             .unwrap();
-        assert_eq!(collect_stream(rstream).await, &payload[offset..offset + len]);
+        assert_eq!(
+            collect_stream(rstream).await,
+            &payload[offset..offset + len]
+        );
     }
 
     #[tokio::test]

@@ -986,9 +986,13 @@ impl Ingestor {
     ) -> Result<Vec<StudyStableEvent>, IngestError> {
         let age = chrono::Duration::from_std(stable_age)
             .map_err(|e| IngestError::Storage(io::Error::new(io::ErrorKind::InvalidInput, e)))?;
-        let cutoff = (chrono::Utc::now() - age)
-            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        let events = self.shared.index.mark_stable_studies(&cutoff, limit).await?;
+        let cutoff =
+            (chrono::Utc::now() - age).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let events = self
+            .shared
+            .index
+            .mark_stable_studies(&cutoff, limit)
+            .await?;
         for ev in &events {
             tracing::info!(
                 study = %ev.study_instance_uid,

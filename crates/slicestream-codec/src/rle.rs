@@ -193,8 +193,8 @@ pub fn decode_rle(rle_bytes: &[u8], info: &FrameInfo) -> Result<Vec<u8>, CodecEr
     }
 
     let expected_segments = spp * bytes_per_sample;
-    let num_segments = u32::from_le_bytes([rle_bytes[0], rle_bytes[1], rle_bytes[2], rle_bytes[3]])
-        as usize;
+    let num_segments =
+        u32::from_le_bytes([rle_bytes[0], rle_bytes[1], rle_bytes[2], rle_bytes[3]]) as usize;
     if num_segments != expected_segments || num_segments > MAX_SEGMENTS {
         return Err(CodecError::BadFrame(format!(
             "RLE segment count {num_segments} does not match expected {expected_segments}"
@@ -233,7 +233,10 @@ pub fn decode_rle(rle_bytes: &[u8], info: &FrameInfo) -> Result<Vec<u8>, CodecEr
         } else {
             rle_bytes.len()
         };
-        segments.push(packbits_decode_segment(&rle_bytes[start..end], pixel_count)?);
+        segments.push(packbits_decode_segment(
+            &rle_bytes[start..end],
+            pixel_count,
+        )?);
     }
 
     let stride = spp * bytes_per_sample;
