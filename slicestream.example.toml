@@ -92,3 +92,18 @@ prefer_for_wildcard = false  # true: transfer-syntax=*, */* and no Accept get HT
 enabled = true
 stable_age_secs = 60             # quiet window before a study is marked stable
 check_interval_secs = 5          # how often unstable studies are checked
+
+# Outbound webhooks: signed JSON POST deliveries for instance.stored and
+# study.stable events. Each endpoint has a bounded queue and exponential backoff.
+[webhooks]
+enabled = false
+
+# [[webhooks.endpoints]]
+# url = "https://hooks.example.org/dicom"
+# events = ["instance.stored", "study.stable"]  # or ["*"] for all events
+# secret = "whsec_..."             # optional HMAC-SHA256 secret (X-Slicestream-Signature)
+# timeout_secs = 10                # per-attempt HTTP timeout in seconds (at least 1)
+# max_retries = 3                  # retries after the initial failed attempt
+#
+# [webhooks.endpoints.headers]
+# X-Api-Key = "token-123"

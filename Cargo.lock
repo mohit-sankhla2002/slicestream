@@ -2741,6 +2741,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "slicestream-ffi"
+version = "0.1.0"
+dependencies = [
+ "dicom-core",
+ "dicom-dictionary-std",
+ "dicom-object",
+ "serde_json",
+ "slicestream-codec",
+ "slicestream-core",
+ "tempfile",
+]
+
+[[package]]
 name = "slicestream-server"
 version = "0.1.0"
 dependencies = [
@@ -2755,11 +2768,14 @@ dependencies = [
  "flate2",
  "fs4",
  "futures-util",
+ "hex",
+ "hmac",
  "http-body-util",
  "mime",
  "multer",
  "object_store",
  "rand 0.9.5",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2",

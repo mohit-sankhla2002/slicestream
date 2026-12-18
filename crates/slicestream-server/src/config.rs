@@ -1,10 +1,13 @@
 //! Server configuration: one TOML file with `[storage]`, `[http]`,
-//! `[dimse]`, `[archives]`, `[dicomweb]`, `[htj2k]` and `[stability]`.
+//! `[dimse]`, `[archives]`, `[dicomweb]`, `[htj2k]`, `[stability]` and
+//! `[webhooks]`.
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
+use reqwest::header::{HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 use slicestream_archive::Limits;
 use slicestream_dimse::ScpConfig;
@@ -22,6 +25,7 @@ pub struct Config {
     pub dicomweb: DicomwebConfig,
     pub htj2k: Htj2kConfig,
     pub stability: StabilityConfig,
+    pub webhooks: WebhooksConfig,
 }
 
 impl Config {
@@ -48,15 +52,12 @@ impl Config {
         self.dimse
             .validate()
             .map_err(|m| anyhow::anyhow!("{m}"))?;
-        if let Some(url) = &self.http.public_url {
-            let rest = url
-                .strip_prefix("http://")
-                .or_else(|| url.strip_prefix("https://"));
-            if rest.is_none_or(|r| r.is_empty() || r.starts_with('/')) {
-                bail!(
-                    "[http] public_url must start with http:// or https:// and name a host: {url:?}"
-                );
-            }
+        if let Some(url) = &self.http.public_url
+            && !has_http_host(url)
+        {
+            bail!(
+                "[http] public_url must start with http:// or https:// and name a host: {url:?}"
+            );
         }
         if self.dicomweb.max_results == 0 {
             bail!("[dicomweb] max_results must be at least 1");
@@ -70,8 +71,44 @@ impl Config {
         if self.stability.check_interval_secs == 0 {
             bail!("[stability] check_interval_secs must be at least 1");
         }
+        for (idx, ep) in self.webhooks.endpoints.iter().enumerate() {
+            if !has_http_host(&ep.url) {
+                bail!(
+                    "[webhooks.endpoints[{idx}]] url must start with http:// or https:// and name a host: {:?}",
+                    ep.url
+                );
+            }
+            if ep.timeout_secs == 0 {
+                bail!("[webhooks.endpoints[{idx}]] timeout_secs must be at least 1");
+            }
+            if ep.events.is_empty() {
+                bail!("[webhooks.endpoints[{idx}]] events must not be empty");
+            }
+            for ev in &ep.events {
+                if !matches!(ev.as_str(), "instance.stored" | "study.stable" | "*") {
+                    bail!(
+                        "[webhooks.endpoints[{idx}]] unknown webhook event {ev:?}; expected \"instance.stored\", \"study.stable\", or \"*\""
+                    );
+                }
+            }
+            for (name, value) in &ep.headers {
+                HeaderName::from_bytes(name.as_bytes()).with_context(|| {
+                    format!("[webhooks.endpoints[{idx}]] invalid header name {name:?}")
+                })?;
+                HeaderValue::from_str(value).with_context(|| {
+                    format!("[webhooks.endpoints[{idx}]] invalid header value for {name:?}")
+                })?;
+            }
+        }
         Ok(())
     }
+}
+
+fn has_http_host(url: &str) -> bool {
+    let rest = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"));
+    rest.is_some_and(|r| !r.is_empty() && !r.starts_with('/'))
 }
 
 /// HTTP server settings. Every field has a default, so `[http]` may be empty.
@@ -294,6 +331,61 @@ impl Default for StabilityConfig {
     }
 }
 
+/// Outbound webhook delivery (`[webhooks]`). Every field has a default, so
+/// `[webhooks]` may be empty.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WebhooksConfig {
+    /// Enable background webhook delivery for stored and stable events.
+    pub enabled: bool,
+    /// Destination endpoints receiving matching webhook events.
+    pub endpoints: Vec<WebhookEndpoint>,
+}
+
+/// One destination endpoint under `[[webhooks.endpoints]]`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WebhookEndpoint {
+    /// Destination `http://` or `https://` URL.
+    pub url: String,
+    /// Event names subscribed to (`"instance.stored"`, `"study.stable"`, or `"*"`).
+    pub events: Vec<String>,
+    /// Optional HMAC-SHA256 signing secret (`X-Slicestream-Signature`).
+    pub secret: Option<String>,
+    /// Per-attempt HTTP request timeout in seconds (at least 1).
+    pub timeout_secs: u64,
+    /// Maximum retry attempts after an initial failed attempt.
+    pub max_retries: u32,
+    /// Extra HTTP headers included on every delivery to this endpoint.
+    pub headers: BTreeMap<String, String>,
+}
+
+impl Default for WebhookEndpoint {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            events: vec!["instance.stored".into(), "study.stable".into()],
+            secret: None,
+            timeout_secs: 10,
+            max_retries: 3,
+            headers: BTreeMap::new(),
+        }
+    }
+}
+
+impl std::fmt::Debug for WebhookEndpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WebhookEndpoint")
+            .field("url", &self.url)
+            .field("events", &self.events)
+            .field("secret", &self.secret.as_deref().map(|_| "***"))
+            .field("timeout_secs", &self.timeout_secs)
+            .field("max_retries", &self.max_retries)
+            .field("headers", &self.headers)
+            .finish()
+    }
+}
+
 #[cfg(test)]
 mod htj2k_tests {
     use super::*;
@@ -444,5 +536,117 @@ allow_http = false
         .unwrap();
         let err = disallowed_http.validate().unwrap_err();
         assert!(err.to_string().contains("allow_http"), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod webhooks_tests {
+    use super::*;
+
+    #[test]
+    fn webhooks_defaults_and_toml() {
+        let c: Config = toml::from_str("[webhooks]\n").unwrap();
+        assert!(!c.webhooks.enabled);
+        assert!(c.webhooks.endpoints.is_empty());
+        assert_eq!(c.webhooks, Config::default().webhooks);
+        assert!(c.validate().is_ok());
+
+        let parsed: Config = toml::from_str(
+            r#"
+[webhooks]
+enabled = true
+
+[[webhooks.endpoints]]
+url = "https://hooks.example.org/dicom"
+secret = "my-super-secret"
+
+[webhooks.endpoints.headers]
+X-Api-Key = "token-123"
+"#,
+        )
+        .unwrap();
+        assert!(parsed.webhooks.enabled);
+        assert_eq!(parsed.webhooks.endpoints.len(), 1);
+        let ep = &parsed.webhooks.endpoints[0];
+        assert_eq!(ep.url, "https://hooks.example.org/dicom");
+        assert_eq!(
+            ep.events,
+            vec!["instance.stored".to_string(), "study.stable".to_string()]
+        );
+        assert_eq!(ep.secret.as_deref(), Some("my-super-secret"));
+        assert_eq!(ep.timeout_secs, 10);
+        assert_eq!(ep.max_retries, 3);
+        assert_eq!(ep.headers.get("X-Api-Key").map(String::as_str), Some("token-123"));
+        assert!(parsed.validate().is_ok());
+
+        let dbg = format!("{ep:?}");
+        assert!(!dbg.contains("my-super-secret"), "{dbg}");
+        assert!(dbg.contains("Some(\"***\")"), "{dbg}");
+    }
+
+    #[test]
+    fn webhooks_unknown_field_rejected() {
+        let err = toml::from_str::<Config>("[webhooks]\nextra = 1\n").unwrap_err();
+        assert!(err.to_string().contains("unknown field"), "{err}");
+
+        let err = toml::from_str::<Config>(
+            "[[webhooks.endpoints]]\nurl = \"http://127.0.0.1:9000\"\nbogus = true\n",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("unknown field"), "{err}");
+    }
+
+    #[test]
+    fn webhooks_validation_rejects_invalid_endpoints() {
+        let mut c = Config::default();
+        c.webhooks.endpoints.push(WebhookEndpoint {
+            url: "ftp://example.org/hook".into(),
+            ..Default::default()
+        });
+        assert!(c.validate().is_err());
+
+        let mut c = Config::default();
+        c.webhooks.endpoints.push(WebhookEndpoint {
+            url: "http://127.0.0.1:8080/hook".into(),
+            timeout_secs: 0,
+            ..Default::default()
+        });
+        assert!(c.validate().is_err());
+
+        let mut c = Config::default();
+        c.webhooks.endpoints.push(WebhookEndpoint {
+            url: "http://127.0.0.1:8080/hook".into(),
+            events: Vec::new(),
+            ..Default::default()
+        });
+        assert!(c.validate().is_err());
+
+        let mut c = Config::default();
+        c.webhooks.endpoints.push(WebhookEndpoint {
+            url: "http://127.0.0.1:8080/hook".into(),
+            events: vec!["study.deleted".into()],
+            ..Default::default()
+        });
+        assert!(c.validate().is_err());
+
+        let mut c = Config::default();
+        let mut headers = BTreeMap::new();
+        headers.insert("bad header\n".into(), "ok".into());
+        c.webhooks.endpoints.push(WebhookEndpoint {
+            url: "http://127.0.0.1:8080/hook".into(),
+            headers,
+            ..Default::default()
+        });
+        assert!(c.validate().is_err());
+
+        let mut c = Config::default();
+        let mut headers = BTreeMap::new();
+        headers.insert("X-Ok".into(), "bad\nvalue".into());
+        c.webhooks.endpoints.push(WebhookEndpoint {
+            url: "http://127.0.0.1:8080/hook".into(),
+            headers,
+            ..Default::default()
+        });
+        assert!(c.validate().is_err());
     }
 }

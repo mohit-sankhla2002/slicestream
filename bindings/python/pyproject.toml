@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "slicestream"
+version = "0.1.0"
+description = "Python FFI bindings and zero-dependency HTTP/DICOMweb client for slicestream"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT OR Apache-2.0" }
+keywords = ["dicom", "medical-imaging", "dicomweb", "wado-rs", "qido-rs", "stow-rs"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Healthcare Industry",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Medical Science Apps.",
+]
+dependencies = []
+
+[project.urls]
+Repository = "https://github.com/mohit-sankhla2002/slicestream"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["slicestream*"]

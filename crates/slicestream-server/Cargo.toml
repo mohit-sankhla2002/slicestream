@@ -42,6 +42,9 @@ toml = "1.2.1"
 tokio-util = { version = "0.7.20", features = ["rt", "io"] }
 rand = "0.9"
 sha2 = "0.10"
+hmac = "0.12.1"
+hex = "0.4.3"
+reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls-native-roots", "http2"] }
 sysinfo = { version = "0.38", default-features = false, features = ["system"] }
 fs4 = "1.1.0"
 slicestream-dimse = { version = "0.1.0", path = "../slicestream-dimse" }

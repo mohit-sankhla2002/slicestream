@@ -1,0 +1,17 @@
+{
+  "name": "@slicestream/client",
+  "version": "0.1.0",
+  "description": "Zero-dependency TypeScript/ESM client for the slicestream DICOMweb and HTTP API",
+  "type": "module",
+  "main": "./src/index.js",
+  "types": "./src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "import": "./src/index.js"
+    }
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.js"
+  }
+}

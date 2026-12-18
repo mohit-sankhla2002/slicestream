@@ -1,0 +1,825 @@
+//! OpenAPI 3.1.0 specification (`GET /openapi.json`) describing every HTTP
+//! REST, WebSocket, SSE, and DICOMweb (QIDO-RS, WADO-RS, STOW-RS) endpoint.
+
+use axum::Json;
+use axum::response::{IntoResponse, Response};
+use serde_json::{Value, json};
+
+/// Return the OpenAPI 3.1.0 document for the slicestream HTTP server.
+pub fn openapi_spec() -> Value {
+    json!({
+        "openapi": "3.1.0",
+        "info": {
+            "title": "slicestream DICOM Server API",
+            "version": env!("CARGO_PKG_VERSION"),
+            "description": "HTTP, WebSocket, SSE, and DICOMweb (QIDO-RS, WADO-RS, STOW-RS) API for streaming and managing DICOM studies."
+        },
+        "paths": build_paths(),
+        "components": {
+            "securitySchemes": {
+                "bearerAuth": {
+                    "type": "http",
+                    "scheme": "bearer",
+                    "description": "Optional ingest token configured via [http] stow_token."
+                }
+            },
+            "schemas": build_schemas()
+        }
+    })
+}
+
+/// `GET /openapi.json`: serve the OpenAPI 3.1.0 specification as JSON.
+pub async fn get_openapi() -> Response {
+    Json(openapi_spec()).into_response()
+}
+
+fn path_param(name: &str, description: &str) -> Value {
+    json!({
+        "name": name,
+        "in": "path",
+        "required": true,
+        "description": description,
+        "schema": { "type": "string" }
+    })
+}
+
+fn query_param(name: &str, schema: Value, description: &str) -> Value {
+    json!({
+        "name": name,
+        "in": "query",
+        "required": false,
+        "description": description,
+        "schema": schema
+    })
+}
+
+fn qido_params() -> Value {
+    json!([
+        query_param("limit", json!({ "type": "integer", "minimum": 1 }), "Maximum number of results to return."),
+        query_param("offset", json!({ "type": "integer", "minimum": 0 }), "Number of results to skip."),
+        query_param("includefield", json!({ "type": "string" }), "Additional DICOM attributes to include (or 'all')."),
+        query_param("fuzzymatching", json!({ "type": "boolean" }), "DICOMweb fuzzy matching flag (literal matching only).")
+    ])
+}
+
+fn render_params() -> Value {
+    json!([
+        query_param("viewport", json!({ "type": "string" }), "Target viewport dimensions (vw,vh[,sx,sy,sw,sh])."),
+        query_param("window", json!({ "type": "string" }), "Window center/width override (center,width[,function])."),
+        query_param("quality", json!({ "type": "integer", "minimum": 1, "maximum": 100 }), "Output JPEG quality.")
+    ])
+}
+
+fn rendered_get(summary: &str, mut params: Vec<Value>) -> Value {
+    if let Value::Array(extra) = render_params() {
+        params.extend(extra);
+    }
+    json!({
+        "tags": ["DICOMweb WADO-RS"],
+        "summary": summary,
+        "parameters": params,
+        "responses": {
+            "200": {
+                "description": "Rendered image (image/jpeg, image/png) or multipart/related for multi-frame.",
+                "content": {
+                    "image/jpeg": { "schema": { "type": "string", "format": "binary" } },
+                    "image/png": { "schema": { "type": "string", "format": "binary" } },
+                    "multipart/related": { "schema": { "type": "string", "format": "binary" } }
+                }
+            },
+            "400": { "description": "Invalid query or frame parameters." },
+            "404": { "description": "Target resource or renderable image not found." },
+            "406": { "description": "Requested media type not acceptable." }
+        }
+    })
+}
+
+fn json_ok(description: &str, schema: Value) -> Value {
+    json!({
+        "description": description,
+        "content": {
+            "application/json": { "schema": schema }
+        }
+    })
+}
+
+fn dicom_json_ok(description: &str) -> Value {
+    json!({
+        "description": description,
+        "content": {
+            "application/dicom+json": {
+                "schema": {
+                    "type": "array",
+                    "items": { "type": "object" }
+                }
+            }
+        }
+    })
+}
+
+fn stow_post(summary: &str, params: Value) -> Value {
+    json!({
+        "tags": ["DICOMweb STOW-RS"],
+        "summary": summary,
+        "security": [{}, { "bearerAuth": [] }],
+        "parameters": params,
+        "requestBody": {
+            "required": true,
+            "content": {
+                "multipart/related": {
+                    "schema": { "type": "string", "format": "binary" }
+                }
+            }
+        },
+        "responses": {
+            "200": dicom_json_ok("All instances stored successfully."),
+            "202": dicom_json_ok("Some instances stored; others failed."),
+            "400": { "description": "Malformed multipart request." },
+            "401": { "description": "Missing or invalid Bearer token." },
+            "409": dicom_json_ok("All instances failed to store."),
+            "415": { "description": "Unsupported media type." }
+        }
+    })
+}
+
+fn build_paths() -> Value {
+    let study_p = path_param("study", "StudyInstanceUID");
+    let series_p = path_param("series", "SeriesInstanceUID");
+    let inst_p = path_param("instance", "SOPInstanceUID");
+
+    let mut merged = serde_json::Map::new();
+    if let Value::Object(map) = build_rest_paths() {
+        merged.extend(map);
+    }
+    if let Value::Object(map) = build_dicomweb_paths(study_p, series_p, inst_p) {
+        merged.extend(map);
+    }
+    Value::Object(merged)
+}
+
+fn build_rest_paths() -> Value {
+    json!({
+        "/api/series": {
+            "get": {
+                "tags": ["Series & Streaming"],
+                "summary": "List all indexed image series.",
+                "responses": {
+                    "200": json_ok(
+                        "List of series summaries ordered by UID.",
+                        json!({ "type": "array", "items": { "$ref": "#/components/schemas/SeriesSummary" } })
+                    )
+                }
+            }
+        },
+        "/api/series/{uid}": {
+            "get": {
+                "tags": ["Series & Streaming"],
+                "summary": "Get summary metadata for a single series.",
+                "parameters": [path_param("uid", "SeriesInstanceUID")],
+                "responses": {
+                    "200": json_ok("Series summary.", json!({ "$ref": "#/components/schemas/SeriesSummary" })),
+                    "404": { "description": "Series not found." }
+                }
+            }
+        },
+        "/api/series/{uid}/frames/{index}": {
+            "get": {
+                "tags": ["Series & Streaming"],
+                "summary": "Fetch a single frame payload over HTTP.",
+                "parameters": [
+                    path_param("uid", "SeriesInstanceUID"),
+                    {
+                        "name": "index",
+                        "in": "path",
+                        "required": true,
+                        "description": "Zero-based slice index in the sorted series stack.",
+                        "schema": { "type": "integer", "minimum": 0 }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Raw or encapsulated frame bytes; metadata JSON in x-slicestream-frame-info header.",
+                        "headers": {
+                            "x-slicestream-frame-info": {
+                                "description": "JSON-encoded FrameInfo metadata.",
+                                "schema": { "type": "string" }
+                            }
+                        },
+                        "content": {
+                            "application/octet-stream": { "schema": { "type": "string", "format": "binary" } }
+                        }
+                    },
+                    "404": { "description": "Series or frame index not found." }
+                }
+            }
+        },
+        "/api/series/{uid}/stream": {
+            "get": {
+                "tags": ["Series & Streaming"],
+                "summary": "WebSocket endpoint for scroll-ordered (and optional progressive HTJ2K) frame streaming.",
+                "parameters": [
+                    path_param("uid", "SeriesInstanceUID"),
+                    query_param("progressive", json!({ "type": "string", "enum": ["htj2k"] }), "Set to 'htj2k' for progressive HTJ2K streaming.")
+                ],
+                "responses": {
+                    "101": { "description": "WebSocket upgrade accepted." },
+                    "400": { "description": "Invalid progressive parameter or HTJ2K disabled." },
+                    "403": { "description": "WebSocket origin not allowed." },
+                    "404": { "description": "Series not found." }
+                }
+            }
+        },
+        "/api/studies": {
+            "get": {
+                "tags": ["Studies"],
+                "summary": "List studies with stability status and aggregates.",
+                "parameters": [
+                    query_param("stable", json!({ "type": "boolean" }), "Filter by stability status."),
+                    query_param("limit", json!({ "type": "integer", "minimum": 1, "maximum": 1000 }), "Page size (default 100)."),
+                    query_param("offset", json!({ "type": "integer", "minimum": 0 }), "Page offset (default 0).")
+                ],
+                "responses": {
+                    "200": json_ok(
+                        "List of study status rows.",
+                        json!({ "type": "array", "items": { "$ref": "#/components/schemas/StudyStatusRow" } })
+                    )
+                }
+            }
+        },
+        "/api/studies/{uid}": {
+            "get": {
+                "tags": ["Studies"],
+                "summary": "Get stability status and aggregates for one study.",
+                "parameters": [path_param("uid", "StudyInstanceUID")],
+                "responses": {
+                    "200": json_ok("Study status row.", json!({ "$ref": "#/components/schemas/StudyStatusRow" })),
+                    "404": { "description": "Study not found." }
+                }
+            }
+        },
+        "/api/events/studies": {
+            "get": {
+                "tags": ["Studies"],
+                "summary": "Server-Sent Events stream of study stability transitions (event: study_stable).",
+                "responses": {
+                    "200": {
+                        "description": "SSE stream emitting StudyStableEvent JSON payloads.",
+                        "content": {
+                            "text/event-stream": { "schema": { "type": "string" } }
+                        }
+                    }
+                }
+            }
+        },
+        "/api/instances": {
+            "post": {
+                "tags": ["Ingest"],
+                "summary": "Ingest a single DICOM Part-10 instance.",
+                "security": [{}, { "bearerAuth": [] }],
+                "requestBody": {
+                    "required": true,
+                    "content": {
+                        "application/dicom": { "schema": { "type": "string", "format": "binary" } }
+                    }
+                },
+                "responses": {
+                    "200": json_ok("Instance ingested.", json!({ "$ref": "#/components/schemas/IngestInstanceResponse" })),
+                    "400": json_ok("Invalid DICOM dataset.", json!({ "$ref": "#/components/schemas/ErrorResponse" })),
+                    "401": { "description": "Missing or invalid Bearer token." },
+                    "413": json_ok("Instance exceeds max_instance_bytes.", json!({ "$ref": "#/components/schemas/ErrorResponse" })),
+                    "415": { "description": "Content-Type must be application/dicom." }
+                }
+            }
+        },
+        "/api/archives": {
+            "post": {
+                "tags": ["Archives"],
+                "summary": "Upload a DICOM archive (.zip, .tar, .tar.gz, .rar) or NIfTI volume for asynchronous ingest.",
+                "security": [{}, { "bearerAuth": [] }],
+                "requestBody": {
+                    "required": true,
+                    "content": {
+                        "application/octet-stream": { "schema": { "type": "string", "format": "binary" } }
+                    }
+                },
+                "responses": {
+                    "202": json_ok("Archive upload queued.", json!({ "type": "object" })),
+                    "401": { "description": "Missing or invalid Bearer token." },
+                    "429": { "description": "Archive upload queue is full." },
+                    "507": { "description": "Insufficient free disk space." }
+                }
+            }
+        },
+        "/api/archives/{job}": {
+            "get": {
+                "tags": ["Archives"],
+                "summary": "Poll progress and results for an archive ingest job.",
+                "parameters": [path_param("job", "Archive job identifier.")],
+                "responses": {
+                    "200": json_ok("Archive job status.", json!({ "$ref": "#/components/schemas/ArchiveJobView" })),
+                    "404": { "description": "Archive job not found or expired." }
+                }
+            }
+        },
+        "/api/metrics": {
+            "get": {
+                "tags": ["Console"],
+                "summary": "Latest process, storage, ingest, and connection metrics snapshot.",
+                "responses": {
+                    "200": json_ok("Latest metrics snapshot.", json!({ "$ref": "#/components/schemas/MetricsSnapshot" })),
+                    "503": { "description": "Metrics sampler has not produced its first sample yet." }
+                }
+            }
+        },
+        "/api/metrics/history": {
+            "get": {
+                "tags": ["Console"],
+                "summary": "Ring buffer of up to 300 recent metrics samples, oldest first.",
+                "responses": {
+                    "200": json_ok(
+                        "Metrics sample history.",
+                        json!({ "type": "array", "items": { "$ref": "#/components/schemas/MetricsSample" } })
+                    )
+                }
+            }
+        },
+        "/api/console/series": {
+            "get": {
+                "tags": ["Console"],
+                "summary": "List every indexed series with study and patient context for the admin console.",
+                "responses": {
+                    "200": json_ok("Console series rows.", json!({ "type": "array", "items": { "type": "object" } }))
+                }
+            }
+        },
+        "/openapi.json": {
+            "get": {
+                "tags": ["Integrations"],
+                "summary": "Retrieve the OpenAPI 3.1.0 specification.",
+                "responses": {
+                    "200": json_ok("OpenAPI 3.1.0 JSON document.", json!({ "type": "object" }))
+                }
+            }
+        }
+    })
+}
+
+fn build_dicomweb_paths(study_p: Value, series_p: Value, inst_p: Value) -> Value {
+    json!({
+        "/dicom-web/studies": {
+            "get": {
+                "tags": ["DICOMweb QIDO-RS"],
+                "summary": "QIDO-RS search for studies.",
+                "parameters": qido_params(),
+                "responses": { "200": dicom_json_ok("Matching studies in DICOM+JSON.") }
+            },
+            "post": stow_post("STOW-RS store instances across studies.", json!([]))
+        },
+        "/dicom-web/series": {
+            "get": {
+                "tags": ["DICOMweb QIDO-RS"],
+                "summary": "QIDO-RS search for all series.",
+                "parameters": qido_params(),
+                "responses": { "200": dicom_json_ok("Matching series in DICOM+JSON.") }
+            }
+        },
+        "/dicom-web/instances": {
+            "get": {
+                "tags": ["DICOMweb QIDO-RS"],
+                "summary": "QIDO-RS search for all instances.",
+                "parameters": qido_params(),
+                "responses": { "200": dicom_json_ok("Matching instances in DICOM+JSON.") }
+            }
+        },
+        "/dicom-web/studies/{study}/series": {
+            "get": {
+                "tags": ["DICOMweb QIDO-RS"],
+                "summary": "QIDO-RS search for series in a study.",
+                "parameters": [study_p.clone()],
+                "responses": { "200": dicom_json_ok("Matching series in DICOM+JSON.") }
+            }
+        },
+        "/dicom-web/studies/{study}/instances": {
+            "get": {
+                "tags": ["DICOMweb QIDO-RS"],
+                "summary": "QIDO-RS search for instances in a study.",
+                "parameters": [study_p.clone()],
+                "responses": { "200": dicom_json_ok("Matching instances in DICOM+JSON.") }
+            }
+        },
+        "/dicom-web/studies/{study}/series/{series}/instances": {
+            "get": {
+                "tags": ["DICOMweb QIDO-RS"],
+                "summary": "QIDO-RS search for instances in a series.",
+                "parameters": [study_p.clone(), series_p.clone()],
+                "responses": { "200": dicom_json_ok("Matching instances in DICOM+JSON.") }
+            }
+        },
+        "/dicom-web/studies/{study}/metadata": {
+            "get": {
+                "tags": ["DICOMweb WADO-RS"],
+                "summary": "WADO-RS retrieve study metadata.",
+                "parameters": [study_p.clone()],
+                "responses": {
+                    "200": dicom_json_ok("Study metadata in DICOM+JSON."),
+                    "404": { "description": "Study not found." }
+                }
+            }
+        },
+        "/dicom-web/studies/{study}/series/{series}/metadata": {
+            "get": {
+                "tags": ["DICOMweb WADO-RS"],
+                "summary": "WADO-RS retrieve series metadata.",
+                "parameters": [study_p.clone(), series_p.clone()],
+                "responses": {
+                    "200": dicom_json_ok("Series metadata in DICOM+JSON."),
+                    "404": { "description": "Series not found." }
+                }
+            }
+        },
+        "/dicom-web/studies/{study}/series/{series}/instances/{instance}/metadata": {
+            "get": {
+                "tags": ["DICOMweb WADO-RS"],
+                "summary": "WADO-RS retrieve instance metadata.",
+                "parameters": [study_p.clone(), series_p.clone(), inst_p.clone()],
+                "responses": {
+                    "200": dicom_json_ok("Instance metadata in DICOM+JSON."),
+                    "404": { "description": "Instance not found." }
+                }
+            }
+        },
+        "/dicom-web/studies/{study}": {
+            "get": {
+                "tags": ["DICOMweb WADO-RS"],
+                "summary": "WADO-RS retrieve all instances of a study.",
+                "parameters": [study_p.clone()],
+                "responses": {
+                    "200": {
+                        "description": "Multipart DICOM instances.",
+                        "content": { "multipart/related": { "schema": { "type": "string", "format": "binary" } } }
+                    },
+                    "404": { "description": "Study not found." }
+                }
+            },
+            "post": stow_post("STOW-RS store instances into a specific study.", json!([study_p.clone()]))
+        },
+        "/dicom-web/studies/{study}/series/{series}": {
+            "get": {
+                "tags": ["DICOMweb WADO-RS"],
+                "summary": "WADO-RS retrieve all instances of a series.",
+                "parameters": [study_p.clone(), series_p.clone()],
+                "responses": {
+                    "200": {
+                        "description": "Multipart DICOM instances.",
+                        "content": { "multipart/related": { "schema": { "type": "string", "format": "binary" } } }
+                    },
+                    "404": { "description": "Series not found." }
+                }
+            }
+        },
+        "/dicom-web/studies/{study}/series/{series}/instances/{instance}": {
+            "get": {
+                "tags": ["DICOMweb WADO-RS"],
+                "summary": "WADO-RS retrieve a single DICOM instance.",
+                "parameters": [study_p.clone(), series_p.clone(), inst_p.clone()],
+                "responses": {
+                    "200": {
+                        "description": "DICOM Part-10 object or multipart/related.",
+                        "content": {
+                            "application/dicom": { "schema": { "type": "string", "format": "binary" } },
+                            "multipart/related": { "schema": { "type": "string", "format": "binary" } }
+                        }
+                    },
+                    "404": { "description": "Instance not found." }
+                }
+            }
+        },
+        "/dicom-web/studies/{study}/series/{series}/instances/{instance}/frames/{list}": {
+            "get": {
+                "tags": ["DICOMweb WADO-RS"],
+                "summary": "WADO-RS retrieve one or more frames (1-based comma-separated frame list).",
+                "parameters": [
+                    study_p.clone(),
+                    series_p.clone(),
+                    inst_p.clone(),
+                    path_param("list", "1-based comma-separated frame numbers.")
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Frame pixel data or multipart/related frames.",
+                        "content": {
+                            "multipart/related": { "schema": { "type": "string", "format": "binary" } },
+                            "application/octet-stream": { "schema": { "type": "string", "format": "binary" } }
+                        }
+                    },
+                    "400": { "description": "Invalid frame list." },
+                    "404": { "description": "Instance or frame not found." }
+                }
+            }
+        },
+        "/dicom-web/studies/{study}/series/{series}/instances/{instance}/bulk/{path}": {
+            "get": {
+                "tags": ["DICOMweb WADO-RS"],
+                "summary": "WADO-RS retrieve bulk data at a DICOM tag path.",
+                "parameters": [
+                    study_p.clone(),
+                    series_p.clone(),
+                    inst_p.clone(),
+                    path_param("path", "Tag path within the instance dataset.")
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Raw bulk data bytes.",
+                        "content": { "application/octet-stream": { "schema": { "type": "string", "format": "binary" } } }
+                    },
+                    "404": { "description": "Instance or bulk data path not found." }
+                }
+            }
+        },
+        "/dicom-web/studies/{study}/rendered": {
+            "get": rendered_get("WADO-RS rendered representative frame of a study.", vec![study_p.clone()])
+        },
+        "/dicom-web/studies/{study}/thumbnail": {
+            "get": rendered_get("WADO-RS 128px thumbnail of a study.", vec![study_p.clone()])
+        },
+        "/dicom-web/studies/{study}/series/{series}/rendered": {
+            "get": rendered_get("WADO-RS rendered representative frame of a series.", vec![study_p.clone(), series_p.clone()])
+        },
+        "/dicom-web/studies/{study}/series/{series}/thumbnail": {
+            "get": rendered_get("WADO-RS 128px thumbnail of a series.", vec![study_p.clone(), series_p.clone()])
+        },
+        "/dicom-web/studies/{study}/series/{series}/instances/{instance}/rendered": {
+            "get": rendered_get("WADO-RS rendered instance.", vec![study_p.clone(), series_p.clone(), inst_p.clone()])
+        },
+        "/dicom-web/studies/{study}/series/{series}/instances/{instance}/thumbnail": {
+            "get": rendered_get("WADO-RS 128px thumbnail of an instance.", vec![study_p.clone(), series_p.clone(), inst_p.clone()])
+        },
+        "/dicom-web/studies/{study}/series/{series}/instances/{instance}/frames/{list}/rendered": {
+            "get": rendered_get(
+                "WADO-RS rendered frames.",
+                vec![study_p.clone(), series_p.clone(), inst_p.clone(), path_param("list", "1-based comma-separated frame numbers.")]
+            )
+        },
+        "/dicom-web/studies/{study}/series/{series}/instances/{instance}/frames/{frame}/thumbnail": {
+            "get": rendered_get(
+                "WADO-RS 128px thumbnail of a single frame.",
+                vec![study_p, series_p, inst_p, path_param("frame", "1-based frame number.")]
+            )
+        }
+    })
+}
+
+fn build_schemas() -> Value {
+    json!({
+        "FrameInfo": {
+            "type": "object",
+            "required": [
+                "rows", "columns", "bitsAllocated", "bitsStored",
+                "samplesPerPixel", "pixelRepresentation",
+                "photometricInterpretation", "transferSyntax",
+                "rescaleSlope", "rescaleIntercept"
+            ],
+            "properties": {
+                "rows": { "type": "integer", "minimum": 0 },
+                "columns": { "type": "integer", "minimum": 0 },
+                "bitsAllocated": { "type": "integer", "minimum": 0 },
+                "bitsStored": { "type": "integer", "minimum": 0 },
+                "samplesPerPixel": { "type": "integer", "minimum": 0 },
+                "pixelRepresentation": { "type": "integer", "minimum": 0 },
+                "photometricInterpretation": { "type": "string" },
+                "transferSyntax": { "type": "string" },
+                "rescaleSlope": { "type": "number" },
+                "rescaleIntercept": { "type": "number" },
+                "windowCenter": { "type": ["number", "null"] },
+                "windowWidth": { "type": ["number", "null"] }
+            }
+        },
+        "SeriesSummary": {
+            "type": "object",
+            "required": ["uid", "sliceCount", "first"],
+            "properties": {
+                "uid": { "type": "string" },
+                "description": { "type": ["string", "null"] },
+                "modality": { "type": ["string", "null"] },
+                "sliceCount": { "type": "integer", "minimum": 0 },
+                "first": { "$ref": "#/components/schemas/FrameInfo" }
+            }
+        },
+        "StudyStatusRow": {
+            "type": "object",
+            "required": [
+                "study_uid", "patient_id", "series_count", "instance_count",
+                "size_bytes", "stable", "created_at", "updated_at"
+            ],
+            "properties": {
+                "study_uid": { "type": "string" },
+                "patient_id": { "type": "string" },
+                "patient_name": { "type": ["string", "null"] },
+                "study_date": { "type": ["string", "null"] },
+                "study_description": { "type": ["string", "null"] },
+                "series_count": { "type": "integer" },
+                "instance_count": { "type": "integer" },
+                "size_bytes": { "type": "integer" },
+                "stable": { "type": "boolean" },
+                "stable_at": { "type": ["string", "null"] },
+                "created_at": { "type": "string" },
+                "updated_at": { "type": "string" }
+            }
+        },
+        "StudyStableEvent": {
+            "type": "object",
+            "required": [
+                "study_instance_uid", "patient_id",
+                "series_count", "instance_count", "stable_at"
+            ],
+            "properties": {
+                "study_instance_uid": { "type": "string" },
+                "patient_id": { "type": "string" },
+                "patient_name": { "type": ["string", "null"] },
+                "study_date": { "type": ["string", "null"] },
+                "study_description": { "type": ["string", "null"] },
+                "series_count": { "type": "integer" },
+                "instance_count": { "type": "integer" },
+                "stable_at": { "type": "string" }
+            }
+        },
+        "StoredEvent": {
+            "type": "object",
+            "required": ["series_instance_uid", "sop_instance_uid"],
+            "properties": {
+                "series_instance_uid": { "type": "string" },
+                "sop_instance_uid": { "type": "string" }
+            }
+        },
+        "WebhookEnvelope": {
+            "type": "object",
+            "required": ["id", "event", "timestamp", "data"],
+            "properties": {
+                "id": { "type": "string", "pattern": "^[0-9a-f]{32}$" },
+                "event": { "type": "string", "enum": ["instance.stored", "study.stable"] },
+                "timestamp": { "type": "integer", "minimum": 0 },
+                "data": {
+                    "oneOf": [
+                        { "$ref": "#/components/schemas/StoredEvent" },
+                        { "$ref": "#/components/schemas/StudyStableEvent" }
+                    ]
+                }
+            }
+        },
+        "IngestInstanceResponse": {
+            "type": "object",
+            "required": ["status", "sopInstanceUid", "seriesInstanceUid", "studyInstanceUid"],
+            "properties": {
+                "status": { "type": "string", "enum": ["stored", "duplicate", "replaced"] },
+                "sopInstanceUid": { "type": "string" },
+                "seriesInstanceUid": { "type": "string" },
+                "studyInstanceUid": { "type": "string" }
+            }
+        },
+        "ArchiveJobView": {
+            "type": "object",
+            "required": ["job", "upload_id", "name", "status", "counts", "bytes_expanded", "entries_seen", "entries", "patients", "nifti"],
+            "properties": {
+                "job": { "type": "string" },
+                "upload_id": { "type": "integer" },
+                "name": { "type": "string" },
+                "status": { "type": "string" },
+                "reason": { "type": ["string", "null"] },
+                "counts": { "type": "object" },
+                "bytes_expanded": { "type": "integer" },
+                "entries_seen": { "type": "integer" },
+                "entries": { "type": "array", "items": { "type": "object" } },
+                "patients": { "type": "array", "items": { "type": "object" } },
+                "nifti": { "type": "object" }
+            }
+        },
+        "MetricsSample": {
+            "type": "object",
+            "required": ["sampled_at_ms", "uptime_secs", "process", "storage", "ingest", "connections"],
+            "properties": {
+                "sampled_at_ms": { "type": "integer" },
+                "uptime_secs": { "type": "integer" },
+                "process": { "type": "object" },
+                "storage": { "type": "object" },
+                "ingest": { "type": "object" },
+                "connections": { "type": "object" }
+            }
+        },
+        "MetricsSnapshot": {
+            "type": "object",
+            "required": ["pid", "version", "http_addr", "sampled_at_ms", "uptime_secs", "process", "storage", "ingest", "connections"],
+            "properties": {
+                "pid": { "type": "integer" },
+                "version": { "type": "string" },
+                "http_addr": { "type": "string" },
+                "dimse_addr": { "type": ["string", "null"] },
+                "sampled_at_ms": { "type": "integer" },
+                "uptime_secs": { "type": "integer" },
+                "process": { "type": "object" },
+                "storage": { "type": "object" },
+                "ingest": { "type": "object" },
+                "connections": { "type": "object" }
+            }
+        },
+        "ErrorResponse": {
+            "type": "object",
+            "required": ["error", "status"],
+            "properties": {
+                "error": { "type": "string" },
+                "status": { "type": "integer" }
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::{StatusCode, header};
+    use http_body_util::BodyExt;
+
+    use super::*;
+
+    #[test]
+    fn openapi_spec_is_valid_3_1_0_with_all_routes_and_schemas() {
+        let spec = openapi_spec();
+        assert_eq!(spec["openapi"], "3.1.0");
+        assert!(spec["info"]["title"].is_string());
+
+        let paths = spec["paths"].as_object().expect("paths object");
+        for required in [
+            "/api/series",
+            "/api/series/{uid}",
+            "/api/series/{uid}/frames/{index}",
+            "/api/series/{uid}/stream",
+            "/api/studies",
+            "/api/studies/{uid}",
+            "/api/events/studies",
+            "/api/instances",
+            "/api/archives",
+            "/api/archives/{job}",
+            "/api/metrics",
+            "/api/metrics/history",
+            "/api/console/series",
+            "/openapi.json",
+            "/dicom-web/studies",
+            "/dicom-web/series",
+            "/dicom-web/instances",
+            "/dicom-web/studies/{study}/series",
+            "/dicom-web/studies/{study}/instances",
+            "/dicom-web/studies/{study}/series/{series}/instances",
+            "/dicom-web/studies/{study}/metadata",
+            "/dicom-web/studies/{study}/series/{series}/metadata",
+            "/dicom-web/studies/{study}/series/{series}/instances/{instance}/metadata",
+            "/dicom-web/studies/{study}",
+            "/dicom-web/studies/{study}/series/{series}",
+            "/dicom-web/studies/{study}/series/{series}/instances/{instance}",
+            "/dicom-web/studies/{study}/series/{series}/instances/{instance}/frames/{list}",
+            "/dicom-web/studies/{study}/series/{series}/instances/{instance}/bulk/{path}",
+            "/dicom-web/studies/{study}/rendered",
+            "/dicom-web/studies/{study}/thumbnail",
+            "/dicom-web/studies/{study}/series/{series}/rendered",
+            "/dicom-web/studies/{study}/series/{series}/thumbnail",
+            "/dicom-web/studies/{study}/series/{series}/instances/{instance}/rendered",
+            "/dicom-web/studies/{study}/series/{series}/instances/{instance}/thumbnail",
+            "/dicom-web/studies/{study}/series/{series}/instances/{instance}/frames/{list}/rendered",
+            "/dicom-web/studies/{study}/series/{series}/instances/{instance}/frames/{frame}/thumbnail",
+        ] {
+            assert!(paths.contains_key(required), "missing path {required}");
+        }
+
+        // STOW-RS shares /dicom-web/studies and /dicom-web/studies/{study} with GET.
+        assert!(paths["/dicom-web/studies"]["get"].is_object());
+        assert!(paths["/dicom-web/studies"]["post"].is_object());
+        assert!(paths["/dicom-web/studies/{study}"]["get"].is_object());
+        assert!(paths["/dicom-web/studies/{study}"]["post"].is_object());
+
+        let schemas = spec["components"]["schemas"]
+            .as_object()
+            .expect("schemas object");
+        for schema in [
+            "SeriesSummary",
+            "FrameInfo",
+            "StudyStatusRow",
+            "StudyStableEvent",
+            "StoredEvent",
+            "WebhookEnvelope",
+        ] {
+            assert!(schemas.contains_key(schema), "missing schema {schema}");
+        }
+    }
+
+    #[tokio::test]
+    async fn get_openapi_returns_json_200() {
+        let res = get_openapi().await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let ct = res
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(ct.contains("application/json"), "content-type was {ct:?}");
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        let parsed: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(parsed["openapi"], "3.1.0");
+    }
+}

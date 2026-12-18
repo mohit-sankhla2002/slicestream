@@ -1,0 +1,25 @@
+[package]
+name = "slicestream-ffi"
+description = "C ABI bindings for slicestream DICOM series reading, rendering, and transcoding."
+readme = "../../README.md"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+serde_json = "1.0.154"
+slicestream-codec = { path = "../slicestream-codec", version = "0.1.0" }
+slicestream-core = { path = "../slicestream-core", version = "0.1.0" }
+
+[dev-dependencies]
+dicom-core = "0.10.1"
+dicom-dictionary-std = { version = "0.10.1", features = ["sop-class"] }
+dicom-object = "0.10.1"
+tempfile = "3"

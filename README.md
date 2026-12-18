@@ -2,13 +2,16 @@
 
 **A fast, memory-safe DICOM server in Rust that streams slices to the browser in the order the user scrolls through them.**
 
-> Status: early (v0.1, M4 complete). The streaming core, progressive HTJ2K
-> codec pipeline, and browser WASM decoder work end to end, with a browser test
-> console. Instances can be stored over STOW-RS, a single-file upload, or DIMSE
-> C-STORE (on local disk or S3/GCS/Azure object storage with a local LRU cache),
-> and read back over DICOMweb (QIDO-RS and WADO-RS, including `/rendered`,
-> `/thumbnail`, and on-demand frame transcoding) or DIMSE Query/Retrieve
-> (C-FIND, C-MOVE, C-GET), so [OHIF](#use-with-ohif) and standard
+> Status: early (v0.1, M5 complete). The streaming core, progressive HTJ2K
+> codec pipeline, browser WASM decoder, and language/viewer integrations work end
+> to end, with a browser test console. Instances can be stored over STOW-RS, a
+> single-file upload, or DIMSE C-STORE (on local disk or S3/GCS/Azure object
+> storage with a local LRU cache), read back over DICOMweb (QIDO-RS and WADO-RS,
+> including `/rendered`, `/thumbnail`, and on-demand frame transcoding) or DIMSE
+> Query/Retrieve (C-FIND, C-MOVE, C-GET), and integrated via the OpenAPI 3.1.0
+> spec (`/openapi.json`), `@slicestream/cornerstone-loader` (`useSlicestream`),
+> TypeScript/Go/Python clients, C ABI (`slicestream-ffi`), and HMAC-SHA256
+> webhooks (`[webhooks]`), so [OHIF](#use-with-ohif) and standard
 > PACS/modalities work with no plugin. Study stability tracking
 > (`GET /api/studies`, SSE `study_stable` events) is included.
 > Not for clinical use.
@@ -89,14 +92,27 @@ JPEG 2000 Part 1 and JPEG XL remain unimplemented.
   with limits against zip bombs.
 - `slicestream-dimse`: a DIMSE SCP supporting C-ECHO, C-STORE, C-FIND, C-MOVE,
   and C-GET (default port 11112).
-- `slicestream-server`: an axum server with a JSON API, single-frame HTTP fetch,
-  study stability endpoints (`GET /api/studies`, `GET /api/studies/{uid}`, and
-  the `GET /api/events/studies` SSE stream), and a WebSocket stream that changes
-  its send order on every scroll event. It also accepts STOW-RS uploads, serves
-  the DICOMweb read routes (QIDO-RS search; WADO-RS instances, metadata, frames
-  with on-demand transcoding, bulk data, `/rendered`, and `/thumbnail`), and
-  runs the DIMSE SCP. The series list comes from the storage index, so new
-  instances are streamable at once.
+- `slicestream-server`: an axum server with a JSON API, an OpenAPI 3.1.0 spec
+  (`GET /openapi.json`), single-frame HTTP fetch, study stability endpoints
+  (`GET /api/studies`, `GET /api/studies/{uid}`, and the `GET /api/events/studies`
+  SSE stream), outbound HMAC-SHA256 webhooks (`[webhooks]`), and a WebSocket
+  stream that changes its send order on every scroll event. It also accepts
+  STOW-RS uploads, serves the DICOMweb read routes (QIDO-RS search; WADO-RS
+  instances, metadata, frames with on-demand transcoding, bulk data, `/rendered`,
+  and `/thumbnail`), and runs the DIMSE SCP. The series list comes from the
+  storage index, so new instances are streamable at once.
+- `slicestream-ffi`: C ABI library (`cdylib`, `staticlib`, `rlib`) and
+  `include/slicestream.h` header for opening DICOM series directories, reading
+  frame payloads, rendering JPEG/PNG images with windowing, and transcoding
+  frames in-process.
+- `packages/cornerstone` (`@slicestream/cornerstone-loader`): zero-dependency
+  Cornerstone3D `slicestream:` image loader, WebSocket `StreamPool`, LRU frame
+  cache, progressive HTJ2K chunk reassembly, `bindStackNewImage`, and
+  `useSlicestream` React hook (`createUseSlicestream(React)`).
+- Language clients (`clients/typescript`, `clients/go`, `bindings/python`):
+  zero-dependency TypeScript (`@slicestream/client`), Go stdlib, and Python
+  (`SlicestreamClient` HTTP/DICOMweb client plus `ctypes` FFI `Series` bindings)
+  packages backed by `GET /openapi.json` (`docs/openapi.json`).
 - `web/`: a dependency-free browser test console, served by the server itself:
   - **Upload**: drop files or a folder and send them one request each, over
     STOW-RS or as single files, with an optional bearer token.
@@ -179,6 +195,7 @@ Every setting has a default. To change them, copy
 | GET | `/api/metrics` | Latest process, storage, ingest and connection numbers. Off with `metrics_enabled = false`, which also turns off the console's metrics and series panels. |
 | GET | `/api/metrics/history` | The last 300 one-second samples, oldest first |
 | GET | `/api/console/series` | Every series with study and patient details, for the test console |
+| GET | `/openapi.json` | OpenAPI 3.1.0 specification (static copy at `docs/openapi.json`) |
 | GET (WS) | `/api/series/{uid}/stream` | Scroll-aware frame stream. See [docs/PROTOCOL.md](docs/PROTOCOL.md). |
 | GET | `/dicom-web/studies` | QIDO-RS: search for studies |
 | GET | `/dicom-web/series` | QIDO-RS: search for series of all studies |
@@ -283,6 +300,98 @@ check_interval_secs = 5
 
 See [docs/CONFORMANCE.md](docs/CONFORMANCE.md#object-storage-and-tiered-cache)
 for key layout, multipart streaming, cache behavior, and stability rules.
+
+## Integrations
+
+### Cornerstone3D loader and `useSlicestream`
+
+[`packages/cornerstone`](packages/cornerstone/README.md) publishes
+`@slicestream/cornerstone-loader`, a zero-dependency Cornerstone3D image loader
+and React hook for the `SLS1` WebSocket protocol ([docs/PROTOCOL.md](docs/PROTOCOL.md)):
+
+```js
+import React from "react";
+import { imageLoader } from "@cornerstonejs/core";
+import {
+  registerSlicestreamLoader,
+  bindStackNewImage,
+  createUseSlicestream,
+} from "@slicestream/cornerstone-loader";
+
+const loader = registerSlicestreamLoader(imageLoader, {
+  baseUrl: "http://127.0.0.1:8080",
+  maxCacheSlices: 256,
+  progressive: false, // or true with an htj2kDecoder for progressive HTJ2K
+});
+const useSlicestream = createUseSlicestream(React);
+
+// Bind viewport STACK_NEW_IMAGE events (or use useSlicestream in React):
+const unbind = bindStackNewImage(viewportElement, loader);
+```
+
+Image IDs use either `slicestream://host:port/series/<uid>/slice/<index>` or the
+relative form `slicestream:<uid>/<index>`.
+
+### OpenAPI and TypeScript / Go / Python clients
+
+- **OpenAPI 3.1.0:** served live at `GET /openapi.json` and checked in at
+  [`docs/openapi.json`](docs/openapi.json).
+- **TypeScript (`@slicestream/client`):** zero-dependency ESM/TypeScript client in
+  [`clients/typescript`](clients/typescript/README.md) (`SlicestreamClient`,
+  `SlicestreamHttpError`) wrapping `/api/*` and DICOMweb (QIDO-RS, WADO-RS,
+  STOW-RS).
+- **Go (`github.com/mohit-sankhla2002/slicestream/clients/go/slicestream`):**
+  stdlib-only Go client in [`clients/go`](clients/go/README.md)
+  (`slicestream.NewClient`, `ListSeries`, `GetFrame`, `ListStudies`,
+  `QIDOStudies`, `WADORendered`).
+- **Python (`slicestream`):** zero-dependency Python 3.10+ package in
+  [`bindings/python`](bindings/python/README.md) providing both
+  `SlicestreamClient` (stdlib `urllib.request` HTTP/DICOMweb client) and
+  `Series` / `version` (`ctypes` bindings to `libslicestream_ffi`).
+
+### C ABI (`slicestream-ffi`)
+
+[`crates/slicestream-ffi`](crates/slicestream-ffi/include/slicestream.h) builds
+`cdylib`, `staticlib`, and `rlib` targets with a C header at
+`crates/slicestream-ffi/include/slicestream.h`:
+
+- `slicestream_series_open` / `slicestream_series_free` — open a directory as an
+  opaque `SlicestreamSeries *` handle.
+- `slicestream_series_slice_count` / `slicestream_series_summary_json` — inspect
+  slice count and series metadata JSON.
+- `slicestream_series_read_frame` — read raw/encapsulated frame bytes and
+  `FrameInfo` JSON.
+- `slicestream_render_frame` — decode and rasterize a slice to JPEG or PNG with
+  optional VOI windowing and `max_dim` scaling.
+- `slicestream_transcode_frame` — transcode a slice to Explicit VR LE, RLE
+  Lossless, JPEG Baseline, JPEG-LS Lossless/Near-Lossless, or HTJ2K
+  Lossless/Lossy.
+
+### Outbound webhooks
+
+Configure `[webhooks]` in `slicestream.toml` to deliver signed JSON `POST`
+events for `instance.stored` and `study.stable`:
+
+```toml
+[webhooks]
+enabled = true
+
+[[webhooks.endpoints]]
+url = "https://hooks.example.org/dicom"
+events = ["instance.stored", "study.stable"]
+secret = "whsec_..."
+timeout_secs = 10
+max_retries = 3
+
+[webhooks.endpoints.headers]
+X-Api-Key = "token-123"
+```
+
+Deliveries carry `X-Slicestream-Event`, `X-Slicestream-Delivery`, and
+`X-Slicestream-Signature` (`sha256=<hex>` HMAC-SHA256 of the raw body), use a
+256-item queue per endpoint with exponential backoff on transport/429/5xx
+failures, and bypass proxy env vars for loopback URLs. See
+[docs/CONFORMANCE.md](docs/CONFORMANCE.md#outbound-webhooks) for full details.
 
 ## Use with OHIF
 
@@ -491,12 +600,18 @@ crates/slicestream-archive  archive walking (ZIP/7z/RAR/tar/gzip), NIfTI header 
 crates/slicestream-codec    HTJ2K (lossless/lossy, openjph-core), JPEG-LS (.80/.81), RLE, JPEG Baseline, transcoding, PNG/JPEG rendering
 crates/slicestream-wasm     in-browser WASM HTJ2K decoder and grayscale windowing (openjph-core)
 crates/slicestream-dimse    DIMSE C-ECHO / C-STORE / C-FIND / C-MOVE / C-GET SCP
+crates/slicestream-ffi      C ABI bindings and include/slicestream.h header
 crates/slicestream-server   reference HTTP + WebSocket server (axum/tokio)
+packages/cornerstone        @slicestream/cornerstone-loader (WS image loader + React hook)
+clients/typescript          @slicestream/client (zero-dependency TypeScript/ESM client)
+clients/go                  Go stdlib HTTP & DICOMweb client
+bindings/python             Python ctypes FFI bindings and HTTP/DICOMweb client
 slicestream.example.toml    configuration with every default
 web/                        browser test console (upload, metrics, series, progressive WASM viewer)
 docs/ARCHITECTURE.md        target architecture and roadmap
 docs/PROTOCOL.md            language-neutral wire protocol spec
-docs/CONFORMANCE.md         DICOM conformance: DIMSE, STOW-RS, DICOMweb read
+docs/CONFORMANCE.md         DICOM conformance: DIMSE, STOW-RS, DICOMweb read, webhooks
+docs/openapi.json           OpenAPI 3.1.0 specification (served at GET /openapi.json)
 scripts/                    interop checks (DCMTK, dicomweb-client) and a benchmark
 ```
 

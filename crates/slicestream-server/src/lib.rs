@@ -30,10 +30,12 @@ pub mod dicomweb;
 pub mod hosts;
 pub mod linking;
 pub mod metrics;
+pub mod openapi;
 mod progressive;
 pub mod routes;
 pub mod stow;
 pub mod stream;
+pub mod webhooks;
 
 pub use catalog::SeriesCatalog;
 use config::{Config, DicomwebConfig, Htj2kConfig, Htj2kMode, HttpConfig};
@@ -86,7 +88,8 @@ pub fn app(state: Arc<AppState>) -> Router {
         .route("/api/series/{uid}/stream", get(stream::stream_series))
         .route("/api/studies", get(routes::list_studies))
         .route("/api/studies/{uid}", get(routes::get_study))
-        .route("/api/events/studies", get(routes::study_events));
+        .route("/api/events/studies", get(routes::study_events))
+        .route("/openapi.json", get(openapi::get_openapi));
     if state.dicomweb.enabled {
         read = read.merge(dicomweb::routes());
     }
@@ -276,6 +279,13 @@ pub async fn start(config: Config, shutdown: CancellationToken) -> anyhow::Resul
             Duration::from_secs(config.stability.check_interval_secs),
         ))
     });
+    let webhooks = (config.webhooks.enabled && !config.webhooks.endpoints.is_empty()).then(|| {
+        webhooks::spawn_dispatcher(
+            Arc::clone(&ingestor),
+            config.webhooks,
+            shutdown.clone(),
+        )
+    });
     if config.dicomweb.enabled && !http_addr.ip().is_loopback() {
         tracing::warn!(
             "DICOMweb read routes are unauthenticated: anyone who can reach {http_addr} can read patient data (see SECURITY.md)"
@@ -386,7 +396,7 @@ pub async fn start(config: Config, shutdown: CancellationToken) -> anyhow::Resul
             let _ = h.await;
         }
         let workers = async {
-            let (backfill, copier, stability) = tokio::join!(
+            let (backfill, copier, stability, webhooks) = tokio::join!(
                 backfill,
                 async {
                     match copier {
@@ -400,15 +410,21 @@ pub async fn start(config: Config, shutdown: CancellationToken) -> anyhow::Resul
                         None => Ok(None),
                     }
                 },
+                async {
+                    match webhooks {
+                        Some(w) => w.await.map(Some),
+                        None => Ok(None),
+                    }
+                },
             );
-            drop((backfill, copier, stability));
+            drop((backfill, copier, stability, webhooks));
         };
         if tokio::time::timeout(HTTP_SHUTDOWN_GRACE, workers)
             .await
             .is_err()
         {
             tracing::warn!(
-                "metadata backfill, HTJ2K copy, or study stability worker still running after the grace period"
+                "metadata backfill, HTJ2K copy, study stability, or webhook worker still running after the grace period"
             );
         }
         http_result.and(dimse_result)

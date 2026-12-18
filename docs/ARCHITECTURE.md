@@ -44,9 +44,12 @@ slicestream-dicomweb   QIDO-RS parsing, Accept negotiation, multipart      (exis
 slicestream-dimse      C-ECHO/C-STORE/C-FIND/C-MOVE/C-GET SCP              (exists)
 slicestream-codec      lossless/lossy HTJ2K, JPEG-LS (.80/.81), RLE Lossless, JPEG Baseline, /rendered PNG/JPEG rasterization (exists; JPEG 2000 Part 1 / JPEG XL future)
 slicestream-wasm       in-browser WASM HTJ2K decoder via vendored openjph-core (exists)
-slicestream-ffi        C ABI + cbindgen header                             planned
-bindings/python        PyO3 package                                        planned
-packages/cornerstone   npm: Cornerstone3D image loader for the WS stream   planned
+slicestream-ffi        C ABI + include/slicestream.h                     (exists)
+bindings/python        ctypes FFI bindings + HTTP/DICOMweb client          (exists)
+packages/cornerstone   npm: @slicestream/cornerstone-loader (WS + React)   (exists)
+clients/typescript     npm: @slicestream/client (HTTP + DICOMweb)          (exists)
+clients/go             Go stdlib HTTP + DICOMweb client                    (exists)
+docs/openapi.json      OpenAPI 3.1.0 spec (served at GET /openapi.json)    (exists)
 ```
 
 ## Integration with Cornerstone3D in React
@@ -64,20 +67,26 @@ Two levels, so teams can adopt step by step:
    `slicestream:` image loader scheme. It opens one WebSocket per series and
    reports the viewport's current image index (from the `STACK_NEW_IMAGE`
    event) as the cursor. It resolves Cornerstone image-load promises from the
-   frame cache. A `useSlicestream(seriesUid)` React hook will wrap this.
+   frame cache. A `useSlicestream(seriesUid)` React hook (created via
+   `createUseSlicestream(React)`) wraps this.
 
 ## Integration with backends in other languages
 
 - **As a service:** run the binary or the Docker image, then call DICOMweb or
-  REST from any language. We will publish the OpenAPI spec and generated
-  clients (TypeScript, Python, Go, Java).
+  REST from any language. The OpenAPI 3.1.0 spec is served at
+  `GET /openapi.json` (and checked in at `docs/openapi.json`), alongside
+  zero-dependency TypeScript (`clients/typescript`), Go (`clients/go`), and
+  Python (`bindings/python`) clients (Java planned).
 - **As a sidecar:** your app server keeps auth and business logic. slicestream
-  handles DICOM. A JWT/OIDC verifier plus a webhook for authorization decisions
-  keep the two in sync.
-- **Embedded:** load `libslicestream` through the C ABI, or use the Python and
-  Node packages, to index or extract frames in-process.
-- **Events:** webhooks and an optional NATS/Kafka sink for "instance stored",
-  "study stable" and other events.
+  handles DICOM. A JWT/OIDC verifier (M6) plus webhooks (`[webhooks]`) keep
+  the two in sync.
+- **Embedded:** load `libslicestream_ffi` through the C ABI
+  (`crates/slicestream-ffi` and `include/slicestream.h`), or use the Python
+  package (`bindings/python`), to index series or read, render, and transcode
+  frames in-process.
+- **Events:** outbound HMAC-SHA256 webhooks (`[webhooks]`) for
+  `instance.stored` and `study.stable`, plus `GET /api/events/studies` SSE
+  (and an optional NATS/Kafka sink in the future).
 
 ## Roadmap
 
@@ -143,8 +152,15 @@ packet-header fix is proposed upstream as knopkem/openjph-rs#3; the resolution
 boundaries and skipped-resolution IDWT patches are not proposed yet. The build
 needs no C or C++ toolchain.
 
-**M5 — Integrations.** `@slicestream/cornerstone-loader` with a React hook,
-OpenAPI and generated clients, C ABI, Python bindings, webhooks.
+**M5 — Integrations (done).** `@slicestream/cornerstone-loader` and its
+`useSlicestream` React hook (`createUseSlicestream(React)` in
+`packages/cornerstone`), an OpenAPI 3.1.0 specification (`GET /openapi.json`
+and static `docs/openapi.json`), zero-dependency TypeScript
+(`clients/typescript`) and Go (`clients/go`) clients, a C ABI crate
+(`crates/slicestream-ffi` with `include/slicestream.h`), Python `ctypes`
+bindings and HTTP/DICOMweb client (`bindings/python`), and outbound
+HMAC-SHA256 webhooks (`[webhooks]`) for `instance.stored` and `study.stable`
+events.
 
 **M6 — Production.** OIDC/JWT auth, audit log (ATNA), Prometheus metrics,
 credit-based flow control on the stream, an LRU frame cache, Helm chart, and

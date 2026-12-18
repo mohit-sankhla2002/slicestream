@@ -256,6 +256,7 @@ the final response includes a dataset containing `(0008,0058)`.
 | `POST /api/instances` | One Part-10 file, `Content-Type: application/dicom`. Returns JSON with `status` (`stored`, `duplicate`, ...). |
 | `POST /api/archives` | An archive, NIfTI or DICOM file as the raw body. Returns 202 with a job id. See [Archive ingest](#archive-ingest). |
 | `GET /api/archives/{job}` | Progress and results of an archive job. |
+| `GET /openapi.json` | OpenAPI 3.1.0 specification (`application/json`; static copy at `docs/openapi.json`). |
 
 STOW-RS requests use `Content-Type: multipart/related; type="application/dicom"`.
 Responses are `application/dicom+json` and hold (0008,1190) RetrieveURL,
@@ -713,6 +714,13 @@ body early; the client sees a broken stream.
 | `[stability] enabled` | `true` |
 | `[stability] stable_age_secs` | 60 |
 | `[stability] check_interval_secs` | 5 |
+| `[webhooks] enabled` | `false` |
+| `[webhooks] endpoints` | empty |
+| `[[webhooks.endpoints]] events` | `["instance.stored", "study.stable"]` (accepts `"instance.stored"`, `"study.stable"`, `"*"`) |
+| `[[webhooks.endpoints]] secret` | unset (HMAC-SHA256 signing disabled when unset) |
+| `[[webhooks.endpoints]] timeout_secs` | `10` (per-attempt HTTP timeout; at least 1) |
+| `[[webhooks.endpoints]] max_retries` | `3` (retries after the initial failed attempt) |
+| `[[webhooks.endpoints]] headers` | empty (custom HTTP headers added to every delivery) |
 | `[http] max_request_bytes` | 17179869184 (16 GiB) |
 | `[http] cors_allowed_origins` | empty (no CORS) |
 | `[http] allowed_hosts` | empty (loopback names and the host of `addr`) |
@@ -865,6 +873,90 @@ When `[stability] enabled = true` (default), a background checker polls every
   `study_stable` event is broadcast on the `GET /api/events/studies` SSE stream.
   Current stability status and counts are exposed via `GET /api/studies`
   (`?stable=true|false`, `limit`, `offset`) and `GET /api/studies/{uid}`.
+
+## OpenAPI specification
+
+`GET /openapi.json` returns an OpenAPI 3.1.0 document (`application/json`)
+describing the HTTP REST, SSE, WebSocket, and DICOMweb (QIDO-RS, WADO-RS,
+STOW-RS) endpoints and JSON schemas. It is mounted on the read router (subject
+to `[http] allowed_hosts` and `[http] cors_allowed_origins`, with no
+authentication). A static copy generated from the server spec is checked in at
+[`docs/openapi.json`](openapi.json).
+
+## Outbound webhooks
+
+When `[webhooks] enabled = true` and at least one `[[webhooks.endpoints]]`
+entry is configured, a background dispatcher subscribes at startup to
+`Ingestor` events and delivers signed JSON `POST` requests to matching
+endpoints.
+
+**Subscribed events.** Each endpoint lists one or more values in `events`:
+
+- `instance.stored`: emitted when an instance is stored or scanned, with `data`
+  carrying `series_instance_uid` and `sop_instance_uid`.
+- `study.stable`: emitted when a study transitions to stable, with `data`
+  carrying `study_instance_uid`, `patient_id`, `patient_name`, `study_date`,
+  `study_description`, `series_count`, `instance_count`, and `stable_at`.
+- `*`: matches all webhook events.
+
+**Envelope and headers.** Every delivery sends a `WebhookEnvelope` JSON body
+(`Content-Type: application/json`):
+
+```json
+{
+  "id": "0123456789abcdef0123456789abcdef",
+  "event": "instance.stored",
+  "timestamp": 1760000000,
+  "data": {
+    "series_instance_uid": "1.2.3.4",
+    "sop_instance_uid": "1.2.3.4.5"
+  }
+}
+```
+
+- `id`: 32-character lowercase hex delivery identifier.
+- `event`: event name (`"instance.stored"` or `"study.stable"`).
+- `timestamp`: Unix timestamp in seconds when the envelope was constructed.
+- `data`: event-specific JSON payload.
+
+Requests include these headers (in addition to any configured in
+`[webhooks.endpoints.headers]`):
+
+| Header | Value |
+|---|---|
+| `Content-Type` | `application/json` |
+| `X-Slicestream-Event` | Event name (`instance.stored` or `study.stable`) |
+| `X-Slicestream-Delivery` | 32-character lowercase hex delivery ID (matches `WebhookEnvelope.id`) |
+| `X-Slicestream-Signature` | `sha256=<hex>` lowercase HMAC-SHA256 of the raw JSON body using `secret` (omitted when `secret` is unset) |
+
+**Queues, retries, and proxy behavior.**
+
+- Each endpoint runs an independent worker with a bounded queue of `256`
+  deliveries so a slow receiver does not stall other endpoints or ingest; if a
+  queue fills, excess deliveries are dropped with a warning log.
+- Each attempt has a request timeout of `timeout_secs` (default `10 s`). Any
+  `2xx` HTTP status succeeds. Transport errors, `429 Too Many Requests`, and
+  `5xx` responses are retried up to `max_retries` times after the initial
+  attempt (default `3`, up to 4 total attempts); other `4xx` responses fail
+  without retrying.
+- Retry delays use exponential backoff (`100 ms * 2^attempt`, capped at `5 s`).
+- Endpoints targeting loopback hosts (`localhost`, `127.0.0.1`, or `::1` /
+  `[::1]`) use a direct HTTP client (`no_proxy()`) so local listeners bypass
+  proxy environment variables; all other URLs use the standard proxy-aware
+  client.
+- On shutdown, the dispatcher stops accepting new events and drains queued
+  deliveries for up to `5 s` before aborting remaining tasks.
+
+**Secret redaction and validation.**
+
+- `WebhookEndpoint`'s `Debug` representation redacts `secret` as `***` so
+  secrets are not exposed in debug output.
+- Configuration validation (`Config::validate`) checks every entry in
+  `[[webhooks.endpoints]]` regardless of `enabled`: `url` must start with
+  `http://` or `https://` and include a host, `timeout_secs >= 1`, `events`
+  must be non-empty with valid event names (`"instance.stored"`,
+  `"study.stable"`, or `"*"`), `[webhooks.endpoints.headers]` entries must be
+  valid HTTP header names and values, and unknown TOML keys are rejected.
 
 ## Interoperability testing
 
