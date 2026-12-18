@@ -26,6 +26,18 @@ pub struct Config {
     pub htj2k: Htj2kConfig,
     pub stability: StabilityConfig,
     pub webhooks: WebhooksConfig,
+    /// `[metrics]`: Prometheus `GET /metrics` exposition.
+    #[serde(default)]
+    pub metrics: crate::prometheus::MetricsConfig,
+    /// `[frame_cache]`: in-memory LRU cache of frame bytes.
+    #[serde(default)]
+    pub frame_cache: crate::frame_cache::FrameCacheConfig,
+    /// `[auth]`: bearer authentication (OIDC/JWT and static API tokens).
+    #[serde(default)]
+    pub auth: crate::auth::AuthConfig,
+    /// `[audit]`: ATNA audit trail.
+    #[serde(default)]
+    pub audit: crate::audit::AuditConfig,
 }
 
 impl Config {
@@ -50,6 +62,10 @@ impl Config {
             .validate()
             .map_err(|m| anyhow::anyhow!("{m}"))?;
         self.dimse.validate().map_err(|m| anyhow::anyhow!("{m}"))?;
+        self.auth
+            .validate(&self.http)
+            .map_err(|m| anyhow::anyhow!("{m}"))?;
+        self.audit.validate().map_err(|m| anyhow::anyhow!("{m}"))?;
         if let Some(url) = &self.http.public_url
             && !has_http_host(url)
         {

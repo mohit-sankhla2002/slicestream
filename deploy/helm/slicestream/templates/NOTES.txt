@@ -1,0 +1,36 @@
+SliceStream has been deployed into namespace {{ .Release.Namespace }}.
+
+1. HTTP API, DICOMweb, WebSocket streams and demo viewer:
+{{- if .Values.ingress.enabled }}
+{{- range $host := .Values.ingress.hosts }}
+  {{- range .paths }}
+  http{{ if $.Values.ingress.tls }}s{{ end }}://{{ $host.host }}{{ .path }}
+  {{- end }}
+{{- end }}
+{{- else }}
+  kubectl --namespace {{ .Release.Namespace }} port-forward svc/{{ include "slicestream.fullname" . }} {{ .Values.service.httpPort }}:{{ .Values.service.httpPort }}
+  Open http://localhost:{{ .Values.service.httpPort }}/
+{{- end }}
+
+{{- if include "slicestream.dimseEnabled" . }}
+{{- $dimse := .Values.config.dimse | default dict }}
+
+2. DIMSE SCP (AE Title: {{ $dimse.ae_title | default "SLICESTREAM" }}):
+{{- if .Values.dimseService.enabled }}
+  Dedicated {{ .Values.dimseService.type }} service: {{ include "slicestream.fullname" . }}-dimse (port {{ .Values.dimseService.port }})
+  kubectl --namespace {{ .Release.Namespace }} get svc {{ include "slicestream.fullname" . }}-dimse
+{{- else }}
+  In-cluster service: {{ include "slicestream.fullname" . }}.{{ .Release.Namespace }}.svc.{{ .Values.clusterDomain }}:{{ .Values.service.dimsePort }}
+  (Set dimseService.enabled=true to expose DIMSE outside the cluster.)
+{{- end }}
+{{- end }}
+
+{{- if not .Values.persistence.enabled }}
+
+WARNING: persistence.enabled is false. The archive is stored on an emptyDir
+volume and will be lost when the pod restarts.
+{{- end }}
+
+Storage reminder: one SliceStream process owns one storage root (LOCK +
+index.sqlite). Keep replicaCount=1 unless you intentionally shard independent
+archives (see deploy/README.md).

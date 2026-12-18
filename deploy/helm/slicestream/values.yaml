@@ -1,0 +1,400 @@
+# Default values for the SliceStream chart.
+#
+# Storage model (read deploy/README.md before changing replicaCount):
+#   One process owns a storage root (it takes the root's LOCK file, and keeps
+#   index.sqlite, tmp/ and the remote-object disk cache there). The chart
+#   therefore runs a single-replica StatefulSet: Kubernetes never starts a
+#   replacement pod until the old one is gone, so two servers never share a
+#   root, and the volume claim outlives `helm uninstall`.
+
+nameOverride: ""
+fullnameOverride: ""
+# Labels added to every object.
+commonLabels: {}
+# Used for the fully qualified service names added to [http] allowed_hosts.
+clusterDomain: cluster.local
+
+image:
+  repository: ghcr.io/mohit-sankhla2002/slicestream
+  # Defaults to the chart appVersion.
+  tag: ""
+  # Pin by digest (sha256:...); takes precedence over tag.
+  digest: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+
+# Single writer per storage root: must stay 1 (or 0 to stop the server, for
+# instance to run an offline `slicestream-server import`). See
+# scaling.allowIndependentReplicas for the only multi-replica escape hatch.
+replicaCount: 1
+
+scaling:
+  # Every StatefulSet replica gets its OWN claim and therefore its own,
+  # independent archive (separate index, separate studies). Nothing is
+  # shared or replicated between them. Never combine this with a remote
+  # object-store backend pointing at the same bucket/prefix: each server's
+  # startup recovery treats objects missing from its own index as orphans.
+  # Leave false unless you shard archives deliberately.
+  allowIndependentReplicas: false
+
+# Paths inside the container. The chart forces [http] addr, [http] web_dir,
+# [storage] root and [dimse] addr to match these, so ports, probes and mounts
+# always agree with the configuration file.
+containerPorts:
+  http: 8080
+  dimse: 11112
+webDir: /usr/share/slicestream/web
+configMountPath: /etc/slicestream
+
+# ---------------------------------------------------------------------------
+# slicestream.toml
+#
+# `config` is rendered verbatim to TOML (maps become tables, lists of maps
+# become inline tables, `null` drops a key). The server rejects unknown keys,
+# so only use sections and keys the deployed image understands; see
+# slicestream.example.toml for every key and its default. Keys left out keep
+# their built-in default.
+# ---------------------------------------------------------------------------
+config:
+  storage:
+    max_instance_bytes: 2147483648   # 2 GiB
+    on_duplicate: keep               # keep | overwrite
+    # filesystem | s3 | gcs | azure | memory. With a remote backend only the
+    # blobs move to the bucket: index.sqlite, LOCK, tmp/ and the disk cache
+    # stay on the persistent volume. Credentials: see objectStore below.
+    backend: filesystem
+    # object_store:
+    #   bucket: dicom-archive
+    #   prefix: site-a/
+    #   region: eu-west-1
+    cache:
+      enabled: true
+      max_bytes: 10737418240         # 10 GiB, on the persistent volume
+  http:
+    max_request_bytes: 17179869184   # 16 GiB; keep the ingress body limit >= this
+    cors_allowed_origins: []
+    # Accepted Host headers. allowedHosts.auto appends localhost, the service
+    # and pod DNS names and every ingress host.
+    allowed_hosts: []
+    metrics_enabled: true
+    # Base of Retrieve URLs / BulkDataURIs behind the ingress, e.g.
+    # https://pacs.example.org
+    # public_url: https://pacs.example.org
+  dimse:
+    enabled: true
+    ae_title: SLICESTREAM
+    require_called_ae_title: true
+    allowed_peers: []                # calling AE titles; empty: any
+    max_associations: 64
+    query_retrieve_enabled: true
+    # move_destinations:
+    #   - ae_title: WORKSTATION1
+    #     addr: 10.0.0.12:11112
+  archives:
+    enabled: true
+    max_concurrent_jobs: 2
+  dicomweb:
+    enabled: true
+    max_results: 1000
+  htj2k:
+    mode: background                 # background | on-demand | off
+    workers: 0                       # 0: half the CPUs visible to the container
+  stability:
+    enabled: true
+    stable_age_secs: 60
+  webhooks:
+    enabled: false
+    # endpoints:
+    #   - url: https://hooks.example.org/dicom
+    #     events: ["instance.stored", "study.stable"]
+    #     # secret: put it in secretConfig, not here
+
+  # --- M6 sections. Uncomment only with an image that ships them (the server
+  # --- refuses to start on unknown sections).
+  # auth:
+  #   enabled: true
+  #   mode: oidc                     # off | bearer | oidc
+  #   issuer: https://idp.example.org/realms/pacs
+  #   audience: slicestream
+  #   jwks_cache_secs: 300
+  #   clock_skew_secs: 60
+  #   allow_anonymous_health: true   # keep probe/metrics routes reachable
+  #   # static_tokens: put them in secretConfig
+  # audit:
+  #   enabled: true
+  #   format: atna_xml               # atna_xml | jsonl
+  #   sink: stdout                   # file | stdout | syslog_tcp | syslog_udp
+  #   path: /var/lib/slicestream/audit.log   # when sink = file (persistent volume)
+  #   syslog_addr: ""                # host:port for syslog sinks
+  #   queue_capacity: 4096
+  # cache:
+  #   frames:
+  #     enabled: true
+  #     max_bytes: 268435456         # 256 MiB in RAM: count it in resources.limits.memory
+  # metrics:
+  #   prometheus_enabled: true       # GET /metrics, scraped by the ServiceMonitor
+  #   prometheus_require_auth: false
+  # stream:
+  #   plain_credit_flow: true
+  #   initial_credits: 16
+
+# Sensitive part of the configuration, deep-merged over `config` (lists are
+# replaced, not merged). When non-empty the whole file is rendered into a
+# Secret instead of a ConfigMap. Keep it in an encrypted values file
+# (helm-secrets / SOPS), e.g.:
+#   secretConfig:
+#     http:
+#       stow_token: "..."
+#     webhooks:
+#       endpoints:
+#         - url: https://hooks.example.org/dicom
+#           secret: whsec_...
+#     auth:
+#       static_tokens:
+#         - { token: "...", subject: "router", roles: ["writer"] }
+secretConfig: {}
+
+configFile:
+  # Render the configuration into a Secret even when secretConfig is empty.
+  renderAsSecret: false
+  # Use a complete slicestream.toml from an existing Secret instead of
+  # rendering one (for External Secrets / Sealed Secrets). The chart's forced
+  # keys are NOT applied: set [http] addr = "0.0.0.0:<containerPorts.http>",
+  # web_dir = <webDir>, [storage] root = <persistence.mountPath> and
+  # [dimse] addr yourself.
+  existingSecret: ""
+  existingSecretKey: slicestream.toml
+
+allowedHosts:
+  # Append localhost, 127.0.0.1, [::1], the service, headless-service and pod
+  # DNS names and every ingress host to [http] allowed_hosts. The server
+  # answers 421 to any other Host header, and the probes send
+  # `Host: localhost`, so disable this only if you list those names yourself.
+  auto: true
+  # Extra names, e.g. a load balancer hostname.
+  extra: []
+
+# Remote object-store credentials as environment variables, read by the
+# object_store builders (AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY /
+# AWS_SESSION_TOKEN, GOOGLE_SERVICE_ACCOUNT, AZURE_STORAGE_ACCOUNT_KEY, ...).
+# Prefer workload identity (serviceAccount.annotations) where available.
+objectStore:
+  existingSecret: ""
+
+# Extra environment for the server container.
+extraEnv: []
+#  - name: AWS_REGION
+#    value: eu-west-1
+# envFrom sources, e.g. [{ secretRef: { name: my-secret } }]
+envFrom: []
+
+serviceAccount:
+  create: true
+  name: ""
+  # e.g. eks.amazonaws.com/role-arn or iam.gke.io/gcp-service-account for
+  # object-store access through workload identity.
+  annotations: {}
+  automountServiceAccountToken: false
+
+podAnnotations: {}
+podLabels: {}
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  fsGroup: 65532
+  fsGroupChangePolicy: OnRootMismatch
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  capabilities:
+    drop: ["ALL"]
+  seccompProfile:
+    type: RuntimeDefault
+
+# Open HTTP connections (including WebSocket streams) get 30 s to finish
+# after SIGTERM; keep some headroom on top.
+terminationGracePeriodSeconds: 45
+
+# No CPU limit by default: throttling hurts HTJ2K encoding and streaming
+# latency far more than it protects neighbours. Count the in-memory frame
+# cache ([cache.frames] max_bytes) in the memory limit.
+resources:
+  requests:
+    cpu: 500m
+    memory: 512Mi
+  limits:
+    memory: 4Gi
+
+# Probes. There are no /healthz or /readyz routes yet, so liveness is a TCP
+# check (cheapest, never trips under load) and readiness/startup fetch
+# /openapi.json (served from memory, no storage I/O, public under auth).
+# The Host header must be in allowed_hosts (allowedHosts.auto adds localhost).
+# Switch the paths to /healthz and /readyz once the image serves them.
+livenessProbe:
+  tcpSocket:
+    port: http
+  periodSeconds: 10
+  timeoutSeconds: 3
+  failureThreshold: 6
+readinessProbe:
+  httpGet:
+    path: /openapi.json
+    port: http
+    httpHeaders:
+      - name: Host
+        value: localhost
+  periodSeconds: 10
+  timeoutSeconds: 3
+  failureThreshold: 3
+# Startup covers storage recovery and index migrations: up to 10 minutes.
+startupProbe:
+  httpGet:
+    path: /openapi.json
+    port: http
+    httpHeaders:
+      - name: Host
+        value: localhost
+  periodSeconds: 5
+  timeoutSeconds: 3
+  failureThreshold: 120
+
+persistence:
+  enabled: true
+  # Bind to a pre-provisioned claim instead of a volumeClaimTemplate.
+  existingClaim: ""
+  # Create a standalone, Helm-managed claim (kept on uninstall) instead of
+  # a volumeClaimTemplate. Ignored when existingClaim is set.
+  standalone: false
+  storageClass: ""
+  # ReadWriteOnce is right: one pod writes. Never share the claim between
+  # releases.
+  accessModes: ["ReadWriteOnce"]
+  # Filesystem backend: the whole archive. Remote backends: index.sqlite +
+  # tmp/ uploads + [storage.cache] max_bytes.
+  size: 100Gi
+  annotations: {}
+  mountPath: /var/lib/slicestream
+  # volumeClaimTemplate claims are kept when the release is deleted or
+  # scaled down (Kubernetes >= 1.27, StatefulSetAutoDeletePVC).
+  retentionPolicy:
+    whenDeleted: Retain
+    whenScaled: Retain
+
+# /tmp is the only other writable path (the root filesystem is read-only).
+tmpDir:
+  sizeLimit: 1Gi
+
+service:
+  type: ClusterIP
+  annotations: {}
+  httpPort: 8080
+  dimsePort: 11112
+
+# DIMSE is plain TCP and cannot go through an HTTP ingress. Enable this to
+# expose it on its own (typically LoadBalancer) service for modalities.
+dimseService:
+  enabled: false
+  type: LoadBalancer
+  port: 11112
+  nodePort: null
+  annotations: {}
+  loadBalancerClass: ""
+  loadBalancerSourceRanges: []
+  # Local keeps the modality's source IP visible to the server.
+  externalTrafficPolicy: Local
+
+ingress:
+  enabled: false
+  className: ""
+  # ingress-nginx defaults: stream STOW-RS / archive uploads to the server
+  # unbuffered and unlimited (the server enforces max_request_bytes), stream
+  # responses unbuffered, and keep WebSocket slice streams open for an hour.
+  # Other controllers ignore these; translate them for yours (README).
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-body-size: "0"
+    nginx.ingress.kubernetes.io/proxy-request-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-http-version: "1.1"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+  hosts:
+    - host: pacs.example.org
+      paths:
+        - path: /
+          pathType: Prefix
+  tls: []
+  #  - secretName: pacs-example-org-tls
+  #    hosts: [pacs.example.org]
+
+metrics:
+  serviceMonitor:
+    # Requires the Prometheus Operator CRDs and an image serving GET /metrics
+    # ([metrics] prometheus_enabled).
+    enabled: false
+    path: /metrics
+    interval: 30s
+    scrapeTimeout: 10s
+    labels: {}
+    # Scrape <pod>.<headless-service>:<port> so the Host header is a name in
+    # allowed_hosts (a bare pod IP would get 421 Misdirected Request).
+    usePodDnsName: true
+    scheme: http
+    tlsConfig: {}
+    # e.g. authorization for prometheus_require_auth = true
+    extraEndpointFields: {}
+    relabelings: []
+    metricRelabelings: []
+
+# With one replica, minAvailable: 1 blocks every voluntary eviction (node
+# drains hang) and maxUnavailable: 0 does the same; enable only if you want
+# drains to wait for a manual `kubectl delete pod`.
+podDisruptionBudget:
+  enabled: false
+  maxUnavailable: 0
+  # minAvailable: 1
+
+# Off by default and capped by the single-writer rule: maxReplicas > 1
+# requires scaling.allowIndependentReplicas.
+autoscaling:
+  enabled: false
+  minReplicas: 1
+  maxReplicas: 1
+  targetCPUUtilizationPercentage: 80
+  # targetMemoryUtilizationPercentage: 80
+
+networkPolicy:
+  enabled: false
+  # Peers allowed to reach HTTP (ingress controller, viewers, Prometheus).
+  # Empty: any source.
+  httpFrom: []
+  #  - namespaceSelector:
+  #      matchLabels:
+  #        kubernetes.io/metadata.name: ingress-nginx
+  # Peers allowed to reach DIMSE (modalities). Empty: any source.
+  dimseFrom: []
+  #  - ipBlock:
+  #      cidr: 10.20.0.0/16
+  egress:
+    # Restrict egress. Webhooks, OIDC discovery/JWKS, remote object stores,
+    # C-MOVE destinations and syslog audit sinks all need outbound access:
+    # list them in extraRules. DNS is always allowed.
+    enabled: false
+    extraRules: []
+
+priorityClassName: ""
+nodeSelector: {}
+tolerations: []
+affinity: {}
+topologySpreadConstraints: []
+
+extraVolumes: []
+extraVolumeMounts: []

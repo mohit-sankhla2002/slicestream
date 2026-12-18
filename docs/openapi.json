@@ -442,7 +442,8 @@
     },
     "securitySchemes": {
       "bearerAuth": {
-        "description": "Optional ingest token configured via [http] stow_token.",
+        "bearerFormat": "JWT",
+        "description": "Bearer token (OIDC/JWT or static API token via [auth], or legacy [http] stow_token for ingest).",
         "scheme": "bearer",
         "type": "http"
       }
@@ -820,6 +821,18 @@
               ],
               "type": "string"
             }
+          },
+          {
+            "description": "Set to 'credit' for client-acknowledged credit-based flow control on the plain stream (mutually exclusive with progressive=htj2k).",
+            "in": "query",
+            "name": "flow",
+            "required": false,
+            "schema": {
+              "enum": [
+                "credit"
+              ],
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -827,7 +840,7 @@
             "description": "WebSocket upgrade accepted."
           },
           "400": {
-            "description": "Invalid progressive parameter or HTJ2K disabled."
+            "description": "Invalid progressive or flow parameter, or HTJ2K disabled."
           },
           "403": {
             "description": "WebSocket origin not allowed."
@@ -2559,6 +2572,41 @@
         "summary": "WADO-RS 128px thumbnail of a study.",
         "tags": [
           "DICOMweb WADO-RS"
+        ]
+      }
+    },
+    "/metrics": {
+      "get": {
+        "responses": {
+          "200": {
+            "content": {
+              "text/plain; version=0.0.4; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Prometheus metrics in text exposition format 0.0.4."
+          },
+          "401": {
+            "description": "Missing or invalid Bearer token when [auth] and [metrics] prometheus_require_auth are enabled."
+          },
+          "403": {
+            "description": "Admin role required when [auth] and [metrics] prometheus_require_auth are enabled."
+          },
+          "404": {
+            "description": "Prometheus metrics disabled ([metrics] prometheus_enabled = false)."
+          }
+        },
+        "security": [
+          {},
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Prometheus text exposition metrics (format 0.0.4).",
+        "tags": [
+          "Console"
         ]
       }
     },

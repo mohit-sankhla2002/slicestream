@@ -139,17 +139,22 @@ export function parseImageId(imageId, defaultBaseUrl) {
 }
 
 /**
- * Build the WebSocket stream URL for a series.
+ * Build the WebSocket stream URL for a series. `flow: "credit"` opts the
+ * plain stream in to ack-paced flow control; it is ignored when
+ * `progressive` is set (the progressive stream is always ack-paced).
  *
  * @param {string} baseUrl
  * @param {string} seriesUid
- * @param {{ progressive?: boolean }} [options]
+ * @param {{ progressive?: boolean, flow?: "credit" | null }} [options]
  * @returns {string}
  */
-export function buildStreamUrl(baseUrl, seriesUid, { progressive = false } = {}) {
+export function buildStreamUrl(baseUrl, seriesUid, { progressive = false, flow = null } = {}) {
   const normalized = normalizeBaseUrl(baseUrl);
   if (typeof seriesUid !== "string" || seriesUid.trim().length === 0) {
     throw new Error("seriesUid must be a non-empty string");
+  }
+  if (flow !== null && flow !== undefined && flow !== "credit") {
+    throw new Error('flow must be "credit" or null');
   }
   let wsBase;
   if (/^wss?:\/\//i.test(normalized)) {
@@ -159,7 +164,9 @@ export function buildStreamUrl(baseUrl, seriesUid, { progressive = false } = {})
   } else {
     wsBase = `ws://${normalized}`;
   }
-  const query = progressive ? "?progressive=htj2k" : "";
+  // The progressive stream is always ack-paced; `flow=credit` is plain-only
+  // (the server refuses the combination).
+  const query = progressive ? "?progressive=htj2k" : flow === "credit" ? "?flow=credit" : "";
   return `${wsBase}/api/series/${encodeURIComponent(seriesUid)}/stream${query}`;
 }
 

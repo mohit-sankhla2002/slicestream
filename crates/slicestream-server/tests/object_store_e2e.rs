@@ -197,6 +197,7 @@ impl Harness {
             metrics: Some(metrics),
             gauges,
             archives: None,
+            prod: Default::default(),
         });
 
         let router = app(state);

@@ -519,4 +519,23 @@ mod tests {
         f.on_ack(500, ms(50));
         assert_eq!(f.window(), INITIAL);
     }
+
+    /// The plain stream's credit mode gates whole frames: 32 KiB frames fill
+    /// the initial window exactly, and each acked frame admits one more.
+    #[test]
+    fn whole_frames_fill_the_initial_window_then_wait_for_credit() {
+        const FRAME: u64 = 32_768;
+        let mut f = FlowWindow::new();
+        let mut sent = 0;
+        while f.can_send(FRAME) {
+            f.on_sent(FRAME, ms(0));
+            sent += 1;
+            assert!(sent <= 64, "never blocked");
+        }
+        assert_eq!(sent, INITIAL / FRAME);
+        f.on_ack(FRAME, ms(10));
+        assert!(f.can_send(FRAME));
+        f.on_sent(FRAME, ms(10));
+        assert!(!f.can_send(FRAME));
+    }
 }

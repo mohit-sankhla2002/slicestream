@@ -84,6 +84,7 @@ impl Harness {
             metrics: None,
             gauges: Default::default(),
             archives: None,
+            prod: Default::default(),
         });
         let shutdown = CancellationToken::new();
         let router = app(state);

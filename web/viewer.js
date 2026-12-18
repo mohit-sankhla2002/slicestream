@@ -2,6 +2,7 @@
 // (docs/PROTOCOL.md) and draws native grayscale or progressive HTJ2K frames
 // on a canvas. Scroll with the wheel, arrow keys or the scrub bar; every slice
 // change sends a cursor message so the server streams what is needed next.
+import { creditFromSearch, needsAck, streamQuery } from "./lib/flow.js";
 import { loadHtj2kDecoder } from "./lib/htj2k-wasm.js";
 import {
   HTJ2K_TS,
@@ -92,6 +93,7 @@ export function openViewer(seriesUid) {
     opened: false,
     progressive: false,
     fallbackUsed: false,
+    acking: false, // ack every binary message (progressive or credit mode)
     ackBytes: 0,
     image: null,
   };
@@ -127,7 +129,7 @@ async function startStream(mine) {
 }
 
 function openSocket(mine, progressive) {
-  const query = progressive ? "?progressive=htj2k" : "";
+  const query = streamQuery({ progressive, credit: creditFromSearch(location.search) });
   const ws = new WebSocket(
     `${location.origin.replace(/^http/, "ws")}/api/series/${encodeURIComponent(mine.uid)}/stream${query}`,
   );
@@ -180,6 +182,7 @@ function onText(text) {
   if (msg.type !== "series" || !msg.series) return;
   const series = msg.series;
   s.progressive = msg.progressive === "htj2k";
+  s.acking = needsAck(msg);
   s.total = series.sliceCount ?? 0;
   s.first = series.first ?? null;
   s.cursor = Math.floor(s.total / 2);
@@ -199,7 +202,7 @@ function onText(text) {
 function onFrame(buf) {
   const f = parseFrame(buf);
   if (!f) return;
-  if (s.progressive) {
+  if (s.acking) {
     s.ackBytes += f.data.byteLength;
     sendAck();
   }
@@ -431,6 +434,7 @@ function status() {
   else if (!s.closed) parts.push(s.total ? "waiting for frames" : "connecting");
   if (s.total) parts.push(`${s.frames.size.toLocaleString()}/${s.total.toLocaleString()} cached`);
   if (s.progressive) parts.push("HTJ2K");
+  else if (s.acking) parts.push("credit");
   if (s.closed) parts.push("disconnected");
   el.note.textContent = parts.join(" · ");
 }

@@ -57,6 +57,13 @@ export class SeriesStream {
     }
     this.seriesUid = seriesUid;
     this.progressive = Boolean(options.progressive);
+    if (options.flow !== undefined && options.flow !== null && options.flow !== "credit") {
+      throw new Error('flow must be "credit" or null');
+    }
+    /** Requested plain-stream flow control (`"credit"` or `null`). */
+    this.flow = options.flow ?? null;
+    /** Whether the server confirmed credit mode in its hello. */
+    this.credit = false;
     this.maxCacheSlices =
       Number.isInteger(options.maxCacheSlices) && options.maxCacheSlices > 0
         ? options.maxCacheSlices
@@ -111,8 +118,10 @@ export class SeriesStream {
   _openSocket(progressive) {
     if (this.closed) return;
     this.progressive = Boolean(progressive);
+    this.credit = false;
     this.url = buildStreamUrl(this.baseUrl, this.seriesUid, {
       progressive: this.progressive,
+      flow: this.flow,
     });
     const ws = new this._WsCtor(this.url);
     ws.binaryType = "arraybuffer";
@@ -207,6 +216,9 @@ export class SeriesStream {
       if (msg.progressive === "htj2k") {
         this.progressive = true;
       }
+      // Ack plain frames only once the server confirms credit mode, so an
+      // older server that ignores `?flow=credit` is not sent acks.
+      this.credit = msg.flow === "credit";
       this._onSeries?.(msg.series);
     }
   }
@@ -216,7 +228,7 @@ export class SeriesStream {
     if (!parsed) return;
 
     this._framesReceived += 1;
-    if (this.progressive) {
+    if (this.progressive || this.credit) {
       this._ackBytes += parsed.data.byteLength;
       this._send(encodeAckMessage(this._ackBytes));
     }
@@ -518,6 +530,7 @@ export class SeriesStream {
       cursor: this.cursor,
       velocity: this.velocity,
       progressive: this.progressive,
+      credit: this.credit,
       ackBytes: this._ackBytes,
       evictedCount: this._evictedCount,
       framesReceived: this._framesReceived,

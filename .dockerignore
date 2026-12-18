@@ -1,0 +1,29 @@
+# Build outputs and local data never belong in the build context.
+target/
+**/target/
+vendor/openjph-core/target/
+data/
+storage/
+**/*.dcm
+
+# VCS, editor and tool state.
+.git/
+.github/
+.gitignore
+.playwright-mcp/
+.superpowers/
+.idea/
+.vscode/
+*.swp
+
+# Language tooling caches.
+**/node_modules/
+**/__pycache__/
+**/*.pyc
+**/.pytest_cache/
+
+# Not needed by the image build (Dockerfile copies crates/, vendor/, web/).
+deploy/
+docs/
+Dockerfile
+.dockerignore

@@ -20,7 +20,8 @@ pub fn openapi_spec() -> Value {
                 "bearerAuth": {
                     "type": "http",
                     "scheme": "bearer",
-                    "description": "Optional ingest token configured via [http] stow_token."
+                    "bearerFormat": "JWT",
+                    "description": "Bearer token (OIDC/JWT or static API token via [auth], or legacy [http] stow_token for ingest)."
                 }
             },
             "schemas": build_schemas()
@@ -247,11 +248,12 @@ fn build_rest_paths() -> Value {
                 "summary": "WebSocket endpoint for scroll-ordered (and optional progressive HTJ2K) frame streaming.",
                 "parameters": [
                     path_param("uid", "SeriesInstanceUID"),
-                    query_param("progressive", json!({ "type": "string", "enum": ["htj2k"] }), "Set to 'htj2k' for progressive HTJ2K streaming.")
+                    query_param("progressive", json!({ "type": "string", "enum": ["htj2k"] }), "Set to 'htj2k' for progressive HTJ2K streaming."),
+                    query_param("flow", json!({ "type": "string", "enum": ["credit"] }), "Set to 'credit' for client-acknowledged credit-based flow control on the plain stream (mutually exclusive with progressive=htj2k).")
                 ],
                 "responses": {
                     "101": { "description": "WebSocket upgrade accepted." },
-                    "400": { "description": "Invalid progressive parameter or HTJ2K disabled." },
+                    "400": { "description": "Invalid progressive or flow parameter, or HTJ2K disabled." },
                     "403": { "description": "WebSocket origin not allowed." },
                     "404": { "description": "Series not found." }
                 }
@@ -377,6 +379,26 @@ fn build_rest_paths() -> Value {
                 "summary": "List every indexed series with study and patient context for the admin console.",
                 "responses": {
                     "200": json_ok("Console series rows.", json!({ "type": "array", "items": { "type": "object" } }))
+                }
+            }
+        },
+        "/metrics": {
+            "get": {
+                "tags": ["Console"],
+                "summary": "Prometheus text exposition metrics (format 0.0.4).",
+                "security": [{}, { "bearerAuth": [] }],
+                "responses": {
+                    "200": {
+                        "description": "Prometheus metrics in text exposition format 0.0.4.",
+                        "content": {
+                            "text/plain; version=0.0.4; charset=utf-8": {
+                                "schema": { "type": "string" }
+                            }
+                        }
+                    },
+                    "401": { "description": "Missing or invalid Bearer token when [auth] and [metrics] prometheus_require_auth are enabled." },
+                    "403": { "description": "Admin role required when [auth] and [metrics] prometheus_require_auth are enabled." },
+                    "404": { "description": "Prometheus metrics disabled ([metrics] prometheus_enabled = false)." }
                 }
             }
         },
@@ -788,6 +810,7 @@ mod tests {
             "/api/metrics",
             "/api/metrics/history",
             "/api/console/series",
+            "/metrics",
             "/openapi.json",
             "/dicom-web/studies",
             "/dicom-web/series",
@@ -834,6 +857,35 @@ mod tests {
         ] {
             assert!(schemas.contains_key(schema), "missing schema {schema}");
         }
+
+        let bearer = &spec["components"]["securitySchemes"]["bearerAuth"];
+        assert_eq!(bearer["type"], "http");
+        assert_eq!(bearer["scheme"], "bearer");
+        assert_eq!(bearer["bearerFormat"], "JWT");
+
+        let stream_params = paths["/api/series/{uid}/stream"]["get"]["parameters"]
+            .as_array()
+            .expect("stream parameters array");
+        let flow = stream_params
+            .iter()
+            .find(|p| p["name"] == "flow")
+            .expect("flow query parameter on /api/series/{uid}/stream");
+        assert_eq!(flow["in"], "query");
+        assert_eq!(flow["schema"]["enum"], json!(["credit"]));
+    }
+
+    #[test]
+    fn docs_openapi_json_matches_spec() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/openapi.json");
+        let content = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+        let on_disk: Value = serde_json::from_str(&content)
+            .unwrap_or_else(|e| panic!("failed to parse {}: {e}", path.display()));
+        assert_eq!(
+            on_disk,
+            openapi_spec(),
+            "docs/openapi.json has drifted from openapi::openapi_spec()"
+        );
     }
 
     #[tokio::test]

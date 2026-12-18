@@ -2,6 +2,7 @@
 //! events with HMAC-SHA256 signing and exponential backoff retries.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::body::Bytes;
@@ -79,6 +80,19 @@ fn is_loopback_url(url: &str) -> bool {
     host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
 }
 
+/// Delivery counters exported as Prometheus metrics.
+#[derive(Debug, Default)]
+pub struct WebhookStats {
+    /// Deliveries an endpoint accepted (2xx).
+    pub delivered: AtomicU64,
+    /// Deliveries given up after the last attempt or a non-retryable status.
+    pub failed: AtomicU64,
+    /// Deliveries dropped because the endpoint queue was full.
+    pub dropped: AtomicU64,
+    /// Attempts retried after a retryable failure.
+    pub retries: AtomicU64,
+}
+
 /// Subscribe to ingestor events synchronously and spawn the background webhook
 /// dispatcher task.
 ///
@@ -88,6 +102,16 @@ pub fn spawn_dispatcher(
     ingestor: Arc<Ingestor>,
     config: WebhooksConfig,
     shutdown: CancellationToken,
+) -> JoinHandle<()> {
+    spawn_dispatcher_with_stats(ingestor, config, shutdown, Arc::default())
+}
+
+/// [`spawn_dispatcher`] that counts deliveries into `stats`.
+pub fn spawn_dispatcher_with_stats(
+    ingestor: Arc<Ingestor>,
+    config: WebhooksConfig,
+    shutdown: CancellationToken,
+    stats: Arc<WebhookStats>,
 ) -> JoinHandle<()> {
     let mut stored_rx = ingestor.subscribe();
     let mut stable_rx = ingestor.subscribe_stable();
@@ -111,7 +135,13 @@ pub fn spawn_dispatcher(
                 proxy_client.clone()
             };
             endpoints.push((ep.clone(), tx));
-            let worker = tokio::spawn(endpoint_worker(client, ep, rx, shutdown.clone()));
+            let worker = tokio::spawn(endpoint_worker(
+                client,
+                ep,
+                rx,
+                shutdown.clone(),
+                Arc::clone(&stats),
+            ));
             handles.push(worker);
         }
 
@@ -149,6 +179,7 @@ pub fn spawn_dispatcher(
                 if endpoint_matches(ep, delivery.event)
                     && let Err(err) = tx.try_send(delivery.clone())
                 {
+                    stats.dropped.fetch_add(1, Ordering::Relaxed);
                     tracing::warn!(
                         url = %ep.url,
                         event = delivery.event,
@@ -223,6 +254,7 @@ async fn endpoint_worker(
     ep: WebhookEndpoint,
     mut rx: mpsc::Receiver<WebhookDelivery>,
     shutdown: CancellationToken,
+    stats: Arc<WebhookStats>,
 ) {
     let custom_headers: Vec<(HeaderName, HeaderValue)> = ep
         .headers
@@ -242,7 +274,10 @@ async fn endpoint_worker(
         .collect();
 
     while let Some(delivery) = rx.recv().await {
-        let ok = deliver_with_retries(&client, &ep, &custom_headers, &delivery, &shutdown).await;
+        let ok =
+            deliver_with_retries(&client, &ep, &custom_headers, &delivery, &shutdown, &stats).await;
+        let counter = if ok { &stats.delivered } else { &stats.failed };
+        counter.fetch_add(1, Ordering::Relaxed);
         if !ok && shutdown.is_cancelled() {
             break;
         }
@@ -255,6 +290,7 @@ async fn deliver_with_retries(
     custom_headers: &[(HeaderName, HeaderValue)],
     delivery: &WebhookDelivery,
     shutdown: &CancellationToken,
+    stats: &WebhookStats,
 ) -> bool {
     let timeout = Duration::from_secs(ep.timeout_secs);
     for attempt in 0..=ep.max_retries {
@@ -317,6 +353,7 @@ async fn deliver_with_retries(
             return false;
         }
 
+        stats.retries.fetch_add(1, Ordering::Relaxed);
         let backoff = Duration::from_millis(100_u64 << attempt.min(5)).min(Duration::from_secs(5));
         tokio::select! {
             _ = shutdown.cancelled() => return false,
@@ -398,5 +435,36 @@ mod tests {
         assert_eq!(env.data["patient_id"], "P1");
         assert_eq!(env.data["series_count"], 2);
         assert_eq!(env.data["instance_count"], 10);
+    }
+
+    #[tokio::test]
+    async fn failed_delivery_counts_retries() {
+        // Bind then drop a listener so the port refuses connections.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let ep = WebhookEndpoint {
+            url: format!("http://127.0.0.1:{port}/hook"),
+            events: vec!["*".into()],
+            max_retries: 2,
+            timeout_secs: 2,
+            ..Default::default()
+        };
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let delivery = build_delivery(EVENT_INSTANCE_STORED, serde_json::json!({})).unwrap();
+        let stats = WebhookStats::default();
+        let ok = deliver_with_retries(
+            &client,
+            &ep,
+            &[],
+            &delivery,
+            &CancellationToken::new(),
+            &stats,
+        )
+        .await;
+        assert!(!ok);
+        assert_eq!(stats.retries.load(Ordering::Relaxed), 2);
     }
 }

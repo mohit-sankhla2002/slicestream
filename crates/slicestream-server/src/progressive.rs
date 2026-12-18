@@ -455,8 +455,7 @@ impl Session {
                 None
             }
             (Source::Whole, Stage::Final) => {
-                match crate::catalog::load_slice_frame(&self.state.ingestor, &self.series, index)
-                    .await
+                match crate::frame_cache::read_frame_cached(&self.state, &self.series, index).await
                 {
                     Ok(frame) => Some(Job::Whole {
                         index,
@@ -881,6 +880,7 @@ mod tests {
             metrics: None,
             gauges: Default::default(),
             archives: None,
+            prod: Default::default(),
         });
         let series = state.catalog.get(PHANTOM).await.unwrap().unwrap();
         (dir, Session::new(series, state))

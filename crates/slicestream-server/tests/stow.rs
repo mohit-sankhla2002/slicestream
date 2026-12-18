@@ -69,6 +69,7 @@ async fn harness_with(
         metrics: None,
         gauges: Default::default(),
         archives: None,
+        prod: Default::default(),
     });
     Harness {
         router: app(state),
@@ -434,6 +435,7 @@ async fn post_instance_too_large_413() {
         metrics: None,
         gauges: Default::default(),
         archives: None,
+        prod: Default::default(),
     }));
     let (status, json) = send(
         &router,

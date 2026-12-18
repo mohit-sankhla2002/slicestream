@@ -1,0 +1,22 @@
+{{- if not .Values.configFile.existingSecret }}
+{{- $toml := include "slicestream.configToml" . }}
+apiVersion: v1
+{{- if include "slicestream.configIsSecret" . }}
+kind: Secret
+{{- else }}
+kind: ConfigMap
+{{- end }}
+metadata:
+  name: {{ include "slicestream.configName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "slicestream.labels" . | nindent 4 }}
+{{- if include "slicestream.configIsSecret" . }}
+type: Opaque
+stringData:
+{{- else }}
+data:
+{{- end }}
+  slicestream.toml: |
+    {{- $toml | nindent 4 }}
+{{- end }}

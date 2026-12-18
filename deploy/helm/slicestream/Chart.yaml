@@ -1,0 +1,20 @@
+apiVersion: v2
+name: slicestream
+description: >-
+  SliceStream DICOM server: DICOMweb (STOW/QIDO/WADO-RS), DIMSE storage and
+  query/retrieve SCP, and WebSocket slice streaming in scroll order.
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+kubeVersion: ">=1.25.0-0"
+home: https://github.com/mohit-sankhla2002/slicestream
+sources:
+  - https://github.com/mohit-sankhla2002/slicestream
+keywords:
+  - dicom
+  - dicomweb
+  - pacs
+  - medical-imaging
+  - websocket
+annotations:
+  licenses: MIT OR Apache-2.0

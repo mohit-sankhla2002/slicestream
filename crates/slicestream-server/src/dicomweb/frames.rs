@@ -34,6 +34,7 @@ use slicestream_store::{
 use super::{accept_ranges, find_instance_data, plain};
 use crate::AppState;
 use crate::config::Htj2kMode;
+use crate::frame_cache::{FrameCache, FrameKey, FrameVariant};
 
 /// Most frame numbers one request may list.
 pub(super) const MAX_LISTED: usize = 4096;
@@ -221,6 +222,13 @@ pub(super) async fn respond(
                 big_endian: inst.transfer_syntax == EXPLICIT_BE,
                 swap: plan.byte_swap,
                 transcode_to: plan.transcode_to,
+                // Pixel Data bulk data reads every frame once: caching it
+                // would only flush the frames viewers ask for again.
+                cache: if listed {
+                    ReaderCache::for_instance(state, inst)
+                } else {
+                    None
+                },
             });
             match reader.read(first_number).await {
                 Ok(f) => (reader, f),
@@ -319,6 +327,7 @@ async fn copy_first_frame(
             big_endian: false,
             swap: false,
             transcode_to: None,
+            cache: ReaderCache::for_instance(state, inst),
         })
     };
     // The copy made from the blob being served, never another one.
@@ -544,12 +553,72 @@ pub(super) struct FrameReader {
     pub(super) swap: bool,
     /// Optional target transfer syntax for on-demand transcoding.
     pub(super) transcode_to: Option<&'static str>,
+    /// Where frames read are cached; `None`: read straight through.
+    pub(super) cache: Option<ReaderCache>,
+}
+
+/// The frame cache a [`FrameReader`] uses, and the SOP Instance UID its
+/// entries are recorded under.
+pub(super) struct ReaderCache {
+    pub(super) cache: FrameCache,
+    pub(super) sop: String,
+}
+
+impl ReaderCache {
+    /// For `inst`; `None` when the cache is disabled.
+    pub(super) fn for_instance(state: &AppState, inst: &InstanceRef) -> Option<ReaderCache> {
+        let cache = &state.prod.frame_cache;
+        cache.is_enabled().then(|| ReaderCache {
+            cache: cache.clone(),
+            sop: inst.sop_uid.clone(),
+        })
+    }
+}
+
+impl FrameReader {
+    /// The cache key of frame `number` (1-based), or `None` when such reads
+    /// are not cached: whole-file parses of unscanned instances, whose
+    /// source changes once the scan is recorded.
+    fn cache_key(&self, number: u32) -> Option<FrameKey> {
+        let frame = number.checked_sub(1)?;
+        let variant = match (&self.source, self.transcode_to) {
+            (Source::Parse, _) => return None,
+            (Source::Copy(_) | Source::Transient { .. }, None) => FrameVariant::Htj2k,
+            (Source::Copy(_) | Source::Transient { .. }, Some(_)) => return None,
+            (Source::Table(_), Some(ts)) => FrameVariant::Transcoded {
+                transfer_syntax: ts,
+                swapped: self.swap,
+            },
+            (Source::Table(_), None) if self.swap => FrameVariant::LittleEndian,
+            (Source::Table(_), None) => FrameVariant::Stored,
+        };
+        Some(FrameKey::new(self.blob.0, frame, variant))
+    }
+
+    /// Frame `number` (1-based), from the frame cache when it holds it,
+    /// else read (and then cached).
+    pub(super) async fn read(self: &Arc<Self>, number: u32) -> Result<Bytes, ReadError> {
+        let cached = self
+            .cache
+            .as_ref()
+            .and_then(|c| Some((c, self.cache_key(number)?)));
+        if let Some((c, key)) = &cached
+            && let Some(data) = c.cache.get(key)
+        {
+            return Ok(data);
+        }
+        let data = self.read_uncached(number).await?;
+        if let Some((c, key)) = cached {
+            c.cache.insert(key, Some(&c.sop), data.clone());
+        }
+        Ok(data)
+    }
 }
 
 impl FrameReader {
     /// Frame `number` (1-based): encoded now, or read from the blob store (and
     /// optionally transcoded).
-    pub(super) async fn read(self: &Arc<Self>, number: u32) -> Result<Bytes, ReadError> {
+    async fn read_uncached(self: &Arc<Self>, number: u32) -> Result<Bytes, ReadError> {
         if let Source::Transient { ingestor, id, blob } = &self.source {
             return encode_now(ingestor, *id, blob, number).await;
         }
@@ -777,6 +846,7 @@ mod tests {
             big_endian: false,
             swap: false,
             transcode_to: None,
+            cache: None,
         };
         let res = read_failed(&reader, &join_failed(e));
         assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);

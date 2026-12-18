@@ -57,6 +57,7 @@ as stored. For example, `1.2.840.10008.1.2.4.201` is HTJ2K.
 |---|---|
 | `{"type":"cursor","index":120,"velocity":-14.2}` | The viewer now shows slice `index`. `velocity` is in slices per second, signed (0 = idle). Send one on every slice change. |
 | `{"type":"evicted","indices":[3,4,5]}` | The client dropped these slices from its cache. The server sends them again when they become relevant. |
+| `{"type":"ack","bytes":262144}` | Flow control: cumulative payload bytes received. Required in progressive mode and in credit mode (`?flow=credit`); ignored otherwise. |
 
 Unknown messages are ignored, so clients may send extensions.
 
@@ -147,11 +148,60 @@ change takes effect after at most one window of data:
 - When nothing is unacknowledged, the server always sends one message, even if
   it is larger than the window. This guarantees progress.
 - Without acks the stream stops after about one window. A client in
-  progressive mode must therefore ack. The plain stream needs no acks.
+  progressive mode must therefore ack. The plain stream needs no acks unless
+  it opts in to credit mode (next section).
 
 **Cursor and eviction** work as above. Control messages are applied between
 parts, so a `cursor` message changes the order from the next part on.
 `evicted` makes the server send the listed slices again from the start.
+
+## Credit mode on the plain stream (`?flow=credit`)
+
+```
+GET /api/series/{seriesInstanceUid}/stream?flow=credit   (WebSocket upgrade)
+```
+
+Credit mode is opt-in, per connection. Without the parameter the plain stream
+sends frames as fast as TCP accepts them, exactly as before, and acks are
+ignored. With it, the plain stream is paced by the same acknowledgement window
+as progressive mode, so a `cursor` jump takes effect after at most one window
+of data instead of after the socket and any proxy buffers drain.
+
+- Any `flow` value other than `credit` gets 400. `flow=credit` together with
+  `progressive` gets 400 too: the progressive stream is always ack-paced.
+- **Hello.** The hello message gains a top-level key `"flow": "credit"`, next
+  to `type` and `series`. A client should ack only when the hello carries it;
+  an older server ignores the parameter and omits the key.
+- **Frames** are the plain stream's whole frames (no `part`), unchanged.
+- **Acks.** The client sends `{ "type": "ack", "bytes": <total> }` after
+  every binary message it receives, with `bytes` the cumulative payload bytes
+  (not the `SLS1` header and its JSON), exactly as in progressive mode. Acks of
+  messages handled in one event-loop turn may be coalesced.
+- **Window.** The rules of the progressive window apply, with whole frames as
+  the messages: 256 KiB initially, adapting between 128 KiB and 16 MiB; a frame
+  is sent only when it fits next to the unacknowledged bytes, and one frame of
+  any size is always sent into an empty pipe. Without acks the stream stops
+  after about one window (eight 32 KiB frames at the start).
+- **Cursor while blocked.** While the server waits for credit it keeps
+  applying `cursor` and `evicted` messages. A frame it had picked but not yet
+  sent goes back to the scheduler, so the first frame sent once credit arrives
+  is the scheduler's choice for the latest cursor.
+
+Message flow (window of two frames, for illustration):
+
+```
+client                                   server
+  |  GET ...stream?flow=credit  ------->  |
+  |  <------- {"type":"series",...,"flow":"credit"}
+  |  {"type":"cursor","index":0,...} ---> |
+  |  <------- frame 0                     |
+  |  <------- frame 1                     |   window full: waits for credit
+  |  {"type":"cursor","index":90,...} --> |   re-plans; frame 2 goes back
+  |  {"type":"ack","bytes":<f0>} -------> |
+  |  <------- frame 90                    |   the new cursor slice, not frame 2
+  |  {"type":"ack","bytes":<f0+f1>} ----> |
+  |  <------- frame 91                    |
+```
 
 ## Ordering guarantees
 

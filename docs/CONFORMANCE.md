@@ -256,6 +256,7 @@ the final response includes a dataset containing `(0008,0058)`.
 | `POST /api/instances` | One Part-10 file, `Content-Type: application/dicom`. Returns JSON with `status` (`stored`, `duplicate`, ...). |
 | `POST /api/archives` | An archive, NIfTI or DICOM file as the raw body. Returns 202 with a job id. See [Archive ingest](#archive-ingest). |
 | `GET /api/archives/{job}` | Progress and results of an archive job. |
+| `GET /metrics` | Prometheus text exposition metrics (`text/plain; version=0.0.4; charset=utf-8`). |
 | `GET /openapi.json` | OpenAPI 3.1.0 specification (`application/json`; static copy at `docs/openapi.json`). |
 
 STOW-RS requests use `Content-Type: multipart/related; type="application/dicom"`.
@@ -293,9 +294,12 @@ the `Host` header against `[http] allowed_hosts` (default: `localhost`,
 The DICOMweb read routes answer `GET` (and `HEAD`). `[dicomweb] enabled =
 false` unmounts them: they then return 404. STOW-RS is not affected.
 
-They have no authentication. Anyone who can reach the HTTP port can read
-patient data through them. The default `[http] addr` is `127.0.0.1`; on any
-other address the server logs a warning at startup.
+By default (`[auth] enabled = false`) they have no authentication: anyone who
+can reach the HTTP port can read patient data through them. The default `[http]
+addr` is `127.0.0.1`; on any other address with `[auth]` disabled the server
+logs a warning at startup. When `[auth] enabled = true`, DICOMweb read routes
+require a valid bearer token with at least the `reader` role (see
+[Production controls](#production-controls)).
 
 They are read routes, so they send CORS headers only for the origins in
 `[http] cors_allowed_origins`. A preflight may ask for the `Accept` request
@@ -741,6 +745,16 @@ body early; the client sees a broken stream.
 | `[dimse] max_find_results` | 1000 (at least 1) |
 | `[dimse] move_destinations` | empty (`ae_title`, `addr`) |
 | `[dimse] connect_timeout_secs` | 30 |
+| `[auth] enabled` | `false` (OIDC/JWT RS256/ES256/HS256 and static bearer tokens) |
+| `[auth] jwks_cache_secs` / `clock_skew_secs` | 300 / 60 |
+| `[auth] allow_anonymous_health` | `true` (`/healthz`, `/readyz`, `/openapi.json`, static files) |
+| `[audit] enabled` | `false` |
+| `[audit] format` / `sink` | `atna_xml` (`atna_xml`, `jsonl`) / `file` (`file`, `stdout`, `syslog_udp`, `syslog_tcp`) |
+| `[audit] queue_capacity` | 4096 |
+| `[metrics] prometheus_enabled` | `true` (`GET /metrics`) |
+| `[metrics] prometheus_require_auth` | `true` (requires `admin` role when `[auth] enabled = true`) |
+| `[frame_cache] enabled` | `true` |
+| `[frame_cache] max_bytes` | 268435456 (256 MiB; frames > `max_bytes / 8` are not cached) |
 | Shutdown grace for in-flight associations | 30 s |
 
 Duplicates (same SOP Instance UID) return success. With `keep`, the first copy
@@ -957,6 +971,87 @@ Requests include these headers (in addition to any configured in
   must be non-empty with valid event names (`"instance.stored"`,
   `"study.stable"`, or `"*"`), `[webhooks.endpoints.headers]` entries must be
   valid HTTP header names and values, and unknown TOML keys are rejected.
+
+## Production controls
+
+### Authentication and RBAC (`[auth]`)
+
+Disabled by default (`[auth] enabled = false`). When enabled, `[auth]` replaces
+the legacy `[http] stow_token` and enforces Bearer authentication across HTTP,
+DICOMweb, and WebSocket routes:
+
+- **OIDC / JWT:** verifies `RS256` and `ES256` tokens against JWKS (discovered
+  from `[auth] issuer` or fetched from `[auth] jwks_url`, cached for
+  `jwks_cache_secs`, default 300 s) and `HS256` tokens using `hs256_secret`
+  (at least 32 bytes), with `clock_skew_secs` leeway (default 60 s) on `exp`
+  and `nbf`, optional `audience` check, and configurable `allowed_algs`.
+- **Static API tokens:** `[[auth.static_tokens]]` maps pre-shared tokens to a
+  `subject` and explicit `roles` list.
+- **Roles:** `reader` (read/query/retrieve/stream), `writer` (ingest: STOW-RS,
+  `POST /api/instances`, `POST /api/archives`), and `admin` (console/metrics
+  and full access). Roles are read from `roles_claim` (default `"roles"`,
+  supporting dotted paths), as well as Keycloak `realm_access.roles` and
+  `scope` / `scp`.
+- **Anonymous probes:** when `allow_anonymous_health = true` (default),
+  `/healthz`, `/readyz`, `/openapi.json`, and static web assets remain
+  accessible without a token. Unauthenticated requests return `401`;
+  authenticated principals lacking the required role return `403`.
+
+### ATNA audit log (`[audit]`)
+
+Disabled by default (`[audit] enabled = false`). When enabled, security and
+DICOM access events are emitted in RFC 3881 / DICOM PS3.15 Annex A.5 XML
+(`format = "atna_xml"`, default) or newline-delimited JSON (`format = "jsonl"`):
+
+- **Sinks:** `file` (default `<storage.root>/audit.log` or `[audit] path`),
+  `stdout`, `syslog_udp`, or `syslog_tcp` (`syslog_addr`, default
+  `127.0.0.1:514`; `source_id`, default `"SLICESTREAM"`).
+- **Non-blocking delivery:** events are queued to a background writer with a
+  bounded channel (`queue_capacity`, default `4096`) so HTTP and DIMSE requests
+  never block on the audit sink.
+
+### Prometheus metrics (`[metrics]`)
+
+When `[metrics] prometheus_enabled = true` (default), `GET /metrics` serves
+process, storage, ingest, cache, webhook, and HTTP request/latency metrics in
+Prometheus text exposition format (`text/plain; version=0.0.4; charset=utf-8`):
+
+- HTTP request counters and latency histograms are labelled by matched route
+  template (never raw path) so label cardinality stays bounded.
+- Never served with CORS headers.
+- When `[auth] enabled = true` and `prometheus_require_auth = true` (default),
+  `/metrics` requires an `admin` principal; set `prometheus_require_auth =
+  false` to allow unauthenticated scraping on an internal network.
+
+### In-memory frame cache (`[frame_cache]`)
+
+Enabled by default (`[frame_cache] enabled = true`, `max_bytes = 268435456` /
+256 MiB). Shared across WADO-RS frames and `/rendered`,
+`GET /api/series/{uid}/frames/{index}`, and the WebSocket streams:
+
+- Entries are keyed by content hash (stored blob SHA-256 + frame index +
+  representation), so cached bytes are never stale across overwrites.
+- Evicts least-recently-used entries to stay within `max_bytes` (including
+  per-entry overhead); individual frames larger than `max_bytes / 8` are
+  bypassed so one huge frame cannot flush the cache.
+
+### Plain WebSocket stream credit flow control (`?flow=credit`)
+
+`GET /api/series/{uid}/stream` accepts an optional `flow=credit` query
+parameter on the plain stream (mutually exclusive with `?progressive=htj2k`,
+which is always ack-paced; passing both returns `400`). When `flow=credit` is
+set, the server paces whole-frame sends against client acknowledgements so
+cursor jumps preempt queued slices without draining socket/proxy buffers.
+Omitting `flow` preserves the default unpaced plain stream for backward
+compatibility (see [`PROTOCOL.md`](PROTOCOL.md)).
+
+### Container and Helm deployment
+
+A multi-stage distroless non-root `Dockerfile` (UID/GID `65532`) lives at the
+repository root, and a Kubernetes Helm chart (`>= 1.25`, single-replica
+`StatefulSet` matching the single-writer `<root>/LOCK` model, optional
+`Ingress`, DIMSE `LoadBalancer`/`NodePort`, and Prometheus `ServiceMonitor`)
+lives in `deploy/helm/slicestream/`. See [`deploy/README.md`](../deploy/README.md).
 
 ## Interoperability testing
 

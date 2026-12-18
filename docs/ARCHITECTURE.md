@@ -78,8 +78,8 @@ Two levels, so teams can adopt step by step:
   zero-dependency TypeScript (`clients/typescript`), Go (`clients/go`), and
   Python (`bindings/python`) clients (Java planned).
 - **As a sidecar:** your app server keeps auth and business logic. slicestream
-  handles DICOM. A JWT/OIDC verifier (M6) plus webhooks (`[webhooks]`) keep
-  the two in sync.
+  handles DICOM. A JWT/OIDC verifier (`[auth]`) plus webhooks (`[webhooks]`)
+  keep the two in sync.
 - **Embedded:** load `libslicestream_ffi` through the C ABI
   (`crates/slicestream-ffi` and `include/slicestream.h`), or use the Python
   package (`bindings/python`), to index series or read, render, and transcode
@@ -162,9 +162,16 @@ bindings and HTTP/DICOMweb client (`bindings/python`), and outbound
 HMAC-SHA256 webhooks (`[webhooks]`) for `instance.stored` and `study.stable`
 events.
 
-**M6 — Production.** OIDC/JWT auth, audit log (ATNA), Prometheus metrics,
-credit-based flow control on the stream, an LRU frame cache, Helm chart, and
-benchmarks against Orthanc and dcm4chee.
+**M6 — Production (done).** Bearer authentication and RBAC (`[auth]`: OIDC/JWT
+verification supporting RS256/ES256 via JWKS and HS256 shared secrets, plus
+static API tokens with `reader`/`writer`/`admin` roles across HTTP, DICOMweb,
+and WebSocket routes), ATNA audit logging (`[audit]`: RFC 3881 / DICOM PS3.15
+Annex A.5 XML or JSONL to file, stdout, or UDP/TCP syslog), Prometheus text
+exposition (`GET /metrics`, `[metrics]`), a content-addressed bounded LRU
+in-memory frame cache (`[frame_cache]`), opt-in client-acknowledged credit flow
+control (`?flow=credit`) on the plain WebSocket stream, a multi-stage distroless
+`Dockerfile` and Kubernetes Helm chart in `deploy/helm/slicestream/`, and a PACS
+benchmark harness (`scripts/bench-pacs.sh`, `docs/BENCHMARKS.md`).
 
 ## Known limits of the current scaffold
 
@@ -173,8 +180,10 @@ benchmarks against Orthanc and dcm4chee.
   parsing the whole file.
 - Deflated data sets (Deflated Explicit VR Little Endian) are not accepted
   for storage.
-- The DICOMweb read routes have no authentication or authorization until M6.
-  Keep the server on loopback or behind an authenticating proxy.
+- `[auth]` provides OIDC/JWT and static-token RBAC across HTTP, DICOMweb, and
+  WebSocket routes, but is disabled by default (`enabled = false`). Keep the
+  server on loopback, enable `[auth]`, or run behind an authenticating proxy
+  before exposing it beyond loopback.
 - Instances are sent as stored. Frames support cached lossless HTJ2K copies
   (eligible native monochrome 8/16-bit frames) as well as on-demand
   transcoding to Explicit VR Little Endian (`1.2.840.10008.1.2.1`), RLE
@@ -192,12 +201,13 @@ benchmarks against Orthanc and dcm4chee.
   images. Set `[htj2k] mode = "off"` to make no copies. Copies already made
   stay on disk until their `derived_htj2k` rows are deleted with the server
   stopped; the next start then removes them (see CONFORMANCE.md).
-- The plain stream (no `?progressive=htj2k`) sends frames as fast as TCP
-  accepts them, with no client credit, so priority changes take effect only
-  after the socket and any proxy buffers drain (4.7 s for a jump in the
-  slow-link benchmark). The progressive stream has an acknowledgement
-  window instead (see PROTOCOL.md). The acks come from the client, so the
-  window also covers a proxy's buffer.
+- The plain stream (no `?progressive=htj2k`) defaults to unpaced delivery for
+  backward compatibility, sending frames as fast as TCP accepts them so priority
+  changes take effect only after socket and proxy buffers drain (4.7 s for a
+  jump in the slow-link benchmark). Passing `?flow=credit` enables
+  client-acknowledged credit pacing on the plain stream; the progressive stream
+  (`?progressive=htj2k`) is always ack-paced (see PROTOCOL.md). Because acks
+  come from the client, the window also covers a proxy's buffer.
 - The console viewer renders native (uncompressed) grayscale frames and
   progressive HTJ2K (`1.2.840.10008.1.2.4.202`) via `slicestream-wasm`
   (`web/lib/htj2k_decoder.wasm`); other encapsulated transfer syntaxes and

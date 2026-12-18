@@ -1,0 +1,89 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "slicestream.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "slicestream.labels" . | nindent 4 }}
+    app.kubernetes.io/component: server
+  {{- with .Values.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.service.type }}
+  ports:
+    - name: http
+      port: {{ .Values.service.httpPort }}
+      targetPort: http
+      protocol: TCP
+    {{- if include "slicestream.dimseEnabled" . }}
+    - name: dimse
+      port: {{ .Values.service.dimsePort }}
+      targetPort: dimse
+      protocol: TCP
+    {{- end }}
+  selector:
+    {{- include "slicestream.selectorLabels" . | nindent 4 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "slicestream.headlessName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "slicestream.labels" . | nindent 4 }}
+    app.kubernetes.io/component: headless
+spec:
+  type: ClusterIP
+  clusterIP: None
+  ports:
+    - name: http
+      port: {{ .Values.service.httpPort }}
+      targetPort: http
+      protocol: TCP
+    {{- if include "slicestream.dimseEnabled" . }}
+    - name: dimse
+      port: {{ .Values.service.dimsePort }}
+      targetPort: dimse
+      protocol: TCP
+    {{- end }}
+  selector:
+    {{- include "slicestream.selectorLabels" . | nindent 4 }}
+{{- if and .Values.dimseService.enabled (include "slicestream.dimseEnabled" .) }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "slicestream.fullname" . }}-dimse
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "slicestream.labels" . | nindent 4 }}
+    app.kubernetes.io/component: dimse
+  {{- with .Values.dimseService.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.dimseService.type }}
+  {{- if and .Values.dimseService.externalTrafficPolicy (or (eq .Values.dimseService.type "LoadBalancer") (eq .Values.dimseService.type "NodePort")) }}
+  externalTrafficPolicy: {{ .Values.dimseService.externalTrafficPolicy }}
+  {{- end }}
+  {{- if and .Values.dimseService.loadBalancerClass (eq .Values.dimseService.type "LoadBalancer") }}
+  loadBalancerClass: {{ .Values.dimseService.loadBalancerClass | quote }}
+  {{- end }}
+  {{- if and .Values.dimseService.loadBalancerSourceRanges (eq .Values.dimseService.type "LoadBalancer") }}
+  loadBalancerSourceRanges:
+    {{- toYaml .Values.dimseService.loadBalancerSourceRanges | nindent 4 }}
+  {{- end }}
+  ports:
+    - name: dimse
+      port: {{ .Values.dimseService.port }}
+      targetPort: dimse
+      protocol: TCP
+      {{- if and .Values.dimseService.nodePort (or (eq .Values.dimseService.type "NodePort") (eq .Values.dimseService.type "LoadBalancer")) }}
+      nodePort: {{ .Values.dimseService.nodePort }}
+      {{- end }}
+  selector:
+    {{- include "slicestream.selectorLabels" . | nindent 4 }}
+{{- end }}

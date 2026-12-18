@@ -2759,6 +2759,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "base64 0.22.1",
  "clap",
  "dicom-core",
  "dicom-dictionary-std",
@@ -2776,6 +2777,7 @@ dependencies = [
  "object_store",
  "rand 0.9.5",
  "reqwest",
+ "ring",
  "serde",
  "serde_json",
  "sha2",

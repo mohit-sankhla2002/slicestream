@@ -24,14 +24,19 @@ use tower_http::services::ServeDir;
 
 pub mod archive_ingest;
 pub mod archive_jobs;
+pub mod audit;
+pub mod auth;
 pub mod catalog;
 pub mod config;
 pub mod dicomweb;
+pub mod frame_cache;
 pub mod hosts;
 pub mod linking;
 pub mod metrics;
 pub mod openapi;
+pub mod prod;
 mod progressive;
+pub mod prometheus;
 pub mod routes;
 pub mod stow;
 pub mod stream;
@@ -59,6 +64,8 @@ pub struct AppState {
     /// `None` when `[archives] enabled = false`; the archive routes are
     /// then not mounted.
     pub archives: Option<Arc<archive_jobs::ArchiveJobs>>,
+    /// M6 production subsystems (auth, audit, frame cache, Prometheus).
+    pub prod: Arc<prod::ProdState>,
 }
 
 /// Build the application router.
@@ -105,6 +112,10 @@ pub fn app(state: Arc<AppState>) -> Router {
             .route("/api/metrics/history", get(routes::metrics_history))
             .route("/api/console/series", get(routes::console_series));
     }
+    // Prometheus scrape endpoint: no CORS either.
+    if state.prod.prometheus.enabled() {
+        console = console.route("/metrics", get(prometheus::get_metrics));
+    }
 
     // Archive uploads and job reports (which reveal patient names): no CORS.
     let mut archives = Router::new();
@@ -118,6 +129,9 @@ pub fn app(state: Arc<AppState>) -> Router {
     // Every route, including static files, checks Host against DNS rebinding.
     let allowed = Arc::new(hosts::HostAllowList::from_config(&state.http));
     let gauges = Arc::clone(&state.gauges);
+    let prom_state = Arc::clone(&state.prod);
+    let auth_state = state.prod.auth.clone();
+    let audit_log = state.prod.audit.clone();
     Router::new()
         // GET (QIDO-RS, read) and POST (STOW-RS, ingest) share
         // `/dicom-web/studies` and `/dicom-web/studies/{study}`. axum merges
@@ -137,8 +151,21 @@ pub fn app(state: Arc<AppState>) -> Router {
                 .call_fallback_on_method_not_allowed(true)
                 .fallback(not_found.into_service()),
         )
+        // Bearer auth runs inside audit so audit sees Principal / AuthFailure
+        // in response extensions.
+        .layer(axum::middleware::from_fn(move |req, next| {
+            auth::auth_middleware(auth_state.clone(), req, next)
+        }))
+        .layer(axum::middleware::from_fn(move |req, next| {
+            audit::http_audit(audit_log.clone(), req, next)
+        }))
         .layer(axum::middleware::from_fn(move |req, next| {
             hosts::host_guard(Arc::clone(&allowed), req, next)
+        }))
+        // Prometheus HTTP metrics per matched route (a `Router::layer`, so
+        // `MatchedPath` is set); also counts host-rejected requests.
+        .layer(axum::middleware::from_fn(move |req, next| {
+            prometheus::record_http(Arc::clone(&prom_state), req, next)
         }))
         // Outermost: counts every request until its response is returned.
         .layer(axum::middleware::from_fn(move |req, next: Next| {
@@ -208,6 +235,8 @@ pub struct Running {
 /// before anything is deleted; nothing is accepted until recovery is done.
 pub async fn start(config: Config, shutdown: CancellationToken) -> anyhow::Result<Running> {
     config.validate()?;
+    // Built before any field of `config` is moved out.
+    let prod = prod::ProdState::from_config(&config);
     let root = config.storage.root.clone();
     let ingestor = Ingestor::open(config.storage)
         .await
@@ -280,16 +309,25 @@ pub async fn start(config: Config, shutdown: CancellationToken) -> anyhow::Resul
         ))
     });
     let webhooks = (config.webhooks.enabled && !config.webhooks.endpoints.is_empty()).then(|| {
-        webhooks::spawn_dispatcher(Arc::clone(&ingestor), config.webhooks, shutdown.clone())
+        webhooks::spawn_dispatcher_with_stats(
+            Arc::clone(&ingestor),
+            config.webhooks,
+            shutdown.clone(),
+            prod.prometheus.webhook_stats(),
+        )
     });
-    if config.dicomweb.enabled && !http_addr.ip().is_loopback() {
+    if config.dicomweb.enabled && !config.auth.enabled && !http_addr.ip().is_loopback() {
         tracing::warn!(
             "DICOMweb read routes are unauthenticated: anyone who can reach {http_addr} can read patient data (see SECURITY.md)"
         );
     }
 
+    let audit = prod.audit.clone();
+    audit.application_activity(true);
+
     let catalog = SeriesCatalog::new(Arc::clone(&ingestor));
     catalog.spawn_invalidator();
+    prod.frame_cache.spawn_invalidator(&ingestor);
 
     // With `addr` port 0, derive the default allowed hosts from the bound port.
     let mut http = config.http;
@@ -329,6 +367,7 @@ pub async fn start(config: Config, shutdown: CancellationToken) -> anyhow::Resul
         metrics,
         gauges,
         archives,
+        prod,
     });
     let router = app(state);
 
@@ -422,6 +461,10 @@ pub async fn start(config: Config, shutdown: CancellationToken) -> anyhow::Resul
             tracing::warn!(
                 "metadata backfill, HTJ2K copy, study stability, or webhook worker still running after the grace period"
             );
+        }
+        audit.application_activity(false);
+        if !audit.flush(Duration::from_secs(5)).await {
+            tracing::warn!("audit log flush timed out during shutdown");
         }
         http_result.and(dimse_result)
     });

@@ -44,7 +44,7 @@ jobs:
         with:
           python-version: '3.13'
       - run: cargo build -p slicestream-ffi
-      - run: python3 -m unittest discover -s bindings/python/tests -v
+      - run: PYTHONPATH=bindings/python python3 -m unittest discover -s bindings/python/tests -v
       - uses: actions/setup-go@v5
         with:
           go-version: '1.22'

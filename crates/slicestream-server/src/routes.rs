@@ -80,7 +80,7 @@ pub async fn get_frame(
         Ok(None) => return StatusCode::NOT_FOUND.into_response(),
         Err(e) => return internal_error(&e),
     };
-    let frame = match crate::catalog::load_slice_frame(&state.ingestor, &series, index).await {
+    let frame = match crate::frame_cache::read_frame_cached(&state, &series, index).await {
         Ok(f) => f,
         Err(slicestream_core::Error::SliceOutOfRange { .. }) => {
             return StatusCode::NOT_FOUND.into_response();
@@ -195,6 +195,7 @@ mod tests {
             metrics: None,
             gauges: Arc::new(metrics::Gauges::default()),
             archives: None,
+            prod: Default::default(),
         })
     }
 

@@ -107,3 +107,49 @@ enabled = false
 #
 # [webhooks.endpoints.headers]
 # X-Api-Key = "token-123"
+
+# Prometheus scrape endpoint: GET /metrics in the text exposition format
+# (text/plain; version=0.0.4). HTTP metrics are labelled by route template,
+# never by raw path. Never served with CORS.
+# [metrics]
+# prometheus_enabled = true        # mount GET /metrics
+# prometheus_require_auth = true   # with [auth] enabled, /metrics needs an admin principal
+
+# In-memory LRU cache of frame bytes, shared by WADO-RS frames/rendered,
+# GET /api/series/{uid}/frames/{index} and the WebSocket streams. Keys are
+# content-addressed (stored blob hash + frame + representation), so cached
+# bytes are never stale. Frames over max_bytes / 8 are never cached.
+# [frame_cache]
+# enabled = true                   # default: on
+# max_bytes = 268435456            # budget incl. per-entry overhead (256 MiB)
+
+# Bearer authentication: OIDC/JWT verification (RS256/ES256 via JWKS, HS256
+# via shared secret) and static API tokens with reader / writer / admin roles.
+# Disabled by default; replaces [http] stow_token when enabled.
+# [auth]
+# enabled = false
+# issuer = "https://idp.example.org/realms/pacs"  # checked against `iss`; used for OIDC discovery
+# audience = "slicestream"                        # expected `aud` claim (optional)
+# jwks_url = "https://idp.example.org/realms/pacs/protocol/openid-connect/certs"  # overrides discovery
+# jwks_cache_secs = 300            # JWKS cache TTL in seconds (at least 1)
+# clock_skew_secs = 60             # leeway on `exp` and `nbf` in seconds
+# allow_anonymous_health = true    # allow /healthz, /readyz, /openapi.json and static files without a token
+# allowed_algs = ["RS256", "ES256", "HS256"]
+# hs256_secret = ""                # optional HS256 shared secret (at least 32 bytes)
+# roles_claim = "roles"            # top-level claim or dotted path (Keycloak realm_access.roles and scope/scp are always read)
+#
+# [[auth.static_tokens]]
+# token = "replace-with-strong-secret"
+# subject = "service-ingestor"
+# roles = ["writer"]               # reader | writer | admin
+
+# ATNA audit log (DICOM PS3.15 Annex A.5 / RFC 3881). Events are queued to a
+# background writer; requests never block on the audit sink.
+# [audit]
+# enabled = false
+# format = "atna_xml"              # atna_xml | jsonl
+# sink = "file"                    # file | stdout | syslog_udp | syslog_tcp
+# path = ""                        # for sink = "file"; empty: <storage.root>/audit.log
+# syslog_addr = "127.0.0.1:514"    # host:port for syslog_udp / syslog_tcp
+# queue_capacity = 4096            # queued events before new ones are dropped (at least 1)
+# source_id = "SLICESTREAM"        # AuditSourceID and syslog APP-NAME

@@ -1,0 +1,51 @@
+{{- if .Values.metrics.serviceMonitor.enabled }}
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ include "slicestream.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "slicestream.labels" . | nindent 4 }}
+    {{- with .Values.metrics.serviceMonitor.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "slicestream.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: {{ ternary "headless" "server" .Values.metrics.serviceMonitor.usePodDnsName }}
+  endpoints:
+    - port: http
+      path: {{ .Values.metrics.serviceMonitor.path }}
+      interval: {{ .Values.metrics.serviceMonitor.interval }}
+      scrapeTimeout: {{ .Values.metrics.serviceMonitor.scrapeTimeout }}
+      scheme: {{ .Values.metrics.serviceMonitor.scheme }}
+      {{- with .Values.metrics.serviceMonitor.tlsConfig }}
+      tlsConfig:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.metrics.serviceMonitor.extraEndpointFields }}
+      {{- toYaml . | nindent 6 }}
+      {{- end }}
+      {{- if or .Values.metrics.serviceMonitor.usePodDnsName .Values.metrics.serviceMonitor.relabelings }}
+      relabelings:
+        {{- if .Values.metrics.serviceMonitor.usePodDnsName }}
+        - sourceLabels:
+            - __meta_kubernetes_pod_name
+            - __meta_kubernetes_service_name
+            - __meta_kubernetes_namespace
+            - __meta_kubernetes_pod_container_port_number
+          separator: ;
+          regex: ([^;]+);([^;]+);([^;]+);([^;]+)
+          replacement: $1.$2.$3.svc.{{ .Values.clusterDomain }}:$4
+          targetLabel: __address__
+        {{- end }}
+        {{- with .Values.metrics.serviceMonitor.relabelings }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- end }}
+      {{- with .Values.metrics.serviceMonitor.metricRelabelings }}
+      metricRelabelings:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

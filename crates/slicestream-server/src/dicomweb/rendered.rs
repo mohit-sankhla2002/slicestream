@@ -19,8 +19,8 @@ use slicestream_dicomweb::{
 use slicestream_store::{InstanceRef, Scope, StoredData, StoredDataState};
 
 use super::frames::{
-    EXPLICIT_BE, FrameReader, MAX_LISTED, ReadError, frame_source, join_failed, parse_list,
-    read_error,
+    EXPLICIT_BE, FrameReader, MAX_LISTED, ReadError, ReaderCache, frame_source, join_failed,
+    parse_list, read_error,
 };
 use super::{accept_ranges, find, find_instance_data, plain};
 use crate::AppState;
@@ -357,6 +357,7 @@ async fn respond_frames(
         big_endian: inst.transfer_syntax == EXPLICIT_BE,
         swap: false,
         transcode_to: None,
+        cache: ReaderCache::for_instance(state, inst),
     });
 
     let mut iter = numbers.into_iter();

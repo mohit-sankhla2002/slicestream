@@ -97,6 +97,8 @@ export interface SeriesSummary {
 
 export interface SeriesStreamOptions {
   progressive?: boolean;
+  /** `"credit"`: ack-paced plain stream (`?flow=credit`); ignored when progressive. */
+  flow?: "credit" | null;
   maxCacheSlices?: number;
   WebSocket?: typeof WebSocket;
   htj2kDecoder?: Htj2kDecoder | null;
@@ -119,6 +121,7 @@ export interface SeriesStreamStats {
   cursor: number | null;
   velocity: number;
   progressive: boolean;
+  credit: boolean;
   ackBytes: number;
   evictedCount: number;
   framesReceived: number;
@@ -206,7 +209,7 @@ export declare function parseImageId(imageId: string, defaultBaseUrl?: string): 
 export declare function buildStreamUrl(
   baseUrl: string,
   seriesUid: string,
-  options?: { progressive?: boolean },
+  options?: { progressive?: boolean; flow?: "credit" | null },
 ): string;
 export declare function parseSlsFrame(buf: ArrayBuffer | ArrayBufferView): ParsedSlsFrame | null;
 export declare function applyFramePart(
@@ -228,6 +231,8 @@ export declare class SeriesStream {
   baseUrl: string;
   seriesUid: string;
   progressive: boolean;
+  flow: "credit" | null;
+  credit: boolean;
   maxCacheSlices: number;
   url: string;
   series: SeriesSummary | null;
