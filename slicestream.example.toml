@@ -24,6 +24,17 @@ enabled = true
 # dir = "storage/cache"          # default: <storage.root>/cache
 max_bytes = 10737418240          # 10 GiB (0 disables caching)
 
+# Index database settings. Defaults to embedded SQLite (<storage.root>/index.sqlite,
+# single-writer). Pair backend = "postgres" with an object_store blob backend
+# (s3, gcs, azure) for lock-free multi-writer horizontal scaling across replicas.
+# [storage.index]
+# backend = "sqlite"             # sqlite | postgres
+# url = "postgres://user:pass@localhost:5432/slicestream"  # or SLICESTREAM_DATABASE_URL env var
+# max_connections = 16           # PostgreSQL connection pool size (at least 1)
+# min_connections = 2            # minimum idle PostgreSQL connections
+# acquire_timeout_secs = 10      # pool acquire timeout in seconds (at least 1)
+# allow_local_blobs = false      # set true only for single-node dev with postgres + filesystem
+
 [http]
 addr = "127.0.0.1:8080"
 max_request_bytes = 17179869184  # 16 GiB

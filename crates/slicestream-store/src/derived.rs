@@ -1,16 +1,22 @@
 //! Derived HTJ2K copies: the per-frame location table of a copy blob and the
 //! state recorded for each instance.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
-use slicestream_codec::{CodecError, Encoded, eligibility, encode_verified};
+use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
+use slicestream_codec::{CODEC_VERSION, CodecError, Encoded, eligibility, encode_verified};
 use slicestream_core::FrameInfo;
+use sqlx::Row;
 use tracing::{error, warn};
 
 use crate::frames::ByteReader;
+use crate::index::DbPool;
 use crate::ingest::{IngestError, Shared, rejects_row};
-use crate::{BlobHash, BlobKind, BlobStore, FrameTable, Ingestor, StoredDataState};
+use crate::{
+    BlobHash, BlobKind, BlobStore, FrameTable, Index, Ingestor, SCAN_VERSION, StoredDataState,
+};
 
 /// Capacity of the priority queue of [`Ingestor::prioritize_copy`].
 const PRIORITY_CAPACITY: usize = 1024;
@@ -22,6 +28,152 @@ const COPY_NOT_RECORDED: &str = "the copy could not be recorded";
 const NO_FRAME_TABLE: &str = "no frame table";
 
 const ENCODING_VERSION: u8 = 1;
+
+/// Duration (in seconds) after which an unfinished HTJ2K transcode lease on
+/// PostgreSQL is considered stale and can be reclaimed by another replica.
+pub const COPY_LEASE_TTL_SECS: i64 = 300;
+
+/// Atomically claim up to `$3` pending HTJ2K copy candidates on PostgreSQL
+/// using `FOR UPDATE OF i SKIP LOCKED` and the `claimed_by`/`claimed_at`
+/// lease columns on `derived_htj2k`.
+///
+/// An active lease row uses `codec_version = 0` (always less than
+/// `CODEC_VERSION`) so [`Index::copy_for`] ignores in-progress leases and
+/// [`Index::write_copy`] overwrites the lease row cleanly on completion.
+/// Leases older than `$5` (`now - COPY_LEASE_TTL_SECS`) are automatically
+/// reclaimed if a worker pod crashes mid-transcode.
+const CLAIM_COPY_CANDIDATES_PG_SQL: &str = "WITH picked AS (
+    SELECT i.id, i.sop_instance_uid, i.blob_sha256
+      FROM instances i
+     WHERE i.frame_info IS NOT NULL
+       AND i.scan_version = $1
+       AND NOT EXISTS (
+           SELECT 1 FROM derived_htj2k c
+            WHERE c.instance_fk = i.id
+              AND c.source_blob = i.blob_sha256
+              AND (
+                  c.codec_version = $2
+                  OR (c.claimed_by IS NOT NULL AND c.claimed_at > $5)
+              )
+       )
+     ORDER BY i.id DESC
+     LIMIT $3
+     FOR UPDATE OF i SKIP LOCKED
+),
+claimed AS (
+    INSERT INTO derived_htj2k
+        (instance_fk, source_blob, codec_version, state, problem, blob_sha256, frames,
+         claimed_by, claimed_at)
+    SELECT p.id, p.blob_sha256, 0, 'failed', NULL, NULL, NULL, $4, $6
+      FROM picked p
+    ON CONFLICT (instance_fk) DO UPDATE SET
+        source_blob   = EXCLUDED.source_blob,
+        codec_version = 0,
+        state         = 'failed',
+        problem       = NULL,
+        blob_sha256   = NULL,
+        frames        = NULL,
+        claimed_by    = EXCLUDED.claimed_by,
+        claimed_at    = EXCLUDED.claimed_at
+    WHERE derived_htj2k.source_blob <> EXCLUDED.source_blob
+       OR (
+           derived_htj2k.codec_version <> $2
+           AND (derived_htj2k.claimed_by IS NULL OR derived_htj2k.claimed_at <= $5)
+       )
+    RETURNING instance_fk
+)
+SELECT p.id, p.sop_instance_uid, p.blob_sha256
+  FROM picked p
+  JOIN claimed c ON c.instance_fk = p.id
+ ORDER BY p.id DESC";
+
+/// Release an uncompleted HTJ2K lease held by `$2` for instance `$1`.
+const RELEASE_COPY_CLAIM_PG_SQL: &str = "DELETE FROM derived_htj2k
+ WHERE instance_fk = $1
+   AND claimed_by = $2
+   AND codec_version = 0";
+
+/// Format `(claimed_at, stale_cutoff)` in RFC3339 millisecond UTC matching
+/// [`crate::index::now`].
+fn lease_timestamps(now: DateTime<Utc>) -> (String, String) {
+    let claimed_at = now.to_rfc3339_opts(SecondsFormat::Millis, true);
+    let stale_cutoff = (now - ChronoDuration::seconds(COPY_LEASE_TTL_SECS))
+        .to_rfc3339_opts(SecondsFormat::Millis, true);
+    (claimed_at, stale_cutoff)
+}
+
+/// Process-unique worker identifier used for PostgreSQL lease ownership.
+fn worker_id() -> &'static str {
+    static ID: OnceLock<String> = OnceLock::new();
+    ID.get_or_init(|| {
+        let host = std::env::var("HOSTNAME")
+            .or_else(|_| std::env::var("POD_NAME"))
+            .unwrap_or_else(|_| "worker".to_owned());
+        let pid = std::process::id();
+        let nonce: u64 = rand::random();
+        format!("{host}-{pid}-{nonce:016x}")
+    })
+}
+
+fn parse_hash(s: &str) -> Result<BlobHash, sqlx::Error> {
+    BlobHash::from_hex(s)
+        .ok_or_else(|| sqlx::Error::Decode(format!("invalid blob_sha256 {s:?}").into()))
+}
+
+impl Index {
+    /// Claim up to `limit` scanned image instances that need an HTJ2K copy for
+    /// their current blob at [`CODEC_VERSION`], newest first.
+    ///
+    /// On SQLite this delegates directly to [`Index::copy_candidates`].
+    /// On PostgreSQL this atomically claims rows with `FOR UPDATE SKIP LOCKED`
+    /// and records `(claimed_by, claimed_at)` leases so multiple replicas
+    /// transcode concurrently without duplicate work, automatically reclaiming
+    /// leases older than [`COPY_LEASE_TTL_SECS`] (5 minutes) after a crash.
+    pub async fn claim_copy_candidates(
+        &self,
+        worker_id: &str,
+        limit: i64,
+    ) -> Result<Vec<(i64, String, BlobHash)>, sqlx::Error> {
+        if limit <= 0 {
+            return Ok(Vec::new());
+        }
+        match &self.pool {
+            DbPool::Sqlite(_) => self.copy_candidates(limit).await,
+            DbPool::Postgres(pool) => {
+                let (claimed_at, stale_cutoff) = lease_timestamps(Utc::now());
+                let rows = sqlx::query(CLAIM_COPY_CANDIDATES_PG_SQL)
+                    .bind(SCAN_VERSION)
+                    .bind(CODEC_VERSION)
+                    .bind(limit)
+                    .bind(worker_id)
+                    .bind(&stale_cutoff)
+                    .bind(&claimed_at)
+                    .fetch_all(pool)
+                    .await?;
+                rows.iter()
+                    .map(|r| Ok((r.try_get(0)?, r.try_get(1)?, parse_hash(r.try_get(2)?)?)))
+                    .collect()
+            }
+        }
+    }
+
+    /// Release an uncompleted HTJ2K copy lease previously claimed by
+    /// `worker_id` for instance `id`. No-op on SQLite or if the copy has
+    /// already been written or claimed by another worker.
+    pub async fn release_copy_claim(&self, id: i64, worker_id: &str) -> Result<(), sqlx::Error> {
+        match &self.pool {
+            DbPool::Sqlite(_) => Ok(()),
+            DbPool::Postgres(pool) => {
+                sqlx::query(RELEASE_COPY_CLAIM_PG_SQL)
+                    .bind(id)
+                    .bind(worker_id)
+                    .execute(pool)
+                    .await?;
+                Ok(())
+            }
+        }
+    }
+}
 
 /// Default number of on-demand encodes at once: half the cores, at least 1.
 pub(crate) fn default_encode_slots() -> usize {
@@ -392,11 +544,20 @@ impl Ingestor {
                 last_error = Some(e);
             }
         }
+        let worker = worker_id();
+        let mut claimed_ids = HashSet::new();
         if candidates && ids.len() < wanted {
-            for (id, _, _) in self.shared.index.copy_candidates(limit).await? {
+            for (id, _, _) in self
+                .shared
+                .index
+                .claim_copy_candidates(worker, limit)
+                .await?
+            {
                 if ids.len() >= wanted {
-                    break;
+                    let _ = self.shared.index.release_copy_claim(id, worker).await;
+                    continue;
                 }
+                claimed_ids.insert(id);
                 if !ids.contains(&id) {
                     ids.push(id);
                 }
@@ -415,21 +576,38 @@ impl Ingestor {
                 .collect();
             for (id, task) in tasks {
                 match task.await {
-                    Ok(Ok(written)) => recorded += usize::from(written),
+                    Ok(Ok(true)) => recorded += 1,
+                    Ok(Ok(false)) => {
+                        if claimed_ids.contains(&id) {
+                            let _ = self.shared.index.release_copy_claim(id, worker).await;
+                        }
+                    }
                     Ok(Err(e)) => {
                         error!(id, error = %e, "cannot record the copy; the row is retried later");
+                        if claimed_ids.contains(&id) {
+                            let _ = self.shared.index.release_copy_claim(id, worker).await;
+                        }
                         requeue.push(id);
                         last_error = Some(e);
                     }
                     Err(e) => {
                         error!(id, error = %e, "copy task failed");
+                        if claimed_ids.contains(&id) {
+                            let _ = self.shared.index.release_copy_claim(id, worker).await;
+                        }
                         requeue.push(id);
                         last_error = Some(IngestError::Storage(std::io::Error::other(e)));
                     }
                 }
             }
         }
-        requeue.extend(ids.get(reached..).unwrap_or_default());
+        let unreached = ids.get(reached..).unwrap_or_default();
+        for &id in unreached {
+            if claimed_ids.contains(&id) {
+                let _ = self.shared.index.release_copy_claim(id, worker).await;
+            }
+        }
+        requeue.extend(unreached);
         self.requeue_copies(ids[..queued].iter().filter(|id| requeue.contains(id)));
         match last_error {
             Some(e) if recorded == 0 => Err(e),
@@ -641,7 +819,7 @@ mod tests {
                 .unwrap();
         }
         let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM instances ORDER BY id")
-            .fetch_all(&ing.shared.index.pool)
+            .fetch_all(ing.shared.index.sqlite_pool())
             .await
             .unwrap();
         ing.shared
@@ -684,7 +862,7 @@ mod tests {
                 .unwrap();
         }
         let ids = sqlx::query_scalar("SELECT id FROM instances ORDER BY id")
-            .fetch_all(&ing.shared.index.pool)
+            .fetch_all(ing.shared.index.sqlite_pool())
             .await
             .unwrap();
         (ing, ids)
@@ -777,7 +955,7 @@ mod tests {
         ing.import_file(&first).await.unwrap();
         ing.import_file(&second).await.unwrap();
         let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM instances ORDER BY id")
-            .fetch_all(&ing.shared.index.pool)
+            .fetch_all(ing.shared.index.sqlite_pool())
             .await
             .unwrap();
         let index = ing.index();
@@ -836,7 +1014,7 @@ mod tests {
         .unwrap();
         ing.import_file(&src.join("IM00001.dcm")).await.unwrap();
         let id: i64 = sqlx::query_scalar("SELECT id FROM instances")
-            .fetch_one(&ing.shared.index.pool)
+            .fetch_one(ing.shared.index.sqlite_pool())
             .await
             .unwrap();
 
@@ -872,7 +1050,7 @@ mod tests {
             ing.import_file(&src.join(f)).await.unwrap();
         }
         let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM instances ORDER BY id")
-            .fetch_all(&ing.shared.index.pool)
+            .fetch_all(ing.shared.index.sqlite_pool())
             .await
             .unwrap();
         for id in &ids {
@@ -882,5 +1060,48 @@ mod tests {
         let stop = || calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 1;
         assert_eq!(ing.copy_requested(10, 1, stop).await.unwrap(), 1);
         assert_eq!(*ing.shared.copy_queue.lock().unwrap(), [ids[1]]);
+    }
+
+    #[test]
+    fn postgres_claim_sql_uses_skip_locked_and_stale_lease_recovery() {
+        assert!(CLAIM_COPY_CANDIDATES_PG_SQL.contains("FOR UPDATE OF i SKIP LOCKED"));
+        assert!(CLAIM_COPY_CANDIDATES_PG_SQL.contains("claimed_by"));
+        assert!(CLAIM_COPY_CANDIDATES_PG_SQL.contains("claimed_at"));
+        assert!(CLAIM_COPY_CANDIDATES_PG_SQL.contains("ON CONFLICT (instance_fk) DO UPDATE"));
+        assert!(CLAIM_COPY_CANDIDATES_PG_SQL.contains("RETURNING instance_fk"));
+        assert!(!CLAIM_COPY_CANDIDATES_PG_SQL.contains("?1"));
+        assert!(RELEASE_COPY_CLAIM_PG_SQL.contains("claimed_by = $2"));
+        assert!(RELEASE_COPY_CLAIM_PG_SQL.contains("codec_version = 0"));
+        assert!(!RELEASE_COPY_CLAIM_PG_SQL.contains("?1"));
+
+        let now = DateTime::parse_from_rfc3339("2026-06-15T12:05:00.123Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let (claimed_at, stale_cutoff) = lease_timestamps(now);
+        assert_eq!(claimed_at, "2026-06-15T12:05:00.123Z");
+        assert_eq!(stale_cutoff, "2026-06-15T12:00:00.123Z");
+        assert!(claimed_at > stale_cutoff);
+        assert_eq!(COPY_LEASE_TTL_SECS, 300);
+    }
+
+    #[test]
+    fn worker_id_is_stable_and_non_empty() {
+        let a = worker_id();
+        let b = worker_id();
+        assert!(!a.is_empty());
+        assert_eq!(a, b);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sqlite_claim_and_release_match_copy_candidates() {
+        let d = tempfile::tempdir().unwrap();
+        let (ing, _ids) = phantom_store(d.path(), 2).await;
+        let idx = ing.index();
+
+        assert!(idx.claim_copy_candidates("w1", 0).await.unwrap().is_empty());
+        let expected = idx.copy_candidates(10).await.unwrap();
+        let claimed = idx.claim_copy_candidates("w1", 10).await.unwrap();
+        assert_eq!(claimed, expected);
+        idx.release_copy_claim(claimed[0].0, "w1").await.unwrap();
     }
 }

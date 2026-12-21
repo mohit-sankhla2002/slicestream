@@ -101,22 +101,54 @@ Upper bound on the number of pods (sizes the pod DNS names in allowed_hosts).
 {{- end }}
 
 {{/*
-Fail early on settings that break the single-writer storage model.
+Writable storage root path inside the container. StatefulSet mounts the
+persistent volume at persistence.mountPath; stateless Deployment uses an
+ephemeral emptyDir at /data for local disk cache and upload spooling.
+*/}}
+{{- define "slicestream.dataMountPath" -}}
+{{- if eq .Values.workload.kind "deployment" -}}
+/data
+{{- else -}}
+{{ .Values.persistence.mountPath }}
+{{- end -}}
+{{- end }}
+
+{{/*
+Fail early on settings that break the storage locking / multi-writer contract.
+Multi-replica and HPA scaling are permitted when workload.kind == "deployment"
+with PostgreSQL ([storage.index] backend == "postgres") and a non-filesystem
+blob backend (s3 / gcs / azure), or when scaling.allowIndependentReplicas is
+explicitly enabled for sharded StatefulSet archives.
 */}}
 {{- define "slicestream.validate" -}}
+{{- $workloadKind := .Values.workload.kind | default "statefulset" }}
+{{- if not (or (eq $workloadKind "statefulset") (eq $workloadKind "deployment")) }}
+{{- fail (printf "slicestream: workload.kind must be \"statefulset\" or \"deployment\" (got %q)" $workloadKind) }}
+{{- end }}
+{{- $storage := .Values.config.storage | default dict }}
+{{- $blobBackend := get $storage "backend" | default "filesystem" }}
+{{- $index := get $storage "index" | default dict }}
+{{- $indexBackend := get $index "backend" | default "sqlite" }}
+{{- $multiWriterReady := and (eq $workloadKind "deployment") (eq $indexBackend "postgres") (ne $blobBackend "filesystem") }}
+{{- if not $multiWriterReady }}
 {{- if not .Values.scaling.allowIndependentReplicas }}
 {{- if gt (int .Values.replicaCount) 1 }}
-{{- fail "slicestream: replicaCount > 1 would give each pod its own independent archive (one server owns one storage root). Keep 1, or set scaling.allowIndependentReplicas=true if that is really what you want." }}
+{{- fail "slicestream: replicaCount > 1 requires workload.kind=\"deployment\" with config.storage.index.backend=\"postgres\" and a non-filesystem config.storage.backend (or scaling.allowIndependentReplicas=true for independent StatefulSet shards)." }}
 {{- end }}
-{{- if and .Values.autoscaling.enabled (gt (int .Values.autoscaling.maxReplicas) 1) }}
-{{- fail "slicestream: autoscaling.maxReplicas > 1 would give each pod its own independent archive (one server owns one storage root). Set scaling.allowIndependentReplicas=true to allow it." }}
+{{- if .Values.autoscaling.enabled }}
+{{- fail "slicestream: autoscaling.enabled requires workload.kind=\"deployment\" with config.storage.index.backend=\"postgres\" and a non-filesystem config.storage.backend (or scaling.allowIndependentReplicas=true for independent StatefulSet shards)." }}
+{{- end }}
+{{- else if and (eq $workloadKind "deployment") (or (gt (int .Values.replicaCount) 1) .Values.autoscaling.enabled) }}
+{{- fail "slicestream: multi-replica or autoscaled Deployment requires config.storage.index.backend=\"postgres\" and config.storage.backend != \"filesystem\"." }}
 {{- end }}
 {{- end }}
+{{- if eq $workloadKind "statefulset" }}
 {{- if and .Values.persistence.enabled .Values.persistence.existingClaim (or (gt (int .Values.replicaCount) 1) .Values.autoscaling.enabled) }}
 {{- fail "slicestream: persistence.existingClaim binds every replica to the same storage root; it requires replicaCount <= 1 and autoscaling disabled." }}
 {{- end }}
 {{- if and .Values.persistence.enabled .Values.persistence.standalone (not .Values.persistence.existingClaim) (or (gt (int .Values.replicaCount) 1) .Values.autoscaling.enabled) }}
 {{- fail "slicestream: persistence.standalone binds every replica to the same storage root; it requires replicaCount <= 1 and autoscaling disabled." }}
+{{- end }}
 {{- end }}
 {{- end }}
 
@@ -186,8 +218,9 @@ Takes (dict "prefix" "<dotted.header>" "table" <map>).
 {{- end }}
 
 {{/*
-The effective configuration: config <- secretConfig, then the keys the chart
-must own (listen addresses, storage root, web_dir) and allowed_hosts.
+The effective configuration: config <- secretConfig (including nested tables
+such as [storage.index] when present), then the keys the chart must own
+(listen addresses, storage root, web_dir) and allowed_hosts.
 */}}
 {{- define "slicestream.configToml" -}}
 {{- $cfg := mergeOverwrite (deepCopy (.Values.config | default dict)) (deepCopy (.Values.secretConfig | default dict)) }}
@@ -200,12 +233,18 @@ must own (listen addresses, storage root, web_dir) and allowed_hosts.
 {{- $ns := .Release.Namespace }}
 {{- $cd := .Values.clusterDomain }}
 {{- $hosts := list "localhost" "127.0.0.1" "[::1]" }}
-{{- range $svc := list $fullname $headless }}
+{{- $svcs := list $fullname }}
+{{- if eq .Values.workload.kind "statefulset" }}
+{{- $svcs = append $svcs $headless }}
+{{- end }}
+{{- range $svc := $svcs }}
 {{- $hosts = concat $hosts (list $svc (printf "%s.%s" $svc $ns) (printf "%s.%s.svc" $svc $ns) (printf "%s.%s.svc.%s" $svc $ns $cd)) }}
 {{- end }}
+{{- if eq .Values.workload.kind "statefulset" }}
 {{- range $i := until (int (include "slicestream.maxPods" .)) }}
 {{- $pod := printf "%s-%d.%s" $fullname $i $headless }}
 {{- $hosts = concat $hosts (list (printf "%s.%s.svc" $pod $ns) (printf "%s.%s.svc.%s" $pod $ns $cd)) }}
+{{- end }}
 {{- end }}
 {{- if .Values.ingress.enabled }}
 {{- range .Values.ingress.hosts }}
@@ -220,7 +259,7 @@ must own (listen addresses, storage root, web_dir) and allowed_hosts.
 {{- end }}
 {{- $_ := set $cfg "http" $http }}
 {{- $storage := get $cfg "storage" | default dict }}
-{{- $_ := set $storage "root" .Values.persistence.mountPath }}
+{{- $_ := set $storage "root" (include "slicestream.dataMountPath" .) }}
 {{- $_ := set $cfg "storage" $storage }}
 {{- $dimse := get $cfg "dimse" | default dict }}
 {{- $_ := set $dimse "addr" (printf "0.0.0.0:%d" (int .Values.containerPorts.dimse)) }}

@@ -2,9 +2,11 @@
 //! resolution) queries against [`Index`].
 
 use slicestream_dicomweb::Matcher;
+use sqlx::postgres::{PgRow, Postgres};
 use sqlx::sqlite::{Sqlite, SqliteRow};
 use sqlx::{QueryBuilder, Row};
 
+use crate::index::DbPool;
 use crate::{BlobHash, Index, InstanceRef, SCAN_VERSION, fold_name};
 
 /// Patient-level attributes and aggregate counts returned by
@@ -29,7 +31,11 @@ pub struct RetrieveFilter {
     pub sop_uids: Vec<String>,
 }
 
-type Qb<'a> = QueryBuilder<'a, Sqlite>;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Dialect {
+    Sqlite,
+    Postgres,
+}
 
 const PATIENT_SELECT: &str = "SELECT p.patient_id,
     COALESCE(p.patient_name, (SELECT st.patient_name FROM studies st
@@ -43,7 +49,7 @@ const PATIENT_SELECT: &str = "SELECT p.patient_id,
         WHERE st.patient_fk = p.id),
     (SELECT COUNT(*) FROM instances i JOIN series s ON s.id = i.series_fk
         JOIN studies st ON st.id = s.study_fk WHERE st.patient_fk = p.id)
-    FROM patients p WHERE 1";
+    FROM patients p";
 
 const PATIENT_NAME_FOLDED: &str = "COALESCE(
     (SELECT st.patient_name_folded FROM studies st
@@ -56,8 +62,7 @@ const RETRIEVE_SELECT: &str = "SELECT i.id, st.study_instance_uid, s.series_inst
     FROM instances i
     JOIN series s ON s.id = i.series_fk
     JOIN studies st ON st.id = s.study_fk
-    JOIN patients p ON p.id = st.patient_fk
-    WHERE 1";
+    JOIN patients p ON p.id = st.patient_fk";
 
 fn decode_err(msg: String) -> sqlx::Error {
     sqlx::Error::Decode(msg.into())
@@ -81,6 +86,23 @@ fn glob_escape(pattern: &str) -> String {
     out
 }
 
+/// Convert a DICOM wildcard pattern (`*`, `?`) into a PostgreSQL `LIKE ... ESCAPE '\'`
+/// pattern, escaping literal `\`, `%`, and `_`.
+fn like_escape(pattern: &str) -> String {
+    let mut out = String::with_capacity(pattern.len());
+    for c in pattern.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '%' => out.push_str("\\%"),
+            '_' => out.push_str("\\_"),
+            '*' => out.push('%'),
+            '?' => out.push('_'),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// Non-empty entries of a list matcher.
 fn non_empty(values: &[String]) -> Vec<&str> {
     values
@@ -90,7 +112,27 @@ fn non_empty(values: &[String]) -> Vec<&str> {
         .collect()
 }
 
-fn push_match(qb: &mut Qb<'_>, expr: &str, matcher: &Matcher, fold: bool) {
+fn push_false<DB: sqlx::Database>(qb: &mut QueryBuilder<'_, DB>, dialect: Dialect) {
+    match dialect {
+        Dialect::Sqlite => {
+            qb.push(" AND 0");
+        }
+        Dialect::Postgres => {
+            qb.push(" AND FALSE");
+        }
+    }
+}
+
+fn push_match<'a, DB>(
+    qb: &mut QueryBuilder<'a, DB>,
+    expr: &str,
+    matcher: &Matcher,
+    fold: bool,
+    dialect: Dialect,
+) where
+    DB: sqlx::Database,
+    String: sqlx::Encode<'a, DB> + sqlx::Type<DB>,
+{
     let normalize = |s: &str| {
         if fold { fold_name(s) } else { s.to_string() }
     };
@@ -108,7 +150,7 @@ fn push_match(qb: &mut Qb<'_>, expr: &str, matcher: &Matcher, fold: bool) {
             }
             let filtered = non_empty(values);
             if filtered.is_empty() {
-                qb.push(" AND 0");
+                push_false(qb, dialect);
                 return;
             }
             qb.push(" AND ").push(expr).push(" IN (");
@@ -118,20 +160,34 @@ fn push_match(qb: &mut Qb<'_>, expr: &str, matcher: &Matcher, fold: bool) {
             }
             qb.push(")");
         }
-        Matcher::Wildcard(p) => {
-            let pattern = glob_escape(&normalize(p));
-            qb.push(" AND ")
-                .push(expr)
-                .push(" GLOB ")
-                .push_bind(pattern);
-        }
+        Matcher::Wildcard(p) => match dialect {
+            Dialect::Sqlite => {
+                let pattern = glob_escape(&normalize(p));
+                qb.push(" AND ")
+                    .push(expr)
+                    .push(" GLOB ")
+                    .push_bind(pattern);
+            }
+            Dialect::Postgres => {
+                let pattern = like_escape(&normalize(p));
+                qb.push(" AND ")
+                    .push(expr)
+                    .push(" LIKE ")
+                    .push_bind(pattern)
+                    .push(" ESCAPE '\\'");
+            }
+        },
         Matcher::Range { .. } => {
-            qb.push(" AND 0");
+            push_false(qb, dialect);
         }
     }
 }
 
-fn push_in<'a>(qb: &mut Qb<'a>, col: &str, values: &'a [String]) {
+fn push_in<'a, DB>(qb: &mut QueryBuilder<'a, DB>, col: &str, values: &'a [String])
+where
+    DB: sqlx::Database,
+    &'a str: sqlx::Encode<'a, DB> + sqlx::Type<DB>,
+{
     if values.is_empty() {
         return;
     }
@@ -143,6 +199,59 @@ fn push_in<'a>(qb: &mut Qb<'a>, col: &str, values: &'a [String]) {
     qb.push(")");
 }
 
+fn build_find_patients<'a, DB>(
+    patient_id: Option<&Matcher>,
+    patient_name: Option<&Matcher>,
+    max_results: u32,
+    dialect: Dialect,
+) -> QueryBuilder<'a, DB>
+where
+    DB: sqlx::Database,
+    String: sqlx::Encode<'a, DB> + sqlx::Type<DB>,
+    i64: sqlx::Encode<'a, DB> + sqlx::Type<DB>,
+{
+    let mut qb: QueryBuilder<'a, DB> = QueryBuilder::new(PATIENT_SELECT);
+    qb.push(match dialect {
+        Dialect::Sqlite => " WHERE 1",
+        Dialect::Postgres => " WHERE TRUE",
+    });
+    if let Some(m) = patient_id {
+        push_match(&mut qb, "p.patient_id", m, false, dialect);
+    }
+    if let Some(m) = patient_name {
+        push_match(&mut qb, PATIENT_NAME_FOLDED, m, true, dialect);
+    }
+    qb.push(" ORDER BY p.id LIMIT ")
+        .push_bind(i64::from(max_results));
+    qb
+}
+
+fn build_retrieve_instances<'a, DB>(
+    filter: &'a RetrieveFilter,
+    dialect: Dialect,
+) -> QueryBuilder<'a, DB>
+where
+    DB: sqlx::Database,
+    &'a str: sqlx::Encode<'a, DB> + sqlx::Type<DB>,
+{
+    let mut qb: QueryBuilder<'a, DB> = QueryBuilder::new(RETRIEVE_SELECT);
+    qb.push(match dialect {
+        Dialect::Sqlite => " WHERE 1",
+        Dialect::Postgres => " WHERE TRUE",
+    });
+    push_in(&mut qb, "p.patient_id", &filter.patient_ids);
+    push_in(&mut qb, "st.study_instance_uid", &filter.study_uids);
+    push_in(&mut qb, "s.series_instance_uid", &filter.series_uids);
+    push_in(&mut qb, "i.sop_instance_uid", &filter.sop_uids);
+    qb.push(match dialect {
+        Dialect::Sqlite => " ORDER BY st.id, s.id, i.slice_position, i.instance_number, i.id",
+        Dialect::Postgres => {
+            " ORDER BY st.id, s.id, i.slice_position ASC NULLS FIRST, i.instance_number ASC NULLS FIRST, i.id"
+        }
+    });
+    qb
+}
+
 impl Index {
     /// Query patients matching `patient_id` and `patient_name`, ordered by
     /// internal patient id and capped at `max_results`.
@@ -152,18 +261,28 @@ impl Index {
         patient_name: Option<&Matcher>,
         max_results: u32,
     ) -> Result<Vec<PatientFields>, sqlx::Error> {
-        let mut qb: Qb<'_> = QueryBuilder::new(PATIENT_SELECT);
-        if let Some(m) = patient_id {
-            push_match(&mut qb, "p.patient_id", m, false);
+        match &self.pool {
+            DbPool::Sqlite(pool) => {
+                let mut qb = build_find_patients::<Sqlite>(
+                    patient_id,
+                    patient_name,
+                    max_results,
+                    Dialect::Sqlite,
+                );
+                let rows = qb.build().fetch_all(pool).await?;
+                rows.iter().map(decode_patient_sqlite).collect()
+            }
+            DbPool::Postgres(pool) => {
+                let mut qb = build_find_patients::<Postgres>(
+                    patient_id,
+                    patient_name,
+                    max_results,
+                    Dialect::Postgres,
+                );
+                let rows = qb.build().fetch_all(pool).await?;
+                rows.iter().map(decode_patient_pg).collect()
+            }
         }
-        if let Some(m) = patient_name {
-            push_match(&mut qb, PATIENT_NAME_FOLDED, m, true);
-        }
-        qb.push(" ORDER BY p.id LIMIT ")
-            .push_bind(i64::from(max_results));
-
-        let rows = qb.build().fetch_all(&self.pool).await?;
-        rows.iter().map(decode_patient).collect()
     }
 
     /// Resolve stored instances matching all non-empty UID / Patient ID lists in
@@ -181,50 +300,75 @@ impl Index {
             return Ok(Vec::new());
         }
 
-        let mut qb: Qb<'_> = QueryBuilder::new(RETRIEVE_SELECT);
-        push_in(&mut qb, "p.patient_id", &filter.patient_ids);
-        push_in(&mut qb, "st.study_instance_uid", &filter.study_uids);
-        push_in(&mut qb, "s.series_instance_uid", &filter.series_uids);
-        push_in(&mut qb, "i.sop_instance_uid", &filter.sop_uids);
-        qb.push(" ORDER BY st.id, s.id, i.slice_position, i.instance_number, i.id");
-
-        let rows = qb.build().fetch_all(&self.pool).await?;
-        rows.iter().map(decode_instance_ref).collect()
+        match &self.pool {
+            DbPool::Sqlite(pool) => {
+                let mut qb = build_retrieve_instances::<Sqlite>(filter, Dialect::Sqlite);
+                let rows = qb.build().fetch_all(pool).await?;
+                rows.iter().map(decode_instance_ref_sqlite).collect()
+            }
+            DbPool::Postgres(pool) => {
+                let mut qb = build_retrieve_instances::<Postgres>(filter, Dialect::Postgres);
+                let rows = qb.build().fetch_all(pool).await?;
+                rows.iter().map(decode_instance_ref_pg).collect()
+            }
+        }
     }
 }
 
-fn decode_patient(r: &SqliteRow) -> Result<PatientFields, sqlx::Error> {
-    Ok(PatientFields {
-        patient_id: r.try_get(0)?,
-        patient_name: r.try_get(1)?,
-        patient_birth_date: r.try_get(2)?,
-        patient_sex: r.try_get(3)?,
-        study_count: r.try_get(4)?,
-        series_count: r.try_get(5)?,
-        instance_count: r.try_get(6)?,
-    })
+macro_rules! decode_patient {
+    ($r:expr) => {{
+        let r = $r;
+        Ok(PatientFields {
+            patient_id: r.try_get(0)?,
+            patient_name: r.try_get(1)?,
+            patient_birth_date: r.try_get(2)?,
+            patient_sex: r.try_get(3)?,
+            study_count: r.try_get(4)?,
+            series_count: r.try_get(5)?,
+            instance_count: r.try_get(6)?,
+        })
+    }};
 }
 
-fn decode_instance_ref(r: &SqliteRow) -> Result<InstanceRef, sqlx::Error> {
-    let frames: i64 = r.try_get(7)?;
-    let info: Option<&str> = r.try_get(8)?;
-    let version: i64 = r.try_get(9)?;
-    Ok(InstanceRef {
-        id: r.try_get(0)?,
-        study_uid: r.try_get(1)?,
-        series_uid: r.try_get(2)?,
-        sop_uid: r.try_get(3)?,
-        sop_class_uid: r.try_get(4)?,
-        blob: parse_hash(r.try_get(5)?)?,
-        transfer_syntax: r.try_get(6)?,
-        number_of_frames: u32::try_from(frames)
-            .map_err(|_| decode_err(format!("invalid number_of_frames {frames}")))?,
-        frame_info: info
-            .map(serde_json::from_str)
-            .transpose()
-            .map_err(|e| decode_err(format!("invalid frame_info JSON: {e}")))?,
-        scanned: version >= SCAN_VERSION,
-    })
+macro_rules! decode_instance_ref {
+    ($r:expr) => {{
+        let r = $r;
+        let frames: i64 = r.try_get(7)?;
+        let info: Option<&str> = r.try_get(8)?;
+        let version: i64 = r.try_get(9)?;
+        Ok(InstanceRef {
+            id: r.try_get(0)?,
+            study_uid: r.try_get(1)?,
+            series_uid: r.try_get(2)?,
+            sop_uid: r.try_get(3)?,
+            sop_class_uid: r.try_get(4)?,
+            blob: parse_hash(r.try_get(5)?)?,
+            transfer_syntax: r.try_get(6)?,
+            number_of_frames: u32::try_from(frames)
+                .map_err(|_| decode_err(format!("invalid number_of_frames {frames}")))?,
+            frame_info: info
+                .map(serde_json::from_str)
+                .transpose()
+                .map_err(|e| decode_err(format!("invalid frame_info JSON: {e}")))?,
+            scanned: version >= SCAN_VERSION,
+        })
+    }};
+}
+
+fn decode_patient_sqlite(r: &SqliteRow) -> Result<PatientFields, sqlx::Error> {
+    decode_patient!(r)
+}
+
+fn decode_patient_pg(r: &PgRow) -> Result<PatientFields, sqlx::Error> {
+    decode_patient!(r)
+}
+
+fn decode_instance_ref_sqlite(r: &SqliteRow) -> Result<InstanceRef, sqlx::Error> {
+    decode_instance_ref!(r)
+}
+
+fn decode_instance_ref_pg(r: &PgRow) -> Result<InstanceRef, sqlx::Error> {
+    decode_instance_ref!(r)
 }
 
 #[cfg(test)]
@@ -975,5 +1119,70 @@ mod tests {
         let unscanned = &got[3];
         assert!(!unscanned.scanned);
         assert_eq!(unscanned.frame_info, None);
+    }
+
+    #[test]
+    fn pg_find_patients_query_uses_postgres_sql_and_dollar_bindings() {
+        let id = Matcher::Single("P1".into());
+        let name = Matcher::Wildcard("DOE*?".into());
+        let qb = build_find_patients::<Postgres>(Some(&id), Some(&name), 25, Dialect::Postgres);
+        let sql = qb.sql();
+
+        assert!(sql.contains("FROM patients p WHERE TRUE"));
+        assert!(!sql.contains("WHERE 1"));
+        assert!(!sql.contains(" GLOB "));
+        assert!(sql.contains("AND p.patient_id = $1"));
+        assert!(sql.contains("LIKE $2 ESCAPE '\\'"));
+        assert!(sql.ends_with(" ORDER BY p.id LIMIT $3"));
+    }
+
+    #[test]
+    fn pg_find_patients_list_and_range_use_false_and_in() {
+        let list_id = Matcher::List(vec!["P1".into(), "".into(), "P2".into()]);
+        let range_name = Matcher::Range {
+            from: Some("A".into()),
+            to: Some("Z".into()),
+        };
+        let qb = build_find_patients::<Postgres>(
+            Some(&list_id),
+            Some(&range_name),
+            10,
+            Dialect::Postgres,
+        );
+        let sql = qb.sql();
+
+        assert!(sql.contains("AND p.patient_id IN ($1, $2)"));
+        assert!(sql.contains("AND FALSE"));
+        assert!(!sql.contains("AND 0"));
+        assert!(sql.ends_with(" ORDER BY p.id LIMIT $3"));
+
+        let empty_only = Matcher::List(vec!["".into()]);
+        let qb2 = build_find_patients::<Postgres>(Some(&empty_only), None, 5, Dialect::Postgres);
+        let sql2 = qb2.sql();
+        assert!(sql2.contains("AND FALSE"));
+        assert!(!sql2.contains("AND 0"));
+        assert!(sql2.ends_with(" ORDER BY p.id LIMIT $1"));
+    }
+
+    #[test]
+    fn pg_retrieve_instances_query_uses_postgres_sql_and_nulls_first() {
+        let filter = RetrieveFilter {
+            patient_ids: vec!["P1".into()],
+            study_uids: vec!["1.2.1".into(), "1.2.2".into()],
+            series_uids: vec!["1.2.1.1".into()],
+            sop_uids: vec!["1.2.1.1.1".into(), "1.2.1.1.2".into()],
+        };
+        let qb = build_retrieve_instances::<Postgres>(&filter, Dialect::Postgres);
+        let sql = qb.sql();
+
+        assert!(sql.contains("WHERE TRUE"));
+        assert!(!sql.contains("WHERE 1"));
+        assert!(sql.contains("AND p.patient_id IN ($1)"));
+        assert!(sql.contains("AND st.study_instance_uid IN ($2, $3)"));
+        assert!(sql.contains("AND s.series_instance_uid IN ($4)"));
+        assert!(sql.contains("AND i.sop_instance_uid IN ($5, $6)"));
+        assert!(sql.ends_with(
+            " ORDER BY st.id, s.id, i.slice_position ASC NULLS FIRST, i.instance_number ASC NULLS FIRST, i.id"
+        ));
     }
 }

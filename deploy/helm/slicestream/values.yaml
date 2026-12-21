@@ -1,11 +1,13 @@
 # Default values for the SliceStream chart.
 #
 # Storage model (read deploy/README.md before changing replicaCount):
-#   One process owns a storage root (it takes the root's LOCK file, and keeps
-#   index.sqlite, tmp/ and the remote-object disk cache there). The chart
-#   therefore runs a single-replica StatefulSet: Kubernetes never starts a
-#   replacement pod until the old one is gone, so two servers never share a
-#   root, and the volume claim outlives `helm uninstall`.
+#   - Default ("statefulset"): one process owns a storage root (it takes the
+#     root's LOCK file and keeps index.sqlite, tmp/ and the remote-object disk
+#     cache on a PersistentVolumeClaim). Runs as a single-replica StatefulSet.
+#   - Horizontal multi-writer ("deployment"): stateless multi-replica
+#     Deployment backed by a shared PostgreSQL index ([storage.index]
+#     backend = "postgres") and a remote object store (s3 / gcs / azure), with
+#     an ephemeral emptyDir at /data for local disk caching and upload spooling.
 
 nameOverride: ""
 fullnameOverride: ""
@@ -13,6 +15,11 @@ fullnameOverride: ""
 commonLabels: {}
 # Used for the fully qualified service names added to [http] allowed_hosts.
 clusterDomain: cluster.local
+
+workload:
+  # "statefulset" (single-writer SQLite + PVC) or "deployment" (stateless
+  # multi-replica PostgreSQL + remote object_store).
+  kind: statefulset
 
 image:
   repository: ghcr.io/mohit-sankhla2002/slicestream
@@ -24,9 +31,11 @@ image:
 
 imagePullSecrets: []
 
-# Single writer per storage root: must stay 1 (or 0 to stop the server, for
-# instance to run an offline `slicestream-server import`). See
-# scaling.allowIndependentReplicas for the only multi-replica escape hatch.
+# Single writer per storage root in statefulset mode: must stay 1 (or 0 to stop
+# the server, for instance to run an offline `slicestream-server import`). Set
+# workload.kind=deployment with config.storage.index.backend=postgres and a
+# non-filesystem config.storage.backend for multi-replica horizontal scaling.
+# See scaling.allowIndependentReplicas for the independent-shard escape hatch.
 replicaCount: 1
 
 scaling:
@@ -68,6 +77,14 @@ config:
     #   bucket: dicom-archive
     #   prefix: site-a/
     #   region: eu-west-1
+    # Metadata index backend. Defaults to local SQLite on the storage root.
+    # For multi-replica horizontal scaling (workload.kind: deployment), set
+    # backend: postgres and supply SLICESTREAM_DATABASE_URL via database.existingSecret.
+    # index:
+    #   backend: postgres              # sqlite | postgres
+    #   max_connections: 16
+    #   min_connections: 2
+    #   acquire_timeout_secs: 10
     cache:
       enabled: true
       max_bytes: 10737418240         # 10 GiB, on the persistent volume
@@ -181,6 +198,12 @@ allowedHosts:
 # Prefer workload identity (serviceAccount.annotations) where available.
 objectStore:
   existingSecret: ""
+
+# PostgreSQL connection string injected as SLICESTREAM_DATABASE_URL from a
+# pre-existing Secret so database credentials never enter the ConfigMap.
+database:
+  existingSecret: ""
+  secretKey: DATABASE_URL
 
 # Extra environment for the server container.
 extraEnv: []
@@ -364,8 +387,9 @@ podDisruptionBudget:
   maxUnavailable: 0
   # minAvailable: 1
 
-# Off by default and capped by the single-writer rule: maxReplicas > 1
-# requires scaling.allowIndependentReplicas.
+# Off by default. Requires workload.kind=deployment with
+# config.storage.index.backend=postgres and a non-filesystem blob backend
+# (or scaling.allowIndependentReplicas=true for independent StatefulSet shards).
 autoscaling:
   enabled: false
   minReplicas: 1

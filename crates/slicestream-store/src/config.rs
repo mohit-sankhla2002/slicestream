@@ -101,6 +101,78 @@ impl Default for TieredCacheConfig {
     }
 }
 
+/// Index database backend provider for `[storage.index].backend`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum IndexBackend {
+    /// Embedded SQLite index under `<storage.root>/index.sqlite`.
+    #[default]
+    Sqlite,
+    /// Shared PostgreSQL index for multi-writer deployments.
+    Postgres,
+}
+
+/// Index database settings (`[storage.index]`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct IndexConfig {
+    /// Index database backend (`sqlite` or `postgres`).
+    pub backend: IndexBackend,
+    /// PostgreSQL connection URL (falls back to `SLICESTREAM_DATABASE_URL`).
+    pub url: Option<String>,
+    /// Maximum number of pooled PostgreSQL connections.
+    pub max_connections: u32,
+    /// Minimum number of idle pooled PostgreSQL connections.
+    pub min_connections: u32,
+    /// Connection acquire timeout, in seconds.
+    pub acquire_timeout_secs: u64,
+    /// Allow pairing a PostgreSQL index with the local `filesystem` blob backend.
+    pub allow_local_blobs: bool,
+}
+
+impl Default for IndexConfig {
+    fn default() -> Self {
+        Self {
+            backend: IndexBackend::Sqlite,
+            url: None,
+            max_connections: 16,
+            min_connections: 2,
+            acquire_timeout_secs: 10,
+            allow_local_blobs: false,
+        }
+    }
+}
+
+impl fmt::Debug for IndexConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IndexConfig")
+            .field("backend", &self.backend)
+            .field("url", &self.url.as_ref().map(|_| "<redacted>"))
+            .field("max_connections", &self.max_connections)
+            .field("min_connections", &self.min_connections)
+            .field("acquire_timeout_secs", &self.acquire_timeout_secs)
+            .field("allow_local_blobs", &self.allow_local_blobs)
+            .finish()
+    }
+}
+
+impl IndexConfig {
+    /// Resolve the PostgreSQL connection URL from `url`, falling back to the
+    /// `SLICESTREAM_DATABASE_URL` environment variable.
+    pub fn resolved_url(&self) -> Option<String> {
+        self.resolved_url_with(|key| std::env::var(key).ok())
+    }
+
+    fn resolved_url_with(&self, env_lookup: impl FnOnce(&str) -> Option<String>) -> Option<String> {
+        if let Some(url) = self.url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(url.to_string());
+        }
+        env_lookup("SLICESTREAM_DATABASE_URL")
+            .map(|v| v.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+}
+
 /// Storage settings. Every field has a default, so `[storage]` may be empty.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -117,6 +189,8 @@ pub struct StorageConfig {
     pub object_store: ObjectStoreConfig,
     /// Local tiered disk cache settings for remote backends.
     pub cache: TieredCacheConfig,
+    /// Index database settings (`[storage.index]`).
+    pub index: IndexConfig,
 }
 
 impl Default for StorageConfig {
@@ -128,11 +202,18 @@ impl Default for StorageConfig {
             backend: StorageBackend::default(),
             object_store: ObjectStoreConfig::default(),
             cache: TieredCacheConfig::default(),
+            index: IndexConfig::default(),
         }
     }
 }
 
 impl StorageConfig {
+    /// Whether this configuration supports multiple concurrent server replicas
+    /// (shared PostgreSQL index paired with a non-filesystem blob store).
+    pub fn is_multi_writer(&self) -> bool {
+        self.index.backend == IndexBackend::Postgres && self.backend != StorageBackend::Filesystem
+    }
+
     /// Validate storage settings that parse cleanly but are invalid together.
     pub fn validate(&self) -> Result<(), String> {
         match self.backend {
@@ -157,6 +238,39 @@ impl StorageConfig {
                 return Err(format!(
                     "[storage.object_store] endpoint {ep:?} uses http://; set allow_http = true or use https://"
                 ));
+            }
+        }
+
+        if self.index.backend == IndexBackend::Postgres {
+            if self.index.resolved_url().is_none() {
+                return Err(
+                    "[storage.index] url (or SLICESTREAM_DATABASE_URL) must be set when backend is postgres"
+                        .to_string(),
+                );
+            }
+            if self.index.max_connections < 1 {
+                return Err(
+                    "[storage.index] max_connections must be at least 1 when backend is postgres"
+                        .to_string(),
+                );
+            }
+            if self.index.min_connections > self.index.max_connections {
+                return Err(format!(
+                    "[storage.index] min_connections ({}) must not exceed max_connections ({})",
+                    self.index.min_connections, self.index.max_connections
+                ));
+            }
+            if self.index.acquire_timeout_secs < 1 {
+                return Err(
+                    "[storage.index] acquire_timeout_secs must be at least 1 when backend is postgres"
+                        .to_string(),
+                );
+            }
+            if self.backend == StorageBackend::Filesystem && !self.index.allow_local_blobs {
+                return Err(
+                    "[storage.index] postgres backend with local filesystem blobs requires allow_local_blobs = true"
+                        .to_string(),
+                );
             }
         }
 
@@ -335,5 +449,220 @@ mod tests {
             ..StorageConfig::default()
         };
         assert!(https.validate().is_ok());
+    }
+
+    #[test]
+    fn index_config_defaults_and_roundtrip() {
+        let cfg: IndexConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(cfg.backend, IndexBackend::Sqlite);
+        assert_eq!(cfg.url, None);
+        assert_eq!(cfg.max_connections, 16);
+        assert_eq!(cfg.min_connections, 2);
+        assert_eq!(cfg.acquire_timeout_secs, 10);
+        assert!(!cfg.allow_local_blobs);
+
+        for (json, expected) in [
+            (r#""sqlite""#, IndexBackend::Sqlite),
+            (r#""postgres""#, IndexBackend::Postgres),
+        ] {
+            let parsed: IndexBackend = serde_json::from_str(json).unwrap();
+            assert_eq!(parsed, expected);
+            assert_eq!(serde_json::to_string(&parsed).unwrap(), json);
+        }
+
+        let err = serde_json::from_str::<IndexConfig>(r#"{"bogus": 1}"#).unwrap_err();
+        assert!(err.to_string().contains("unknown field"));
+    }
+
+    #[test]
+    fn index_config_debug_redacts_url() {
+        let cfg = IndexConfig {
+            backend: IndexBackend::Postgres,
+            url: Some("postgres://admin:super_secret_pw@db.internal:5432/slicestream".into()),
+            ..IndexConfig::default()
+        };
+        let rendered = format!("{cfg:?}");
+        assert!(rendered.contains("Postgres"));
+        assert!(rendered.contains("<redacted>"));
+        assert!(!rendered.contains("super_secret_pw"));
+        assert!(!rendered.contains("db.internal"));
+
+        let empty = IndexConfig::default();
+        let rendered_empty = format!("{empty:?}");
+        assert!(!rendered_empty.contains("<redacted>"));
+    }
+
+    #[test]
+    fn index_config_resolved_url_fallback() {
+        let with_url = IndexConfig {
+            url: Some("  postgres://direct/db  ".into()),
+            ..IndexConfig::default()
+        };
+        assert_eq!(
+            with_url
+                .resolved_url_with(|_| Some("postgres://env/db".into()))
+                .as_deref(),
+            Some("postgres://direct/db")
+        );
+
+        let blank_url = IndexConfig {
+            url: Some("   ".into()),
+            ..IndexConfig::default()
+        };
+        assert_eq!(
+            blank_url
+                .resolved_url_with(|k| {
+                    assert_eq!(k, "SLICESTREAM_DATABASE_URL");
+                    Some("postgres://env/db".into())
+                })
+                .as_deref(),
+            Some("postgres://env/db")
+        );
+
+        let missing = IndexConfig::default();
+        assert_eq!(missing.resolved_url_with(|_| None), None);
+        assert_eq!(missing.resolved_url_with(|_| Some("  ".into())), None);
+    }
+
+    #[test]
+    fn is_multi_writer_depends_on_index_and_blob_backend() {
+        let sqlite_fs = StorageConfig::default();
+        assert!(!sqlite_fs.is_multi_writer());
+
+        let sqlite_s3 = StorageConfig {
+            backend: StorageBackend::S3,
+            ..StorageConfig::default()
+        };
+        assert!(!sqlite_s3.is_multi_writer());
+
+        let pg_fs = StorageConfig {
+            backend: StorageBackend::Filesystem,
+            index: IndexConfig {
+                backend: IndexBackend::Postgres,
+                allow_local_blobs: true,
+                ..IndexConfig::default()
+            },
+            ..StorageConfig::default()
+        };
+        assert!(!pg_fs.is_multi_writer());
+
+        for backend in [
+            StorageBackend::S3,
+            StorageBackend::Gcs,
+            StorageBackend::Azure,
+            StorageBackend::Memory,
+        ] {
+            let pg_remote = StorageConfig {
+                backend,
+                index: IndexConfig {
+                    backend: IndexBackend::Postgres,
+                    ..IndexConfig::default()
+                },
+                ..StorageConfig::default()
+            };
+            assert!(pg_remote.is_multi_writer());
+        }
+    }
+
+    #[test]
+    fn validate_checks_postgres_index_config() {
+        let valid_pg_s3 = StorageConfig {
+            backend: StorageBackend::S3,
+            object_store: ObjectStoreConfig {
+                bucket: "images".into(),
+                ..ObjectStoreConfig::default()
+            },
+            index: IndexConfig {
+                backend: IndexBackend::Postgres,
+                url: Some("postgres://localhost/slicestream".into()),
+                ..IndexConfig::default()
+            },
+            ..StorageConfig::default()
+        };
+        assert!(valid_pg_s3.validate().is_ok());
+
+        if std::env::var_os("SLICESTREAM_DATABASE_URL").is_none() {
+            let missing_url = StorageConfig {
+                index: IndexConfig {
+                    url: None,
+                    ..valid_pg_s3.index.clone()
+                },
+                ..valid_pg_s3.clone()
+            };
+            assert!(
+                missing_url
+                    .validate()
+                    .unwrap_err()
+                    .contains("SLICESTREAM_DATABASE_URL")
+            );
+        }
+
+        let zero_max = StorageConfig {
+            index: IndexConfig {
+                max_connections: 0,
+                min_connections: 0,
+                ..valid_pg_s3.index.clone()
+            },
+            ..valid_pg_s3.clone()
+        };
+        assert!(zero_max.validate().unwrap_err().contains("max_connections"));
+
+        let min_gt_max = StorageConfig {
+            index: IndexConfig {
+                max_connections: 4,
+                min_connections: 8,
+                ..valid_pg_s3.index.clone()
+            },
+            ..valid_pg_s3.clone()
+        };
+        assert!(
+            min_gt_max
+                .validate()
+                .unwrap_err()
+                .contains("min_connections")
+        );
+
+        let zero_timeout = StorageConfig {
+            index: IndexConfig {
+                acquire_timeout_secs: 0,
+                ..valid_pg_s3.index.clone()
+            },
+            ..valid_pg_s3.clone()
+        };
+        assert!(
+            zero_timeout
+                .validate()
+                .unwrap_err()
+                .contains("acquire_timeout_secs")
+        );
+
+        let pg_local_disallowed = StorageConfig {
+            backend: StorageBackend::Filesystem,
+            index: IndexConfig {
+                backend: IndexBackend::Postgres,
+                url: Some("postgres://localhost/slicestream".into()),
+                allow_local_blobs: false,
+                ..IndexConfig::default()
+            },
+            ..StorageConfig::default()
+        };
+        assert!(
+            pg_local_disallowed
+                .validate()
+                .unwrap_err()
+                .contains("allow_local_blobs")
+        );
+
+        let pg_local_allowed = StorageConfig {
+            backend: StorageBackend::Filesystem,
+            index: IndexConfig {
+                backend: IndexBackend::Postgres,
+                url: Some("postgres://localhost/slicestream".into()),
+                allow_local_blobs: true,
+                ..IndexConfig::default()
+            },
+            ..StorageConfig::default()
+        };
+        assert!(pg_local_allowed.validate().is_ok());
     }
 }

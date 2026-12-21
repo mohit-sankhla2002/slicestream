@@ -25,6 +25,12 @@ SliceStream has been deployed into namespace {{ .Release.Namespace }}.
 {{- end }}
 {{- end }}
 
+{{- if eq .Values.workload.kind "deployment" }}
+
+Workload: stateless Deployment (multi-writer PostgreSQL + remote object store).
+Each replica uses an ephemeral emptyDir at /data for local caching and upload
+spooling; persistent state lives in PostgreSQL and your object-store bucket.
+{{- else }}
 {{- if not .Values.persistence.enabled }}
 
 WARNING: persistence.enabled is false. The archive is stored on an emptyDir
@@ -32,5 +38,7 @@ volume and will be lost when the pod restarts.
 {{- end }}
 
 Storage reminder: one SliceStream process owns one storage root (LOCK +
-index.sqlite). Keep replicaCount=1 unless you intentionally shard independent
-archives (see deploy/README.md).
+index.sqlite). Keep replicaCount=1 in statefulset mode unless you intentionally
+shard independent archives, or switch to workload.kind=deployment with
+PostgreSQL + remote object storage for horizontal scaling (see deploy/README.md).
+{{- end }}

@@ -1,4 +1,5 @@
 {{- if .Values.metrics.serviceMonitor.enabled }}
+{{- $usePodDns := and .Values.metrics.serviceMonitor.usePodDnsName (eq .Values.workload.kind "statefulset") }}
 apiVersion: monitoring.coreos.com/v1
 kind: ServiceMonitor
 metadata:
@@ -13,7 +14,7 @@ spec:
   selector:
     matchLabels:
       {{- include "slicestream.selectorLabels" . | nindent 6 }}
-      app.kubernetes.io/component: {{ ternary "headless" "server" .Values.metrics.serviceMonitor.usePodDnsName }}
+      app.kubernetes.io/component: {{ ternary "headless" "server" $usePodDns }}
   endpoints:
     - port: http
       path: {{ .Values.metrics.serviceMonitor.path }}
@@ -27,9 +28,9 @@ spec:
       {{- with .Values.metrics.serviceMonitor.extraEndpointFields }}
       {{- toYaml . | nindent 6 }}
       {{- end }}
-      {{- if or .Values.metrics.serviceMonitor.usePodDnsName .Values.metrics.serviceMonitor.relabelings }}
+      {{- if or $usePodDns .Values.metrics.serviceMonitor.relabelings }}
       relabelings:
-        {{- if .Values.metrics.serviceMonitor.usePodDnsName }}
+        {{- if $usePodDns }}
         - sourceLabels:
             - __meta_kubernetes_pod_name
             - __meta_kubernetes_service_name

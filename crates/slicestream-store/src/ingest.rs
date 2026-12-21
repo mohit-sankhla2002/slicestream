@@ -45,6 +45,10 @@ const SCAN_FAILED: &str = "the scan failed";
 /// Scan problem recorded when the scan result could not be written. The
 /// details are logged.
 const SCAN_NOT_RECORDED: &str = "the scan could not be recorded";
+/// PostgreSQL `LISTEN/NOTIFY` channel used for cross-replica cache and SSE
+/// invalidation events.
+const PG_EVENTS_CHANNEL: &str = "slicestream_events";
+
 /// Whether `e`, from writing one row's scan, is caused by that row's data
 /// (too big, refused by a constraint, an unencodable value), so that writing
 /// it again would fail the same way. Anything else (a full disk, a busy or
@@ -54,14 +58,19 @@ pub(crate) fn rejects_row(e: &sqlx::Error) -> bool {
     match e {
         sqlx::Error::Encode(_) => true,
         sqlx::Error::Database(db) => {
-            // SQLite extended result codes keep the primary code in the low
-            // byte: SQLITE_TOOBIG 18, SQLITE_CONSTRAINT 19, SQLITE_MISMATCH 20,
-            // SQLITE_RANGE 25.
-            let primary = db
-                .code()
-                .and_then(|c| c.parse::<i32>().ok())
-                .map(|c| c & 0xff);
-            matches!(primary, Some(18 | 19 | 20 | 25))
+            if let Some(code) = db.code() {
+                // PostgreSQL SQLSTATE classes: 22*** (data exception) and
+                // 23*** (integrity constraint violation).
+                if code.starts_with("22") || code.starts_with("23") {
+                    return true;
+                }
+                // SQLite extended result codes keep the primary code in the low
+                // byte: SQLITE_TOOBIG 18, SQLITE_CONSTRAINT 19, SQLITE_MISMATCH 20,
+                // SQLITE_RANGE 25.
+                let primary = code.parse::<i32>().ok().map(|c| c & 0xff);
+                return matches!(primary, Some(18 | 19 | 20 | 25));
+            }
+            false
         }
         _ => false,
     }
@@ -371,6 +380,9 @@ pub(crate) struct Shared {
     on_duplicate: DuplicatePolicy,
     events: broadcast::Sender<StoredEvent>,
     stable_events: broadcast::Sender<StudyStableEvent>,
+    local_stable_events: broadcast::Sender<StudyStableEvent>,
+    remote_changes: broadcast::Sender<String>,
+    replica_id: String,
     stats: crate::stats::Stats,
     /// Serializes commit → upsert → cleanup per SOP Instance UID (striped).
     /// Identical bytes imply the same SOP Instance UID, so every operation
@@ -378,8 +390,9 @@ pub(crate) struct Shared {
     /// without it, a cleanup could delete a blob that a concurrent ingest of
     /// the same instance has just committed and is about to index.
     ///
-    /// These locks are per process. They are sufficient only because this
-    /// process is the sole writer of the storage root (see `_root_lock`).
+    /// In single-writer mode, these per-process locks are paired with
+    /// `_root_lock`. In PostgreSQL multi-writer mode, cross-replica races are
+    /// serialized by PostgreSQL row locks (`ON CONFLICT` / `FOR UPDATE`).
     locks: Box<[Mutex<()>]>,
     /// Instances whose copy is being made now, so no two calls make the
     /// same one.
@@ -393,8 +406,9 @@ pub(crate) struct Shared {
     /// [`Ingestor::encode_transient`]; see
     /// [`Ingestor::limit_on_demand_encodes`].
     pub(crate) encode_slots: std::sync::Mutex<Arc<tokio::sync::Semaphore>>,
-    /// Exclusive lock on `<root>/LOCK`, held for the life of the ingestor.
-    _root_lock: std::fs::File,
+    /// Exclusive lock on `<root>/LOCK`, held for the life of the ingestor in
+    /// single-writer mode (`None` in PostgreSQL multi-writer mode).
+    _root_lock: Option<std::fs::File>,
     #[cfg(test)]
     pub(crate) hooks: TestHooks,
 }
@@ -529,6 +543,26 @@ impl Shared {
             series_instance_uid: h.series_instance_uid.clone(),
             sop_instance_uid: h.sop_instance_uid.clone(),
         });
+        if !duplicate && self.index.is_postgres() {
+            let payload = serde_json::json!({
+                "kind": "instance_stored",
+                "origin": &self.replica_id,
+                "study_uid": &h.study_instance_uid,
+                "series_uid": &h.series_instance_uid,
+                "sop_uid": &h.sop_instance_uid,
+            });
+            if let Err(e) = self
+                .index
+                .notify_event(PG_EVENTS_CHANNEL, &payload.to_string())
+                .await
+            {
+                warn!(
+                    sop_uid = %h.sop_instance_uid,
+                    error = %e,
+                    "failed to emit instance_stored pg_notify"
+                );
+            }
+        }
         Ok(Stored {
             sop_class_uid: h.sop_class_uid,
             sop_instance_uid: h.sop_instance_uid,
@@ -696,19 +730,27 @@ impl Shared {
 }
 
 impl Ingestor {
-    /// Lock the storage root, then open the blob store at `cfg.root` and the
-    /// index at `cfg.root/index.sqlite`, creating both if missing.
+    /// Open the blob store and index configured by `cfg`, creating them if
+    /// missing.
     ///
-    /// Fails with [`IngestError::Locked`] if another process (or another
-    /// `Ingestor` in this process) already owns the root. The lock is held
-    /// until the `Ingestor` is dropped.
+    /// In single-writer mode (`!cfg.is_multi_writer()`), acquires an exclusive
+    /// advisory lock on `<root>/LOCK` and fails with [`IngestError::Locked`] if
+    /// another process (or another `Ingestor` in this process) already owns the
+    /// root. In PostgreSQL multi-writer mode (`cfg.is_multi_writer()`), the
+    /// `<root>/LOCK` file is skipped so multiple replicas can run concurrently.
     pub async fn open(cfg: StorageConfig) -> Result<Arc<Ingestor>, IngestError> {
         cfg.validate()
             .map_err(|m| IngestError::Storage(io::Error::new(io::ErrorKind::InvalidInput, m)))?;
         let root = cfg.root.clone();
+        let multi_writer = cfg.is_multi_writer();
         let cfg_for_blobs = cfg.clone();
         let (root_lock, blobs) = blocking(move || -> Result<_, IngestError> {
-            let lock = lock_root(&root)?;
+            let lock = if multi_writer {
+                std::fs::create_dir_all(&root)?;
+                None
+            } else {
+                Some(lock_root(&root)?)
+            };
             Ok((lock, BlobStore::open(&cfg_for_blobs)?))
         })
         .await??;
@@ -723,6 +765,7 @@ impl Ingestor {
         prefix: String,
     ) -> Result<Arc<Ingestor>, IngestError> {
         let root = cfg.root.clone();
+        let multi_writer = cfg.is_multi_writer();
         let cache_cfg = cfg.cache.clone();
         let kind = match cfg.backend {
             StorageBackend::S3 => "s3",
@@ -731,7 +774,12 @@ impl Ingestor {
             StorageBackend::Memory | StorageBackend::Filesystem => "memory",
         };
         let (root_lock, blobs) = blocking(move || -> Result<_, IngestError> {
-            let lock = lock_root(&root)?;
+            let lock = if multi_writer {
+                std::fs::create_dir_all(&root)?;
+                None
+            } else {
+                Some(lock_root(&root)?)
+            };
             let cache = if cache_cfg.enabled && cache_cfg.max_bytes > 0 {
                 let dir = cache_cfg.dir.unwrap_or_else(|| root.join("cache"));
                 Some(Arc::new(TieredCache::open(&dir, cache_cfg.max_bytes)?))
@@ -749,12 +797,15 @@ impl Ingestor {
 
     async fn finish_open(
         cfg: StorageConfig,
-        root_lock: std::fs::File,
+        root_lock: Option<std::fs::File>,
         blobs: BlobStore,
     ) -> Result<Arc<Ingestor>, IngestError> {
-        let index = Index::open(&cfg.root.join("index.sqlite")).await?;
+        let index = Index::open_from_config(&cfg).await?;
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
         let (stable_events, _) = broadcast::channel(EVENT_CAPACITY);
+        let (local_stable_events, _) = broadcast::channel(EVENT_CAPACITY);
+        let (remote_changes, _) = broadcast::channel(EVENT_CAPACITY);
+        let replica_id = format!("{:032x}", rand::random::<u128>());
         let locks = (0..LOCK_STRIPES).map(|_| Mutex::new(())).collect();
         let shared = Arc::new(Shared {
             blobs,
@@ -762,6 +813,9 @@ impl Ingestor {
             on_duplicate: cfg.on_duplicate,
             events,
             stable_events,
+            local_stable_events,
+            remote_changes,
+            replica_id,
             stats: Default::default(),
             locks,
             copy_queue: Default::default(),
@@ -791,6 +845,88 @@ impl Ingestor {
 
     pub fn subscribe_stable(&self) -> broadcast::Receiver<StudyStableEvent> {
         self.shared.stable_events.subscribe()
+    }
+
+    /// Subscribe only to study stability transitions detected locally by this
+    /// replica (excluding remote PostgreSQL `LISTEN/NOTIFY` echoes), so
+    /// outbound webhooks fire once per cluster.
+    pub fn subscribe_local_stable(&self) -> broadcast::Receiver<StudyStableEvent> {
+        self.shared.local_stable_events.subscribe()
+    }
+
+    /// Unique identifier for this `Ingestor` instance, used to suppress
+    /// self-echoed PostgreSQL `LISTEN/NOTIFY` messages.
+    pub fn replica_id(&self) -> &str {
+        &self.shared.replica_id
+    }
+
+    /// Broadcast a remote series change (e.g. received over PostgreSQL
+    /// `LISTEN/NOTIFY`) to local subscribers without triggering outbound
+    /// webhooks.
+    pub fn broadcast_remote_change(&self, series_uid: String) {
+        let _ = self.shared.remote_changes.send(series_uid);
+    }
+
+    /// Subscribe to remote series change notifications forwarded via
+    /// [`Ingestor::broadcast_remote_change`].
+    pub fn subscribe_remote_changes(&self) -> broadcast::Receiver<String> {
+        self.shared.remote_changes.subscribe()
+    }
+
+    /// Broadcast a remote study stability transition (e.g. received over
+    /// PostgreSQL `LISTEN/NOTIFY`) to local SSE subscribers without triggering
+    /// outbound webhooks.
+    pub fn broadcast_remote_stable(&self, event: StudyStableEvent) {
+        let _ = self.shared.stable_events.send(event);
+    }
+
+    /// Connect a resilient PostgreSQL `LISTEN` session on `channel` and invoke
+    /// `on_payload` for each notification received, reconnecting with
+    /// exponential backoff on connection errors.
+    ///
+    /// Returns immediately when the index is not backed by PostgreSQL. Cancel
+    /// the returned future (e.g. via `tokio::select!`) to stop listening.
+    pub async fn listen_pg_events<F, Fut>(&self, channel: &str, mut on_payload: F)
+    where
+        F: FnMut(String) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        let Some(pg_pool) = self.shared.index.pg_pool() else {
+            return;
+        };
+        let mut backoff = std::time::Duration::from_millis(250);
+        const MAX_BACKOFF: std::time::Duration = std::time::Duration::from_secs(5);
+        loop {
+            let mut listener = match sqlx::postgres::PgListener::connect_with(pg_pool).await {
+                Ok(l) => l,
+                Err(e) => {
+                    warn!(channel, error = %e, "PgListener connect failed; retrying");
+                    tokio::time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(MAX_BACKOFF);
+                    continue;
+                }
+            };
+            if let Err(e) = listener.listen(channel).await {
+                warn!(channel, error = %e, "PgListener LISTEN failed; retrying");
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(MAX_BACKOFF);
+                continue;
+            }
+            backoff = std::time::Duration::from_millis(250);
+            loop {
+                match listener.recv().await {
+                    Ok(notification) => {
+                        on_payload(notification.payload().to_owned()).await;
+                    }
+                    Err(e) => {
+                        warn!(channel, error = %e, "PgListener recv error; reconnecting");
+                        break;
+                    }
+                }
+            }
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(MAX_BACKOFF);
+        }
     }
 
     pub fn index(&self) -> &Index {
@@ -1005,7 +1141,34 @@ impl Ingestor {
                 stable_at = %ev.stable_at,
                 "study marked stable"
             );
+            let _ = self.shared.local_stable_events.send(ev.clone());
             let _ = self.shared.stable_events.send(ev.clone());
+            if self.shared.index.is_postgres() {
+                let payload = serde_json::json!({
+                    "kind": "study_stable",
+                    "origin": &self.shared.replica_id,
+                    "study_instance_uid": &ev.study_instance_uid,
+                    "patient_id": &ev.patient_id,
+                    "patient_name": &ev.patient_name,
+                    "study_date": &ev.study_date,
+                    "study_description": &ev.study_description,
+                    "series_count": ev.series_count,
+                    "instance_count": ev.instance_count,
+                    "stable_at": &ev.stable_at,
+                });
+                if let Err(e) = self
+                    .shared
+                    .index
+                    .notify_event(PG_EVENTS_CHANNEL, &payload.to_string())
+                    .await
+                {
+                    warn!(
+                        study = %ev.study_instance_uid,
+                        error = %e,
+                        "failed to emit study_stable pg_notify"
+                    );
+                }
+            }
         }
         Ok(events)
     }
@@ -1014,13 +1177,23 @@ impl Ingestor {
     /// `running` uploads `aborted`, then delete committed blobs (any kind)
     /// whose hash no `instances` or `nifti_volumes` row references.
     ///
+    /// In multi-writer mode (`cfg.is_multi_writer()`), recovery is scoped to
+    /// this replica's local ephemeral `tmp/` spool directory so in-flight
+    /// writes and archive uploads on sibling replicas are never disturbed.
+    ///
     /// Call this before accepting any writes. Running it concurrently with
-    /// [`Ingestor::ingest`] could remove an in-flight spool file or a blob
-    /// that has been committed but not yet indexed. No other process can be
-    /// writing: the root lock taken by [`Ingestor::open`] excludes it.
+    /// [`Ingestor::ingest`] could remove an in-flight spool file or (in
+    /// single-writer mode) a blob that has been committed but not yet indexed.
     pub async fn recover(&self) -> Result<RecoveryReport, IngestError> {
         let blobs = self.shared.blobs.clone();
         let tmp_removed = blocking(move || blobs.sweep_tmp()).await??;
+        if self.cfg.is_multi_writer() {
+            return Ok(RecoveryReport {
+                tmp_removed,
+                orphans_removed: 0,
+                uploads_aborted: 0,
+            });
+        }
         let uploads_aborted = self.shared.index.abort_running_uploads().await?;
         // If the index cannot be read completely this fails and nothing is
         // deleted.
@@ -1188,7 +1361,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let pool = &ing.shared.index.pool;
+        let pool = ing.shared.index.sqlite_pool();
         for q in [
             "DELETE FROM instance_data",
             "UPDATE instances SET scan_version = 0",

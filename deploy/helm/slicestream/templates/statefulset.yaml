@@ -1,4 +1,5 @@
 {{- include "slicestream.validate" . -}}
+{{- if eq .Values.workload.kind "statefulset" }}
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
@@ -68,9 +69,18 @@ spec:
               containerPort: {{ .Values.containerPorts.dimse }}
               protocol: TCP
             {{- end }}
-          {{- with .Values.extraEnv }}
+          {{- if or .Values.database.existingSecret .Values.extraEnv }}
           env:
+            {{- if .Values.database.existingSecret }}
+            - name: SLICESTREAM_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.database.existingSecret | quote }}
+                  key: {{ .Values.database.secretKey | default "DATABASE_URL" | quote }}
+            {{- end }}
+            {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
+            {{- end }}
           {{- end }}
           {{- if or .Values.objectStore.existingSecret .Values.envFrom }}
           envFrom:
@@ -190,3 +200,4 @@ spec:
           requests:
             storage: {{ .Values.persistence.size | quote }}
   {{- end }}
+{{- end }}

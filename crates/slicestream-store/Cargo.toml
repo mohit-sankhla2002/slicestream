@@ -31,7 +31,7 @@ sha2 = "0.10"
 slicestream-core = { version = "0.1.0", path = "../slicestream-core" }
 slicestream-codec = { version = "0.1.0", path = "../slicestream-codec" }
 slicestream-dicomweb = { version = "0.1.0", path = "../slicestream-dicomweb" }
-sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros"] }
+sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "sqlite", "postgres", "migrate", "macros"] }
 thiserror = "2.0.21"
 tokio = { version = "1", features = ["fs", "io-util", "rt", "sync"] }
 tracing = "0.1.44"

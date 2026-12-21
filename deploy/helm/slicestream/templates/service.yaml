@@ -25,6 +25,7 @@ spec:
     {{- end }}
   selector:
     {{- include "slicestream.selectorLabels" . | nindent 4 }}
+{{- if eq .Values.workload.kind "statefulset" }}
 ---
 apiVersion: v1
 kind: Service
@@ -50,6 +51,7 @@ spec:
     {{- end }}
   selector:
     {{- include "slicestream.selectorLabels" . | nindent 4 }}
+{{- end }}
 {{- if and .Values.dimseService.enabled (include "slicestream.dimseEnabled" .) }}
 ---
 apiVersion: v1

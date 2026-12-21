@@ -1,4 +1,4 @@
-{{- if and .Values.persistence.enabled .Values.persistence.standalone (not .Values.persistence.existingClaim) }}
+{{- if and (eq .Values.workload.kind "statefulset") .Values.persistence.enabled .Values.persistence.standalone (not .Values.persistence.existingClaim) }}
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:

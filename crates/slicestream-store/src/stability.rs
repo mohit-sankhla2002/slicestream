@@ -2,9 +2,9 @@
 
 use serde::Serialize;
 use sqlx::Row;
-use sqlx::sqlite::SqliteRow;
 
 use crate::Index;
+use crate::index::DbPool;
 
 /// Broadcast when a study transitions from unstable to stable.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -36,7 +36,7 @@ pub struct StudyStatusRow {
     pub updated_at: String,
 }
 
-const STUDY_STATUS_SELECT: &str = "SELECT st.study_instance_uid,
+const STUDY_STATUS_SELECT_SQLITE: &str = "SELECT st.study_instance_uid,
        p.patient_id,
        COALESCE(st.patient_name, p.patient_name),
        st.study_date,
@@ -52,28 +52,114 @@ const STUDY_STATUS_SELECT: &str = "SELECT st.study_instance_uid,
 FROM studies st
 JOIN patients p ON p.id = st.patient_fk";
 
-fn study_status_row(r: &SqliteRow) -> Result<StudyStatusRow, sqlx::Error> {
-    let stable_at: Option<String> = r.try_get(8)?;
-    let stable = stable_at.is_some();
-    Ok(StudyStatusRow {
-        study_uid: r.try_get(0)?,
-        patient_id: r.try_get(1)?,
-        patient_name: r.try_get(2)?,
-        study_date: r.try_get(3)?,
-        study_description: r.try_get(4)?,
-        series_count: r.try_get(5)?,
-        instance_count: r.try_get(6)?,
-        size_bytes: r.try_get(7)?,
-        stable,
-        stable_at,
-        created_at: r.try_get(9)?,
-        updated_at: r.try_get(10)?,
-    })
+const STUDY_STATUS_SELECT_PG: &str = "SELECT st.study_instance_uid,
+       p.patient_id,
+       COALESCE(st.patient_name, p.patient_name),
+       st.study_date,
+       st.study_description,
+       (SELECT COUNT(*)::BIGINT FROM series s WHERE s.study_fk = st.id),
+       (SELECT COUNT(*)::BIGINT FROM instances i JOIN series s ON s.id = i.series_fk
+         WHERE s.study_fk = st.id),
+       (SELECT COALESCE(SUM(i.size_bytes), 0)::BIGINT FROM instances i JOIN series s ON s.id = i.series_fk
+         WHERE s.study_fk = st.id),
+       st.stable_at,
+       st.created_at,
+       st.updated_at
+FROM studies st
+JOIN patients p ON p.id = st.patient_fk";
+
+/// Atomically claim and mark up to `$3` unstable studies as stable on
+/// PostgreSQL using `FOR UPDATE SKIP LOCKED` so concurrent replicas never
+/// double-claim or emit duplicate [`StudyStableEvent`]s.
+const MARK_STABLE_STUDIES_PG_SQL: &str = "WITH claimed AS (
+    UPDATE studies
+       SET stable_at = $1
+     WHERE id IN (
+         SELECT id
+           FROM studies
+          WHERE stable_at IS NULL AND updated_at <= $2
+          ORDER BY updated_at ASC, id ASC
+          LIMIT $3
+          FOR UPDATE SKIP LOCKED
+     )
+       AND stable_at IS NULL
+       AND updated_at <= $2
+    RETURNING id, study_instance_uid, patient_fk, patient_name,
+              study_date, study_description, stable_at, updated_at
+)
+SELECT st.study_instance_uid,
+       p.patient_id,
+       COALESCE(st.patient_name, p.patient_name),
+       st.study_date,
+       st.study_description,
+       (SELECT COUNT(*)::BIGINT FROM series s WHERE s.study_fk = st.id),
+       (SELECT COUNT(*)::BIGINT FROM instances i JOIN series s ON s.id = i.series_fk
+         WHERE s.study_fk = st.id),
+       st.stable_at
+  FROM claimed st
+  JOIN patients p ON p.id = st.patient_fk
+ ORDER BY st.updated_at ASC, st.id ASC";
+
+fn list_studies_sql(is_postgres: bool, stable: Option<bool>) -> String {
+    let filter = match stable {
+        Some(true) => "WHERE st.stable_at IS NOT NULL",
+        Some(false) => "WHERE st.stable_at IS NULL",
+        None => "",
+    };
+    if is_postgres {
+        format!(
+            "{STUDY_STATUS_SELECT_PG}
+             {filter}
+             ORDER BY st.updated_at DESC, st.id DESC
+             LIMIT $1 OFFSET $2"
+        )
+    } else {
+        format!(
+            "{STUDY_STATUS_SELECT_SQLITE}
+             {filter}
+             ORDER BY st.updated_at DESC, st.id DESC
+             LIMIT ?1 OFFSET ?2"
+        )
+    }
+}
+
+fn study_status_sql(is_postgres: bool) -> String {
+    if is_postgres {
+        format!("{STUDY_STATUS_SELECT_PG} WHERE st.study_instance_uid = $1")
+    } else {
+        format!("{STUDY_STATUS_SELECT_SQLITE} WHERE st.study_instance_uid = ?1")
+    }
+}
+
+macro_rules! decode_study_status_row {
+    ($r:expr) => {{
+        let r = $r;
+        let stable_at: Option<String> = r.try_get(8)?;
+        let stable = stable_at.is_some();
+        Ok(StudyStatusRow {
+            study_uid: r.try_get(0)?,
+            patient_id: r.try_get(1)?,
+            patient_name: r.try_get(2)?,
+            study_date: r.try_get(3)?,
+            study_description: r.try_get(4)?,
+            series_count: r.try_get(5)?,
+            instance_count: r.try_get(6)?,
+            size_bytes: r.try_get(7)?,
+            stable,
+            stable_at,
+            created_at: r.try_get(9)?,
+            updated_at: r.try_get(10)?,
+        })
+    }};
 }
 
 impl Index {
     /// Mark up to `limit` unstable studies whose `updated_at <= cutoff` as stable,
     /// returning one [`StudyStableEvent`] per transitioned study.
+    ///
+    /// On PostgreSQL this runs an atomic `UPDATE ... FOR UPDATE SKIP LOCKED
+    /// RETURNING` CTE so multiple replicas sweeping concurrently never claim
+    /// the same study twice.
     pub async fn mark_stable_studies(
         &self,
         cutoff: &str,
@@ -83,60 +169,88 @@ impl Index {
             return Ok(Vec::new());
         }
 
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        match &self.pool {
+            DbPool::Sqlite(pool) => {
+                let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
 
-        let rows = sqlx::query(
-            "SELECT st.id,
-                    st.study_instance_uid,
-                    p.patient_id,
-                    COALESCE(st.patient_name, p.patient_name),
-                    st.study_date,
-                    st.study_description,
-                    (SELECT COUNT(*) FROM series s WHERE s.study_fk = st.id),
-                    (SELECT COUNT(*) FROM instances i JOIN series s ON s.id = i.series_fk
-                      WHERE s.study_fk = st.id)
-             FROM studies st
-             JOIN patients p ON p.id = st.patient_fk
-             WHERE st.stable_at IS NULL AND st.updated_at <= ?1
-             ORDER BY st.updated_at ASC, st.id ASC
-             LIMIT ?2",
-        )
-        .bind(cutoff)
-        .bind(limit)
-        .fetch_all(&mut *tx)
-        .await?;
+                let rows = sqlx::query(
+                    "SELECT st.id,
+                            st.study_instance_uid,
+                            p.patient_id,
+                            COALESCE(st.patient_name, p.patient_name),
+                            st.study_date,
+                            st.study_description,
+                            (SELECT COUNT(*) FROM series s WHERE s.study_fk = st.id),
+                            (SELECT COUNT(*) FROM instances i JOIN series s ON s.id = i.series_fk
+                              WHERE s.study_fk = st.id)
+                     FROM studies st
+                     JOIN patients p ON p.id = st.patient_fk
+                     WHERE st.stable_at IS NULL AND st.updated_at <= ?1
+                     ORDER BY st.updated_at ASC, st.id ASC
+                     LIMIT ?2",
+                )
+                .bind(cutoff)
+                .bind(limit)
+                .fetch_all(&mut *tx)
+                .await?;
 
-        let stable_at = crate::index::now();
-        let mut events = Vec::with_capacity(rows.len());
+                let stable_at = crate::index::now();
+                let mut events = Vec::with_capacity(rows.len());
 
-        for r in &rows {
-            let id: i64 = r.try_get(0)?;
-            let done = sqlx::query(
-                "UPDATE studies SET stable_at = ?2
-                 WHERE id = ?1 AND stable_at IS NULL AND updated_at <= ?3",
-            )
-            .bind(id)
-            .bind(&stable_at)
-            .bind(cutoff)
-            .execute(&mut *tx)
-            .await?;
+                for r in &rows {
+                    let id: i64 = r.try_get(0)?;
+                    let done = sqlx::query(
+                        "UPDATE studies SET stable_at = ?2
+                         WHERE id = ?1 AND stable_at IS NULL AND updated_at <= ?3",
+                    )
+                    .bind(id)
+                    .bind(&stable_at)
+                    .bind(cutoff)
+                    .execute(&mut *tx)
+                    .await?;
 
-            if done.rows_affected() == 1 {
-                events.push(StudyStableEvent {
-                    study_instance_uid: r.try_get(1)?,
-                    patient_id: r.try_get(2)?,
-                    patient_name: r.try_get(3)?,
-                    study_date: r.try_get(4)?,
-                    study_description: r.try_get(5)?,
-                    series_count: r.try_get(6)?,
-                    instance_count: r.try_get(7)?,
-                    stable_at: stable_at.clone(),
-                });
+                    if done.rows_affected() == 1 {
+                        events.push(StudyStableEvent {
+                            study_instance_uid: r.try_get(1)?,
+                            patient_id: r.try_get(2)?,
+                            patient_name: r.try_get(3)?,
+                            study_date: r.try_get(4)?,
+                            study_description: r.try_get(5)?,
+                            series_count: r.try_get(6)?,
+                            instance_count: r.try_get(7)?,
+                            stable_at: stable_at.clone(),
+                        });
+                    }
+                }
+
+                tx.commit().await?;
+                Ok(events)
+            }
+            DbPool::Postgres(pool) => {
+                let stable_at = crate::index::now();
+                let rows = sqlx::query(MARK_STABLE_STUDIES_PG_SQL)
+                    .bind(&stable_at)
+                    .bind(cutoff)
+                    .bind(limit)
+                    .fetch_all(pool)
+                    .await?;
+
+                rows.iter()
+                    .map(|r| {
+                        Ok(StudyStableEvent {
+                            study_instance_uid: r.try_get(0)?,
+                            patient_id: r.try_get(1)?,
+                            patient_name: r.try_get(2)?,
+                            study_date: r.try_get(3)?,
+                            study_description: r.try_get(4)?,
+                            series_count: r.try_get(5)?,
+                            instance_count: r.try_get(6)?,
+                            stable_at: r.try_get(7)?,
+                        })
+                    })
+                    .collect()
             }
         }
-
-        tx.commit().await?;
-        Ok(events)
     }
 
     /// List studies with stability status and aggregates, ordered most recently updated first.
@@ -149,23 +263,27 @@ impl Index {
         if limit <= 0 {
             return Ok(Vec::new());
         }
-        let filter = match stable {
-            Some(true) => "WHERE st.stable_at IS NOT NULL",
-            Some(false) => "WHERE st.stable_at IS NULL",
-            None => "",
-        };
-        let sql = format!(
-            "{STUDY_STATUS_SELECT}
-             {filter}
-             ORDER BY st.updated_at DESC, st.id DESC
-             LIMIT ?1 OFFSET ?2"
-        );
-        let rows = sqlx::query(&sql)
-            .bind(limit)
-            .bind(offset.max(0))
-            .fetch_all(&self.pool)
-            .await?;
-        rows.iter().map(study_status_row).collect()
+        let offset = offset.max(0);
+        match &self.pool {
+            DbPool::Sqlite(pool) => {
+                let sql = list_studies_sql(false, stable);
+                let rows = sqlx::query(&sql)
+                    .bind(limit)
+                    .bind(offset)
+                    .fetch_all(pool)
+                    .await?;
+                rows.iter().map(|r| decode_study_status_row!(r)).collect()
+            }
+            DbPool::Postgres(pool) => {
+                let sql = list_studies_sql(true, stable);
+                let rows = sqlx::query(&sql)
+                    .bind(limit)
+                    .bind(offset)
+                    .fetch_all(pool)
+                    .await?;
+                rows.iter().map(|r| decode_study_status_row!(r)).collect()
+            }
+        }
     }
 
     /// Return the stability status and aggregates for `study_uid`, or `None` if unknown.
@@ -173,12 +291,28 @@ impl Index {
         &self,
         study_uid: &str,
     ) -> Result<Option<StudyStatusRow>, sqlx::Error> {
-        let sql = format!("{STUDY_STATUS_SELECT} WHERE st.study_instance_uid = ?1");
-        let row = sqlx::query(&sql)
-            .bind(study_uid)
-            .fetch_optional(&self.pool)
-            .await?;
-        row.as_ref().map(study_status_row).transpose()
+        match &self.pool {
+            DbPool::Sqlite(pool) => {
+                let sql = study_status_sql(false);
+                let row = sqlx::query(&sql)
+                    .bind(study_uid)
+                    .fetch_optional(pool)
+                    .await?;
+                row.as_ref()
+                    .map(|r| decode_study_status_row!(r))
+                    .transpose()
+            }
+            DbPool::Postgres(pool) => {
+                let sql = study_status_sql(true);
+                let row = sqlx::query(&sql)
+                    .bind(study_uid)
+                    .fetch_optional(pool)
+                    .await?;
+                row.as_ref()
+                    .map(|r| decode_study_status_row!(r))
+                    .transpose()
+            }
+        }
     }
 }
 
@@ -255,7 +389,7 @@ mod tests {
         let res = sqlx::query("UPDATE studies SET updated_at = ?2 WHERE study_instance_uid = ?1")
             .bind(study_uid)
             .bind(updated_at)
-            .execute(&idx.pool)
+            .execute(idx.sqlite_pool())
             .await
             .unwrap();
         assert_eq!(res.rows_affected(), 1);
@@ -664,5 +798,37 @@ mod tests {
             after.stable_at.as_deref(),
             Some(events[0].stable_at.as_str())
         );
+    }
+
+    #[test]
+    fn postgres_stability_sql_uses_skip_locked_and_bigint_casts() {
+        assert!(MARK_STABLE_STUDIES_PG_SQL.contains("FOR UPDATE SKIP LOCKED"));
+        assert!(MARK_STABLE_STUDIES_PG_SQL.contains("RETURNING"));
+        assert!(MARK_STABLE_STUDIES_PG_SQL.contains("COUNT(*)::BIGINT"));
+        assert!(MARK_STABLE_STUDIES_PG_SQL.contains("$1"));
+        assert!(MARK_STABLE_STUDIES_PG_SQL.contains("$2"));
+        assert!(MARK_STABLE_STUDIES_PG_SQL.contains("$3"));
+        assert!(!MARK_STABLE_STUDIES_PG_SQL.contains("?1"));
+
+        for filter in [None, Some(true), Some(false)] {
+            let pg_list = list_studies_sql(true, filter);
+            assert!(pg_list.contains("COUNT(*)::BIGINT"));
+            assert!(pg_list.contains("COALESCE(SUM(i.size_bytes), 0)::BIGINT"));
+            assert!(pg_list.contains("LIMIT $1 OFFSET $2"));
+            assert!(!pg_list.contains("?1"));
+
+            let sqlite_list = list_studies_sql(false, filter);
+            assert!(sqlite_list.contains("LIMIT ?1 OFFSET ?2"));
+            assert!(!sqlite_list.contains("$1"));
+        }
+
+        let pg_status = study_status_sql(true);
+        assert!(pg_status.contains("WHERE st.study_instance_uid = $1"));
+        assert!(pg_status.contains("COALESCE(SUM(i.size_bytes), 0)::BIGINT"));
+        assert!(!pg_status.contains("?1"));
+
+        let sqlite_status = study_status_sql(false);
+        assert!(sqlite_status.contains("WHERE st.study_instance_uid = ?1"));
+        assert!(!sqlite_status.contains("$1"));
     }
 }

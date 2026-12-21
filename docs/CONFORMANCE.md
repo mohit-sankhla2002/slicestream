@@ -730,6 +730,11 @@ body early; the client sees a broken stream.
 | `[storage] backend` | `filesystem` (`filesystem`, `s3`, `gcs`, `azure`, `memory`) |
 | `[storage.cache] enabled` | `true` |
 | `[storage.cache] max_bytes` | 10737418240 (10 GiB; `0` disables caching) |
+| `[storage.index] backend` | `sqlite` (`sqlite` or `postgres`) |
+| `[storage.index] url` | unset (required for `postgres`, or set `SLICESTREAM_DATABASE_URL`) |
+| `[storage.index] max_connections` / `min_connections` | `16` / `2` (`max_connections >= 1`, `min_connections <= max_connections`) |
+| `[storage.index] acquire_timeout_secs` | `10` (at least `1`) |
+| `[storage.index] allow_local_blobs` | `false` (required only to pair `postgres` with `backend = "filesystem"`) |
 | `[stability] enabled` | `true` |
 | `[stability] stable_age_secs` | 60 |
 | `[stability] check_interval_secs` | 5 |
@@ -848,12 +853,36 @@ different PatientID, or a known series under a different study, the instance
 is still stored and indexed (as part of the known series), the existing links
 are kept, and a warning is logged.
 
-## Storage ownership
+## Storage ownership and multi-writer scaling
 
-One process owns a storage root. `serve` and `import` take an exclusive
-advisory lock on `<root>/LOCK` and fail at startup if another process holds
-it. `import` is for a stopped server; while the server runs, send instances
-through STOW-RS, `POST /api/instances` or C-STORE.
+In the default single-writer mode (`[storage.index] backend = "sqlite"`, or
+`backend = "filesystem"`), one process owns a storage root: `serve` and `import`
+take an exclusive advisory lock on `<root>/LOCK` and fail at startup if another
+process holds it. `import` is for a stopped server; while the server runs, send
+instances through STOW-RS, `POST /api/instances` or C-STORE.
+
+When `[storage.index] backend = "postgres"` is paired with a shared
+`object_store` blob backend (`s3`, `gcs`, `azure`, or `memory`), the server runs
+in lock-free multi-writer mode:
+
+- **Connection pool:** `[storage.index] url` (or the `SLICESTREAM_DATABASE_URL`
+  environment variable) configures the PostgreSQL connection pool
+  (`max_connections`, `min_connections`, `acquire_timeout_secs`), and schema
+  migrations run automatically on startup. Pairing `postgres` with local
+  `filesystem` blobs is rejected unless `allow_local_blobs = true` is explicitly
+  set (for single-node development).
+- **No `<root>/LOCK`:** multiple replicas can run concurrently against the same
+  PostgreSQL index and object store bucket; each replica keeps its own local
+  ephemeral `tmp/` spool and optional `[storage.cache]` disk cache.
+- **Replica-scoped recovery:** startup recovery only cleans the local replica's
+  `tmp/` directory and does not delete shared objects or abort running uploads
+  owned by sibling replicas.
+- **Cross-replica coordination:** background HTJ2K copies and study stability
+  sweeps use PostgreSQL `FOR UPDATE SKIP LOCKED` so each study transitions to
+  stable (and fires outbound webhooks) once per cluster. PostgreSQL
+  `LISTEN/NOTIFY` on channel `slicestream_events` invalidates `SeriesCatalog`
+  and `FrameCache` entries across sibling replicas and forwards remote
+  `study_stable` events to local `GET /api/events/studies` SSE listeners.
 
 ## Object storage and tiered cache
 

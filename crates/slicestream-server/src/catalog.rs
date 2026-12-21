@@ -135,6 +135,12 @@ impl SeriesCatalog {
         ))))
     }
 
+    /// Drop the cached entry for `series_uid` (e.g. after a cross-replica
+    /// PostgreSQL `LISTEN/NOTIFY` notification).
+    pub async fn invalidate_series(&self, series_uid: &str) {
+        self.invalidate(Some(series_uid)).await;
+    }
+
     async fn invalidate(&self, series_uid: Option<&str>) {
         let mut cache = self.cache.write().await;
         self.generation.fetch_add(1, Ordering::AcqRel);

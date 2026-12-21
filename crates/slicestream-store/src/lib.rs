@@ -26,7 +26,9 @@ mod phantom;
 pub use blob::{BlobHash, BlobKind, FsBlobStore, SpoolError, SpooledBlob, TempBlob};
 pub use blob_store::{BlobStore, LocalBlob};
 pub use cache::{CacheStats, TieredCache};
-pub use config::{ObjectStoreConfig, StorageBackend, StorageConfig, TieredCacheConfig};
+pub use config::{
+    IndexBackend, IndexConfig, ObjectStoreConfig, StorageBackend, StorageConfig, TieredCacheConfig,
+};
 pub use derived::{CopyFrame, CopyFrames, CopyState};
 pub use frames::FrameTable;
 pub use header::{HeaderError, InstanceHeader, MAX_DEFLATED_DATASET_BYTES, read_header};

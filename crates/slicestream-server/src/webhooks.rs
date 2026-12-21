@@ -114,7 +114,9 @@ pub fn spawn_dispatcher_with_stats(
     stats: Arc<WebhookStats>,
 ) -> JoinHandle<()> {
     let mut stored_rx = ingestor.subscribe();
-    let mut stable_rx = ingestor.subscribe_stable();
+    // Subscribe only to locally detected stability transitions (not remote
+    // PostgreSQL LISTEN/NOTIFY echoes) so webhooks fire once per cluster.
+    let mut stable_rx = ingestor.subscribe_local_stable();
 
     tokio::spawn(async move {
         let proxy_client = reqwest::Client::builder()

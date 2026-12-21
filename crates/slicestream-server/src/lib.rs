@@ -337,6 +337,14 @@ pub async fn start(config: Config, shutdown: CancellationToken) -> anyhow::Resul
     let catalog = SeriesCatalog::new(Arc::clone(&ingestor));
     catalog.spawn_invalidator();
     prod.frame_cache.spawn_invalidator(&ingestor);
+    let pg_listener = ingestor.index().pg_pool().map(|_| {
+        tokio::spawn(pg_event_listener(
+            Arc::clone(&ingestor),
+            Arc::clone(&catalog),
+            prod.frame_cache.clone(),
+            shutdown.clone(),
+        ))
+    });
 
     // With `addr` port 0, derive the default allowed hosts from the bound port.
     let mut http = config.http;
@@ -440,7 +448,7 @@ pub async fn start(config: Config, shutdown: CancellationToken) -> anyhow::Resul
             let _ = h.await;
         }
         let workers = async {
-            let (backfill, copier, stability, webhooks) = tokio::join!(
+            let (backfill, copier, stability, webhooks, pg_listener) = tokio::join!(
                 backfill,
                 async {
                     match copier {
@@ -460,8 +468,14 @@ pub async fn start(config: Config, shutdown: CancellationToken) -> anyhow::Resul
                         None => Ok(None),
                     }
                 },
+                async {
+                    match pg_listener {
+                        Some(p) => p.await.map(Some),
+                        None => Ok(None),
+                    }
+                },
             );
-            drop((backfill, copier, stability, webhooks));
+            drop((backfill, copier, stability, webhooks, pg_listener));
         };
         if tokio::time::timeout(HTTP_SHUTDOWN_GRACE, workers)
             .await
@@ -636,6 +650,115 @@ async fn study_stability_worker(
                     break;
                 }
             }
+        }
+    }
+}
+
+/// PostgreSQL `LISTEN/NOTIFY` channel shared across replicas.
+const PG_EVENTS_CHANNEL: &str = "slicestream_events";
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum PgClusterEvent {
+    InstanceStored {
+        #[serde(default)]
+        origin: Option<String>,
+        #[allow(dead_code)]
+        study_uid: String,
+        series_uid: String,
+        sop_uid: String,
+    },
+    StudyStable {
+        #[serde(default)]
+        origin: Option<String>,
+        study_instance_uid: String,
+        patient_id: String,
+        #[serde(default)]
+        patient_name: Option<String>,
+        #[serde(default)]
+        study_date: Option<String>,
+        #[serde(default)]
+        study_description: Option<String>,
+        series_count: i64,
+        instance_count: i64,
+        stable_at: String,
+    },
+}
+
+/// Listen for cross-replica PostgreSQL `LISTEN/NOTIFY` events until `shutdown`
+/// is cancelled, invalidating local caches and forwarding remote study
+/// stability events to local SSE listeners (without re-triggering webhooks).
+async fn pg_event_listener(
+    ingestor: Arc<Ingestor>,
+    catalog: Arc<SeriesCatalog>,
+    frame_cache: frame_cache::FrameCache,
+    shutdown: CancellationToken,
+) {
+    tokio::select! {
+        _ = shutdown.cancelled() => {}
+        _ = ingestor.listen_pg_events(PG_EVENTS_CHANNEL, |payload| {
+            let ingestor = Arc::clone(&ingestor);
+            let catalog = Arc::clone(&catalog);
+            let frame_cache = frame_cache.clone();
+            async move {
+                handle_pg_event(&ingestor, &catalog, &frame_cache, &payload).await;
+            }
+        }) => {}
+    }
+    tracing::debug!("PostgreSQL event listener stopped for shutdown");
+}
+
+async fn handle_pg_event(
+    ingestor: &Ingestor,
+    catalog: &SeriesCatalog,
+    frame_cache: &frame_cache::FrameCache,
+    payload: &str,
+) {
+    let event: PgClusterEvent = match serde_json::from_str(payload) {
+        Ok(ev) => ev,
+        Err(e) => {
+            tracing::warn!(error = %e, "ignoring malformed pg_notify event");
+            return;
+        }
+    };
+    match event {
+        PgClusterEvent::InstanceStored {
+            origin,
+            series_uid,
+            sop_uid,
+            ..
+        } => {
+            if origin.as_deref() == Some(ingestor.replica_id()) {
+                return;
+            }
+            catalog.invalidate_series(&series_uid).await;
+            frame_cache.invalidate_instance(&sop_uid);
+            ingestor.broadcast_remote_change(series_uid);
+        }
+        PgClusterEvent::StudyStable {
+            origin,
+            study_instance_uid,
+            patient_id,
+            patient_name,
+            study_date,
+            study_description,
+            series_count,
+            instance_count,
+            stable_at,
+        } => {
+            if origin.as_deref() == Some(ingestor.replica_id()) {
+                return;
+            }
+            ingestor.broadcast_remote_stable(slicestream_store::StudyStableEvent {
+                study_instance_uid,
+                patient_id,
+                patient_name,
+                study_date,
+                study_description,
+                series_count,
+                instance_count,
+                stable_at,
+            });
         }
     }
 }
@@ -927,5 +1050,86 @@ mod tests {
             .await
             .expect("stability worker stops on shutdown")
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn handle_pg_event_invalidates_caches_and_forwards_remote_stable_without_webhooks() {
+        let dir = tempfile::tempdir().unwrap();
+        let ingestor = Ingestor::open(slicestream_store::StorageConfig {
+            root: dir.path().join("store"),
+            ..slicestream_store::StorageConfig::default()
+        })
+        .await
+        .unwrap();
+        let catalog = SeriesCatalog::new(Arc::clone(&ingestor));
+        let frame_cache = frame_cache::FrameCache::with_max_bytes(1 << 20);
+
+        let key = frame_cache::FrameKey::new([1u8; 32], 0, frame_cache::FrameVariant::Stored);
+        assert!(frame_cache.insert(
+            key.clone(),
+            Some("1.2.3.4.5"),
+            axum::body::Bytes::from_static(b"px")
+        ));
+
+        let mut remote_changes = ingestor.subscribe_remote_changes();
+        let mut sse_stable = ingestor.subscribe_stable();
+        let mut webhook_stable = ingestor.subscribe_local_stable();
+
+        // Self-echoed instance_stored is ignored.
+        let self_payload = serde_json::json!({
+            "kind": "instance_stored",
+            "origin": ingestor.replica_id(),
+            "study_uid": "1.2.3",
+            "series_uid": "1.2.3.4",
+            "sop_uid": "1.2.3.4.5",
+        })
+        .to_string();
+        handle_pg_event(&ingestor, &catalog, &frame_cache, &self_payload).await;
+        assert!(
+            frame_cache.get(&key).is_some(),
+            "self-echo must not invalidate"
+        );
+        assert!(remote_changes.try_recv().is_err());
+
+        // Remote instance_stored invalidates frame_cache and broadcasts remote change.
+        let remote_payload = serde_json::json!({
+            "kind": "instance_stored",
+            "origin": "other-replica",
+            "study_uid": "1.2.3",
+            "series_uid": "1.2.3.4",
+            "sop_uid": "1.2.3.4.5",
+        })
+        .to_string();
+        handle_pg_event(&ingestor, &catalog, &frame_cache, &remote_payload).await;
+        assert!(
+            frame_cache.get(&key).is_none(),
+            "remote event must invalidate frame cache"
+        );
+        assert_eq!(remote_changes.try_recv().unwrap(), "1.2.3.4");
+
+        // Remote study_stable reaches SSE subscribers, NOT local webhook subscribers.
+        let stable_payload = serde_json::json!({
+            "kind": "study_stable",
+            "origin": "other-replica",
+            "study_instance_uid": "1.2.3",
+            "patient_id": "P1",
+            "patient_name": "Doe^Jane",
+            "study_date": "20260101",
+            "study_description": "CT",
+            "series_count": 1,
+            "instance_count": 3,
+            "stable_at": "2026-01-01T00:00:00Z",
+        })
+        .to_string();
+        handle_pg_event(&ingestor, &catalog, &frame_cache, &stable_payload).await;
+        let ev = sse_stable
+            .try_recv()
+            .expect("SSE receives remote study_stable");
+        assert_eq!(ev.study_instance_uid, "1.2.3");
+        assert_eq!(ev.instance_count, 3);
+        assert!(
+            webhook_stable.try_recv().is_err(),
+            "local webhook channel must not receive remote study_stable echoes"
+        );
     }
 }

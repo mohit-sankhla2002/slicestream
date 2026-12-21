@@ -136,9 +136,61 @@ serviceAccount:
 #   existingSecret: slicestream-s3-creds
 ```
 
-> **Important:** Never point two SliceStream instances at the same
-> `bucket`/`prefix`. Each instance runs startup recovery against its own local
-> `index.sqlite` and treats objects missing from its index as orphans.
+> **Important:** With SQLite (`index.backend = "sqlite"`, the default), never
+> point two SliceStream instances at the same `bucket`/`prefix`. Each instance
+> runs startup recovery against its own local `index.sqlite` and treats objects
+> missing from its index as orphans. For multi-replica scaling against a shared
+> bucket, use PostgreSQL multi-writer mode below.
+
+## Horizontal Multi-Writer Scaling (PostgreSQL + Object Storage)
+
+To scale `slicestream-server` horizontally across multiple active-active
+replicas, switch the workload to a stateless `Deployment` backed by a shared
+PostgreSQL metadata index (`config.storage.index.backend: postgres`) and a
+remote object store (`s3`, `gcs`, or `azure`):
+
+- Every replica mounts an ephemeral `emptyDir` at `/data` for local disk cache
+  and in-flight upload spooling (no `PersistentVolumeClaim` or single-writer
+  `LOCK` contention).
+- Database credentials are injected via `SLICESTREAM_DATABASE_URL` from a
+  pre-existing Kubernetes `Secret` (`database.existingSecret`, default key
+  `DATABASE_URL`), so credentials never enter the rendered `ConfigMap`.
+- `HorizontalPodAutoscaler` (`autoscaling.enabled: true`) automatically targets
+  the `Deployment` when `workload.kind: deployment`.
+
+First create the PostgreSQL credentials secret in your target namespace:
+
+```bash
+kubectl create secret generic slicestream-pg-creds \
+  --namespace pacs \
+  --from-literal=DATABASE_URL="postgres://slicestream:CHANGE_ME@postgres.pacs.svc.cluster.local:5432/slicestream"
+```
+
+Then install or upgrade the chart in multi-replica `Deployment` mode:
+
+```bash
+helm upgrade --install slicestream ./deploy/helm/slicestream \
+  --namespace pacs --create-namespace \
+  --set workload.kind=deployment \
+  --set replicaCount=3 \
+  --set autoscaling.enabled=true \
+  --set autoscaling.minReplicas=3 \
+  --set autoscaling.maxReplicas=10 \
+  --set podDisruptionBudget.enabled=true \
+  --set podDisruptionBudget.minAvailable=1 \
+  --set config.storage.backend=s3 \
+  --set config.storage.object_store.bucket=dicom-archive \
+  --set config.storage.object_store.region=eu-west-1 \
+  --set config.storage.index.backend=postgres \
+  --set config.storage.index.max_connections=16 \
+  --set config.storage.index.min_connections=2 \
+  --set config.storage.index.acquire_timeout_secs=10 \
+  --set database.existingSecret=slicestream-pg-creds
+```
+
+The chart's validation still fails fast if `replicaCount > 1` or
+`autoscaling.enabled: true` is requested with SQLite (`index.backend: sqlite`)
+or local filesystem blobs (`storage.backend: filesystem`).
 
 ## Enabling authentication (`[auth]`)
 

@@ -186,6 +186,18 @@ with bit-exact lossless round-trip checks, bounded-error JPEG-LS near-lossless,
 adaptive PSNR-guarded lossy compression with optional lossless fallback,
 per-modality profile overrides, and Prometheus compression counters.
 
+**M8 — PostgreSQL Multi-Writer Horizontal Scaling (done).** Dual-backend index
+(`[storage.index] backend = "sqlite" | "postgres"`) with embedded PostgreSQL
+migrations (`migrations_pg/`), PostgreSQL-native QIDO-RS, DIMSE Q/R, HTJ2K copy
+claims (`FOR UPDATE SKIP LOCKED`), and cluster-safe study stability sweeps
+(`FOR UPDATE SKIP LOCKED` so each study transitions to stable exactly once).
+Pairing `postgres` with an `object_store` blob backend (`s3`, `gcs`, `azure`, or
+`memory`) enables lock-free multi-writer mode: `<root>/LOCK` is skipped,
+startup `recover()` is scoped to each replica's local ephemeral `tmp/` spool,
+and PostgreSQL `LISTEN/NOTIFY` (`slicestream_events`) invalidates `SeriesCatalog`
+and `FrameCache` across sibling replicas while broadcasting remote `study_stable`
+events to local SSE listeners without duplicating outbound webhooks.
+
 ## Known limits of the current scaffold
 
 - Frames are read at offsets recorded at ingest. Instances stored before
@@ -229,10 +241,17 @@ per-modality profile overrides, and Prometheus compression counters.
   (`web/lib/htj2k_decoder.wasm`); other encapsulated transfer syntaxes and
   color frames are not decoded in the embedded viewer.
 - Blob storage supports the local filesystem and `object_store` backends (S3,
-  GCS, Azure, in-memory) with a bounded local LRU disk cache, while
-  `index.sqlite` and `LOCK` remain local to `[storage] root`. The series list
-  is rebuilt from the index on demand.
-- One process owns a storage root. `serve` and `import` take an exclusive
-  lock on `<root>/LOCK`; a second process on the same root fails at startup.
-  Use `import` only while the server is stopped; while it runs, upload through
-  STOW-RS, `POST /api/instances` or C-STORE.
+  GCS, Azure, in-memory) with a bounded local LRU disk cache. By default
+  (`[storage.index] backend = "sqlite"`), `index.sqlite` and `LOCK` are local
+  to `[storage] root` and one process owns the storage root (`serve` and
+  `import` take an exclusive lock on `<root>/LOCK`; use `import` only while
+  the server is stopped, or ingest via STOW-RS, `POST /api/instances`, or
+  C-STORE).
+- For horizontal multi-replica scaling, pair `[storage.index] backend =
+  "postgres"` with an `object_store` blob backend (`s3`, `gcs`, `azure`). In
+  this mode `<root>/LOCK` is skipped, startup recovery only cleans each
+  replica's local ephemeral `tmp/` directory, `FOR UPDATE SKIP LOCKED`
+  coordinates background HTJ2K copies and study stability transitions so each
+  study transitions once per cluster, and PostgreSQL `LISTEN/NOTIFY`
+  propagates cache invalidation and SSE `study_stable` events across replicas.
+  The series catalog is rebuilt from the index on demand.

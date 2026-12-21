@@ -11,6 +11,17 @@
       "additionalProperties": { "type": "string" }
     },
     "clusterDomain": { "type": "string", "minLength": 1 },
+    "workload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind"],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": ["statefulset", "deployment"]
+        }
+      }
+    },
     "image": {
       "type": "object",
       "additionalProperties": false,
@@ -69,6 +80,16 @@
             "on_duplicate": { "type": ["string", "null"], "enum": ["keep", "overwrite", null] },
             "backend": { "type": ["string", "null"], "enum": ["filesystem", "s3", "gcs", "azure", "memory", null] },
             "object_store": { "type": ["object", "null"], "additionalProperties": true },
+            "index": {
+              "type": ["object", "null"],
+              "additionalProperties": true,
+              "properties": {
+                "backend": { "type": ["string", "null"], "enum": ["sqlite", "postgres", null] },
+                "max_connections": { "type": ["integer", "null"], "minimum": 1 },
+                "min_connections": { "type": ["integer", "null"], "minimum": 0 },
+                "acquire_timeout_secs": { "type": ["integer", "null"], "minimum": 1 }
+              }
+            },
             "cache": {
               "type": ["object", "null"],
               "additionalProperties": true,
@@ -164,6 +185,14 @@
       "additionalProperties": false,
       "properties": {
         "existingSecret": { "type": "string" }
+      }
+    },
+    "database": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "existingSecret": { "type": "string" },
+        "secretKey": { "type": "string", "minLength": 1 }
       }
     },
     "extraEnv": {
