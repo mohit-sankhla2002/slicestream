@@ -2575,6 +2575,37 @@
         ]
       }
     },
+    "/healthz": {
+      "get": {
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "status": {
+                      "enum": [
+                        "ok"
+                      ],
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "status"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Server process is alive."
+          }
+        },
+        "summary": "Liveness probe.",
+        "tags": [
+          "Health"
+        ]
+      }
+    },
     "/metrics": {
       "get": {
         "responses": {
@@ -2627,6 +2658,58 @@
         "summary": "Retrieve the OpenAPI 3.1.0 specification.",
         "tags": [
           "Integrations"
+        ]
+      }
+    },
+    "/readyz": {
+      "get": {
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "status": {
+                      "enum": [
+                        "ready"
+                      ],
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "status"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Server is ready to serve requests."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "status": {
+                      "enum": [
+                        "unavailable"
+                      ],
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "status"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Storage index is unavailable."
+          }
+        },
+        "summary": "Readiness probe checking storage index availability.",
+        "tags": [
+          "Health"
         ]
       }
     }

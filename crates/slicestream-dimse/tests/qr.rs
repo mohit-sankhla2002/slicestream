@@ -23,8 +23,8 @@ use futures_util::TryStreamExt;
 use object_store::ObjectStore;
 use object_store::memory::InMemory;
 use slicestream_dimse::{
-    DimseRequest, MoveDestination, PdvAssembler, PdvEvent, ScpConfig, StoreScp, SubOpCounts,
-    parse_command, store_rsp,
+    DimseAuditEvent, DimseRequest, MoveDestination, PdvAssembler, PdvEvent, ScpConfig, StoreScp,
+    SubOpCounts, parse_command, store_rq, store_rsp,
 };
 use slicestream_store::{
     Expectations, IngestSource, Ingestor, StorageBackend, StorageConfig, TieredCacheConfig,
@@ -2299,4 +2299,204 @@ async fn qr_over_in_memory_object_store() {
     scu.release().await.unwrap();
     src.stop().await;
     dest.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn audit_hook_receives_store_find_get_and_move_events() {
+    let dest = Harness::start(|c| c.ae_title = "AUDIT_DEST".to_owned(), |_| {}).await;
+
+    let events: Arc<std::sync::Mutex<Vec<DimseAuditEvent>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let events_for_hook = Arc::clone(&events);
+
+    let dir = tempfile::tempdir().unwrap();
+    let scfg = StorageConfig {
+        root: dir.path().join("store"),
+        ..StorageConfig::default()
+    };
+    let ingestor = Ingestor::open(scfg).await.unwrap();
+    let scp_cfg = ScpConfig {
+        addr: "127.0.0.1:0".parse().unwrap(),
+        move_destinations: vec![MoveDestination {
+            ae_title: "AUDIT_DEST".to_owned(),
+            addr: dest.addr.to_string(),
+        }],
+        ..ScpConfig::default()
+    };
+    let scp = StoreScp::bind(scp_cfg, Arc::clone(&ingestor))
+        .await
+        .unwrap()
+        .with_audit_hook(Arc::new(move |ev| {
+            events_for_hook.lock().unwrap().push(ev);
+        }));
+    let addr = scp.local_addr();
+    let shutdown = CancellationToken::new();
+    let server = tokio::spawn(scp.run(shutdown.clone()));
+
+    let mut scu = qr_client_options("AUDIT_SCU", "SLICESTREAM")
+        .with_presentation_context(
+            uids::CT_IMAGE_STORAGE,
+            vec![EXPLICIT_VR_LITTLE_ENDIAN.uid()],
+        )
+        .with_role_selection(uids::CT_IMAGE_STORAGE, true, true)
+        .establish_async(addr)
+        .await
+        .unwrap();
+    let mut reader = PdvReader::new();
+
+    // 1. C-STORE
+    let study_uid = "2.25.9001.1";
+    let series_uid = "2.25.9001.1.1";
+    let sop_uid = "2.25.9001.1.1.1";
+    let ds_obj = InMemDicomObject::from_element_iter([
+        elem_str(tags::PATIENT_ID, VR::LO, "PAT_AUDIT"),
+        elem_str(tags::PATIENT_NAME, VR::PN, "Audit^Test"),
+        elem_str(tags::STUDY_INSTANCE_UID, VR::UI, study_uid),
+        elem_str(tags::SERIES_INSTANCE_UID, VR::UI, series_uid),
+        elem_str(tags::SOP_CLASS_UID, VR::UI, uids::CT_IMAGE_STORAGE),
+        elem_str(tags::SOP_INSTANCE_UID, VR::UI, sop_uid),
+        elem_str(tags::MODALITY, VR::CS, "CT"),
+    ]);
+    let (store_pc, store_ts) = pc_for(&scu, uids::CT_IMAGE_STORAGE);
+    let rq = store_rq(1, uids::CT_IMAGE_STORAGE, sop_uid, None);
+    send_pdvs(&mut scu, store_pc, PDataValueType::Command, &rq).await;
+    let ds_bytes = encode_dataset(&ds_obj, &store_ts);
+    send_pdvs(&mut scu, store_pc, PDataValueType::Data, &ds_bytes).await;
+    let rsp = reader.read_message(&mut scu).await;
+    assert_eq!(cmd_u16(&rsp.cmd, tags::STATUS), 0x0000);
+
+    // 2. C-FIND
+    let find_ident = InMemDicomObject::from_element_iter([
+        elem_str(tags::QUERY_RETRIEVE_LEVEL, VR::CS, "STUDY"),
+        elem_str(tags::PATIENT_ID, VR::LO, "PAT_AUDIT"),
+        DataElement::empty(tags::STUDY_INSTANCE_UID, VR::UI),
+    ]);
+    let (matches, status) = run_find(
+        &mut scu,
+        &mut reader,
+        2,
+        uids::STUDY_ROOT_QUERY_RETRIEVE_INFORMATION_MODEL_FIND,
+        &find_ident,
+    )
+    .await;
+    assert_eq!(status, 0x0000);
+    assert_eq!(matches.len(), 1);
+
+    // 3. C-GET
+    let retrieve_ident = InMemDicomObject::from_element_iter([
+        elem_str(tags::QUERY_RETRIEVE_LEVEL, VR::CS, "STUDY"),
+        elem_str(tags::STUDY_INSTANCE_UID, VR::UI, study_uid),
+    ]);
+    let get_out = run_get(
+        &mut scu,
+        &mut reader,
+        3,
+        uids::STUDY_ROOT_QUERY_RETRIEVE_INFORMATION_MODEL_GET,
+        &retrieve_ident,
+        |_| (0x0000, false),
+    )
+    .await;
+    assert_eq!(get_out.final_status, 0x0000);
+    assert_eq!(get_out.final_counts.completed, 1);
+
+    // 4. C-MOVE
+    let move_out = run_move(
+        &mut scu,
+        &mut reader,
+        4,
+        uids::STUDY_ROOT_QUERY_RETRIEVE_INFORMATION_MODEL_MOVE,
+        "AUDIT_DEST",
+        &retrieve_ident,
+    )
+    .await;
+    assert_eq!(move_out.final_status, 0x0000);
+    assert_eq!(move_out.final_counts.completed, 1);
+
+    scu.release().await.unwrap();
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(40), server)
+        .await
+        .expect("server stops")
+        .unwrap()
+        .unwrap();
+    dest.stop().await;
+
+    let captured = events.lock().unwrap().clone();
+    assert_eq!(captured.len(), 4, "expected Store, Find, Get, Move events");
+
+    match &captured[0] {
+        DimseAuditEvent::Store {
+            calling_ae,
+            peer_addr,
+            study_uid: got_study,
+            sop_uid: got_sop,
+            status,
+            success,
+        } => {
+            assert_eq!(calling_ae, "AUDIT_SCU");
+            assert!(peer_addr.is_some());
+            assert_eq!(got_study.as_deref(), Some(study_uid));
+            assert_eq!(got_sop.as_deref(), Some(sop_uid));
+            assert_eq!(*status, 0x0000);
+            assert!(*success);
+        }
+        other => panic!("expected Store event, got {other:?}"),
+    }
+
+    match &captured[1] {
+        DimseAuditEvent::Find {
+            calling_ae,
+            peer_addr,
+            query_level,
+            matches,
+            success,
+        } => {
+            assert_eq!(calling_ae, "AUDIT_SCU");
+            assert!(peer_addr.is_some());
+            assert_eq!(query_level, "STUDY");
+            assert_eq!(*matches, 1);
+            assert!(*success);
+        }
+        other => panic!("expected Find event, got {other:?}"),
+    }
+
+    match &captured[2] {
+        DimseAuditEvent::Get {
+            calling_ae,
+            peer_addr,
+            study_uid: got_study,
+            completed,
+            failed,
+            success,
+        } => {
+            assert_eq!(calling_ae, "AUDIT_SCU");
+            assert!(peer_addr.is_some());
+            assert_eq!(got_study.as_deref(), Some(study_uid));
+            assert_eq!(*completed, 1);
+            assert_eq!(*failed, 0);
+            assert!(*success);
+        }
+        other => panic!("expected Get event, got {other:?}"),
+    }
+
+    match &captured[3] {
+        DimseAuditEvent::Move {
+            calling_ae,
+            peer_addr,
+            destination_ae,
+            study_uid: got_study,
+            completed,
+            failed,
+            success,
+        } => {
+            assert_eq!(calling_ae, "AUDIT_SCU");
+            assert!(peer_addr.is_some());
+            assert_eq!(destination_ae, "AUDIT_DEST");
+            assert_eq!(got_study.as_deref(), Some(study_uid));
+            assert_eq!(*completed, 1);
+            assert_eq!(*failed, 0);
+            assert!(*success);
+        }
+        other => panic!("expected Move event, got {other:?}"),
+    }
 }

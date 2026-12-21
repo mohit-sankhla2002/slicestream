@@ -75,3 +75,11 @@ jobs:
         with:
           node-version: '22'
       - run: bash scripts/interop-htj2k.sh
+
+  helm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+      - run: helm lint deploy/helm/slicestream
+      - run: helm template slicestream deploy/helm/slicestream > /dev/null

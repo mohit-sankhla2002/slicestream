@@ -234,20 +234,22 @@ resources:
   limits:
     memory: 4Gi
 
-# Probes. There are no /healthz or /readyz routes yet, so liveness is a TCP
-# check (cheapest, never trips under load) and readiness/startup fetch
-# /openapi.json (served from memory, no storage I/O, public under auth).
+# Probes. Liveness checks /healthz (in-memory process check) and
+# readiness/startup check /readyz (verifies storage index availability).
 # The Host header must be in allowed_hosts (allowedHosts.auto adds localhost).
-# Switch the paths to /healthz and /readyz once the image serves them.
 livenessProbe:
-  tcpSocket:
+  httpGet:
+    path: /healthz
     port: http
+    httpHeaders:
+      - name: Host
+        value: localhost
   periodSeconds: 10
   timeoutSeconds: 3
   failureThreshold: 6
 readinessProbe:
   httpGet:
-    path: /openapi.json
+    path: /readyz
     port: http
     httpHeaders:
       - name: Host
@@ -258,7 +260,7 @@ readinessProbe:
 # Startup covers storage recovery and index migrations: up to 10 minutes.
 startupProbe:
   httpGet:
-    path: /openapi.json
+    path: /readyz
     port: http
     httpHeaders:
       - name: Host

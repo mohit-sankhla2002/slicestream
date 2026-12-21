@@ -50,7 +50,10 @@ impl ProdState {
     /// refresh) must be spawned here only when a Tokio runtime is active.
     pub fn from_config(config: &Config) -> Arc<ProdState> {
         Arc::new(ProdState {
-            auth: crate::auth::AuthState::from_config(&config.auth),
+            auth: crate::auth::AuthState::from_config_with_metrics(
+                &config.auth,
+                config.metrics.prometheus_require_auth,
+            ),
             audit: crate::audit::AuditLog::new(&config.audit, &config.storage.root),
             frame_cache: crate::frame_cache::FrameCache::new(&config.frame_cache),
             prometheus: crate::prometheus::Prometheus::from_config(&config.metrics),

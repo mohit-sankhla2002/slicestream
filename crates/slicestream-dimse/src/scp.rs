@@ -37,6 +37,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, debug, field, info, info_span, warn};
 
+use crate::audit::{DimseAuditEvent, DimseAuditHook};
 use crate::transfer::{
     TransferMode, failed_sop_dataset, max_pdv_payload, parse_retrieve_identifier, pdv_chunks,
     read_instance_dataset_stream, select_presentation_context,
@@ -123,6 +124,7 @@ pub struct StoreScp {
     listener: TcpListener,
     local_addr: SocketAddr,
     active: Arc<AtomicUsize>,
+    audit_hook: Option<DimseAuditHook>,
 }
 
 impl StoreScp {
@@ -135,7 +137,15 @@ impl StoreScp {
             listener,
             local_addr,
             active: Arc::new(AtomicUsize::new(0)),
+            audit_hook: None,
         })
+    }
+
+    /// Attach a callback invoked with a [`DimseAuditEvent`] for every
+    /// completed C-STORE, C-FIND, C-GET, and C-MOVE request.
+    pub fn with_audit_hook(mut self, hook: DimseAuditHook) -> Self {
+        self.audit_hook = Some(hook);
+        self
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -181,6 +191,7 @@ impl StoreScp {
                             Arc::clone(&options),
                             timeouts,
                             Arc::clone(&self.ingestor),
+                            self.audit_hook.clone(),
                             (ActiveGuard::new(&self.active), permit),
                         ));
                     }
@@ -271,6 +282,7 @@ impl Drop for ActiveGuard {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn serve(
     stream: TcpStream,
     peer: SocketAddr,
@@ -278,6 +290,7 @@ async fn serve(
     options: Arc<Options>,
     timeouts: Timeouts,
     ingestor: Arc<Ingestor>,
+    audit_hook: Option<DimseAuditHook>,
     _guards: (ActiveGuard, OwnedSemaphorePermit),
 ) {
     let span = info_span!(
@@ -312,9 +325,11 @@ async fn serve(
             cfg,
             ingestor,
             contexts: assoc.presentation_contexts().to_vec(),
+            peer,
             peer_max_pdu,
             calling_ae,
             called_ae,
+            audit_hook,
             assembler: PdvAssembler::new(MAX_COMMAND_BYTES),
             state: State::Idle,
             idle_timeout: timeouts.idle,
@@ -394,9 +409,11 @@ struct Session {
     cfg: Arc<ScpConfig>,
     ingestor: Arc<Ingestor>,
     contexts: Vec<PresentationContextNegotiated>,
+    peer: SocketAddr,
     peer_max_pdu: u32,
     calling_ae: String,
     called_ae: String,
+    audit_hook: Option<DimseAuditHook>,
     assembler: PdvAssembler,
     state: State,
     /// Abort when no DIMSE command arrives for this long while idle.
@@ -411,6 +428,12 @@ enum SessionErr {
 }
 
 impl Session {
+    fn emit_audit(&self, event: DimseAuditEvent) {
+        if let Some(hook) = &self.audit_hook {
+            hook(event);
+        }
+    }
+
     async fn run(mut self, mut assoc: ServerAssoc) {
         // The idle clock runs only between operations (state `Idle`, which
         // includes a partially received command). While a data set is being
@@ -565,6 +588,14 @@ impl Session {
                 };
                 debug!(message_id, sop_instance_uid = %req.sop_instance_uid, "C-STORE");
                 if !has_dataset {
+                    self.emit_audit(DimseAuditEvent::Store {
+                        calling_ae: self.calling_ae.clone(),
+                        peer_addr: Some(self.peer),
+                        study_uid: None,
+                        sop_uid: Some(req.sop_instance_uid.clone()),
+                        status: STATUS_CANNOT_UNDERSTAND,
+                        success: false,
+                    });
                     return Ok(PdAction::Send(
                         pc_id,
                         req.response(STATUS_CANNOT_UNDERSTAND),
@@ -577,10 +608,20 @@ impl Session {
                         temp: Box::new(temp),
                         req,
                     },
-                    Err(status) => State::Discarding {
-                        pc_id,
-                        response: req.response(status),
-                    },
+                    Err(status) => {
+                        self.emit_audit(DimseAuditEvent::Store {
+                            calling_ae: self.calling_ae.clone(),
+                            peer_addr: Some(self.peer),
+                            study_uid: None,
+                            sop_uid: Some(req.sop_instance_uid.clone()),
+                            status,
+                            success: false,
+                        });
+                        State::Discarding {
+                            pc_id,
+                            response: req.response(status),
+                        }
+                    }
                 };
                 Ok(PdAction::None)
             }
@@ -591,6 +632,13 @@ impl Session {
             } => {
                 debug!(message_id, sop_class_uid = %sop_class_uid, "C-FIND");
                 if !self.cfg.query_retrieve_enabled {
+                    self.emit_audit(DimseAuditEvent::Find {
+                        calling_ae: self.calling_ae.clone(),
+                        peer_addr: Some(self.peer),
+                        query_level: "UNKNOWN".to_owned(),
+                        matches: 0,
+                        success: false,
+                    });
                     let rsp = failure_rsp(
                         0x0020,
                         message_id,
@@ -600,6 +648,13 @@ impl Session {
                     return self.finish_or_discard(pc_id, has_dataset, rsp);
                 }
                 if !has_dataset {
+                    self.emit_audit(DimseAuditEvent::Find {
+                        calling_ae: self.calling_ae.clone(),
+                        peer_addr: Some(self.peer),
+                        query_level: "UNKNOWN".to_owned(),
+                        matches: 0,
+                        success: false,
+                    });
                     return Ok(PdAction::Send(
                         pc_id,
                         find_rsp(message_id, &sop_class_uid, STATUS_CANNOT_UNDERSTAND, false),
@@ -628,6 +683,15 @@ impl Session {
                     "C-MOVE"
                 );
                 if !self.cfg.query_retrieve_enabled {
+                    self.emit_audit(DimseAuditEvent::Move {
+                        calling_ae: self.calling_ae.clone(),
+                        peer_addr: Some(self.peer),
+                        destination_ae: move_destination,
+                        study_uid: None,
+                        completed: 0,
+                        failed: 0,
+                        success: false,
+                    });
                     let rsp = failure_rsp(
                         0x0021,
                         message_id,
@@ -637,6 +701,15 @@ impl Session {
                     return self.finish_or_discard(pc_id, has_dataset, rsp);
                 }
                 if !has_dataset {
+                    self.emit_audit(DimseAuditEvent::Move {
+                        calling_ae: self.calling_ae.clone(),
+                        peer_addr: Some(self.peer),
+                        destination_ae: move_destination,
+                        study_uid: None,
+                        completed: 0,
+                        failed: 0,
+                        success: false,
+                    });
                     return Ok(PdAction::Send(
                         pc_id,
                         move_rsp(
@@ -666,6 +739,14 @@ impl Session {
             } => {
                 debug!(message_id, sop_class_uid = %sop_class_uid, "C-GET");
                 if !self.cfg.query_retrieve_enabled {
+                    self.emit_audit(DimseAuditEvent::Get {
+                        calling_ae: self.calling_ae.clone(),
+                        peer_addr: Some(self.peer),
+                        study_uid: None,
+                        completed: 0,
+                        failed: 0,
+                        success: false,
+                    });
                     let rsp = failure_rsp(
                         0x0010,
                         message_id,
@@ -675,6 +756,14 @@ impl Session {
                     return self.finish_or_discard(pc_id, has_dataset, rsp);
                 }
                 if !has_dataset {
+                    self.emit_audit(DimseAuditEvent::Get {
+                        calling_ae: self.calling_ae.clone(),
+                        peer_addr: Some(self.peer),
+                        study_uid: None,
+                        completed: 0,
+                        failed: 0,
+                        success: false,
+                    });
                     return Ok(PdAction::Send(
                         pc_id,
                         get_rsp(
@@ -772,10 +861,19 @@ impl Session {
             return Err(Violation("data PDV on a different presentation context"));
         }
 
+        let mut audit_event = None;
         match &mut self.state {
             State::Receiving { temp, req, .. } => {
                 if let Err(e) = temp.write_chunk(chunk).await {
                     warn!(error = %e, sop_instance_uid = %req.sop_instance_uid, "spooling failed; discarding instance");
+                    audit_event = Some(DimseAuditEvent::Store {
+                        calling_ae: self.calling_ae.clone(),
+                        peer_addr: Some(self.peer),
+                        study_uid: None,
+                        sop_uid: Some(req.sop_instance_uid.clone()),
+                        status: STATUS_OUT_OF_RESOURCES,
+                        success: false,
+                    });
                     let response = req.response(STATUS_OUT_OF_RESOURCES);
                     // Dropping the TempBlob removes its file.
                     self.state = State::Discarding { pc_id, response };
@@ -784,33 +882,64 @@ impl Session {
             State::ReceivingIdentifier { buf, op, .. } => {
                 if buf.len().saturating_add(chunk.len()) > MAX_IDENTIFIER_BYTES {
                     warn!("Q/R identifier exceeds maximum size; discarding");
-                    let response = match op {
+                    let (response, ev) = match op {
                         QrOp::Find {
                             message_id,
                             sop_class_uid,
-                        } => find_rsp(*message_id, sop_class_uid, STATUS_OUT_OF_RESOURCES, false),
+                        } => (
+                            find_rsp(*message_id, sop_class_uid, STATUS_OUT_OF_RESOURCES, false),
+                            DimseAuditEvent::Find {
+                                calling_ae: self.calling_ae.clone(),
+                                peer_addr: Some(self.peer),
+                                query_level: "UNKNOWN".to_owned(),
+                                matches: 0,
+                                success: false,
+                            },
+                        ),
                         QrOp::Move {
                             message_id,
                             sop_class_uid,
-                            ..
-                        } => move_rsp(
-                            *message_id,
-                            sop_class_uid,
-                            STATUS_OUT_OF_RESOURCES,
-                            None,
-                            false,
+                            move_destination,
+                        } => (
+                            move_rsp(
+                                *message_id,
+                                sop_class_uid,
+                                STATUS_OUT_OF_RESOURCES,
+                                None,
+                                false,
+                            ),
+                            DimseAuditEvent::Move {
+                                calling_ae: self.calling_ae.clone(),
+                                peer_addr: Some(self.peer),
+                                destination_ae: move_destination.clone(),
+                                study_uid: None,
+                                completed: 0,
+                                failed: 0,
+                                success: false,
+                            },
                         ),
                         QrOp::Get {
                             message_id,
                             sop_class_uid,
-                        } => get_rsp(
-                            *message_id,
-                            sop_class_uid,
-                            STATUS_OUT_OF_RESOURCES,
-                            None,
-                            false,
+                        } => (
+                            get_rsp(
+                                *message_id,
+                                sop_class_uid,
+                                STATUS_OUT_OF_RESOURCES,
+                                None,
+                                false,
+                            ),
+                            DimseAuditEvent::Get {
+                                calling_ae: self.calling_ae.clone(),
+                                peer_addr: Some(self.peer),
+                                study_uid: None,
+                                completed: 0,
+                                failed: 0,
+                                success: false,
+                            },
                         ),
                     };
+                    audit_event = Some(ev);
                     self.state = State::Discarding { pc_id, response };
                 } else {
                     buf.extend_from_slice(chunk);
@@ -818,6 +947,9 @@ impl Session {
             }
             State::Discarding { .. } => {}
             State::Idle => unreachable!("checked above"),
+        }
+        if let Some(ev) = audit_event {
+            self.emit_audit(ev);
         }
 
         if !last {
@@ -910,6 +1042,13 @@ impl Session {
         let ident = match self.decode_dataset(pc_id, ident_bytes) {
             Ok(obj) => obj,
             Err(status) => {
+                self.emit_audit(DimseAuditEvent::Find {
+                    calling_ae: self.calling_ae.clone(),
+                    peer_addr: Some(self.peer),
+                    query_level: "UNKNOWN".to_owned(),
+                    matches: 0,
+                    success: false,
+                });
                 return send_cmd(
                     assoc,
                     pc_id,
@@ -921,6 +1060,13 @@ impl Session {
         let plan = match find::parse_find_identifier(sop_class_uid, &ident) {
             Ok(p) => p,
             Err(status) => {
+                self.emit_audit(DimseAuditEvent::Find {
+                    calling_ae: self.calling_ae.clone(),
+                    peer_addr: Some(self.peer),
+                    query_level: "UNKNOWN".to_owned(),
+                    matches: 0,
+                    success: false,
+                });
                 return send_cmd(
                     assoc,
                     pc_id,
@@ -928,6 +1074,10 @@ impl Session {
                 )
                 .await;
             }
+        };
+        let query_level = match &plan {
+            find::FindPlan::Patient { .. } => "PATIENT",
+            find::FindPlan::Qido { level_str, .. } => level_str,
         };
         let index = self.ingestor.index();
         let retrieve_ae = &self.cfg.ae_title;
@@ -950,6 +1100,13 @@ impl Session {
                     .collect(),
                 Err(e) => {
                     warn!(error = %e, "C-FIND patient query failed");
+                    self.emit_audit(DimseAuditEvent::Find {
+                        calling_ae: self.calling_ae.clone(),
+                        peer_addr: Some(self.peer),
+                        query_level: query_level.to_owned(),
+                        matches: 0,
+                        success: false,
+                    });
                     return send_cmd(
                         assoc,
                         pc_id,
@@ -970,6 +1127,13 @@ impl Session {
                     .collect(),
                 Err(e) => {
                     warn!(error = %e, "C-FIND query failed");
+                    self.emit_audit(DimseAuditEvent::Find {
+                        calling_ae: self.calling_ae.clone(),
+                        peer_addr: Some(self.peer),
+                        query_level: query_level.to_owned(),
+                        matches: 0,
+                        success: false,
+                    });
                     return send_cmd(
                         assoc,
                         pc_id,
@@ -981,8 +1145,16 @@ impl Session {
         };
 
         let max_payload = max_pdv_payload(self.peer_max_pdu);
+        let mut sent = 0usize;
         for obj in &matches {
             if self.poll_cancel(assoc, message_id).await? {
+                self.emit_audit(DimseAuditEvent::Find {
+                    calling_ae: self.calling_ae.clone(),
+                    peer_addr: Some(self.peer),
+                    query_level: query_level.to_owned(),
+                    matches: sent,
+                    success: false,
+                });
                 return send_cmd(
                     assoc,
                     pc_id,
@@ -998,7 +1170,15 @@ impl Session {
             )
             .await?;
             send_pdv_chunks(assoc, pc_id, PDataValueType::Data, &payload, max_payload).await?;
+            sent += 1;
         }
+        self.emit_audit(DimseAuditEvent::Find {
+            calling_ae: self.calling_ae.clone(),
+            peer_addr: Some(self.peer),
+            query_level: query_level.to_owned(),
+            matches: sent,
+            success: true,
+        });
         send_cmd(
             assoc,
             pc_id,
@@ -1018,6 +1198,15 @@ impl Session {
     ) -> Result<(), SessionErr> {
         let Some(dest) = self.cfg.move_destination(move_destination).cloned() else {
             warn!(move_destination, "unknown C-MOVE destination");
+            self.emit_audit(DimseAuditEvent::Move {
+                calling_ae: self.calling_ae.clone(),
+                peer_addr: Some(self.peer),
+                destination_ae: move_destination.to_owned(),
+                study_uid: None,
+                completed: 0,
+                failed: 0,
+                success: false,
+            });
             return send_cmd(
                 assoc,
                 pc_id,
@@ -1034,6 +1223,15 @@ impl Session {
         let ident = match self.decode_dataset(pc_id, ident_bytes) {
             Ok(obj) => obj,
             Err(status) => {
+                self.emit_audit(DimseAuditEvent::Move {
+                    calling_ae: self.calling_ae.clone(),
+                    peer_addr: Some(self.peer),
+                    destination_ae: dest.ae_title.clone(),
+                    study_uid: None,
+                    completed: 0,
+                    failed: 0,
+                    success: false,
+                });
                 return send_cmd(
                     assoc,
                     pc_id,
@@ -1045,6 +1243,15 @@ impl Session {
         let filter = match parse_retrieve_identifier(sop_class_uid, &ident) {
             Ok(f) => f,
             Err(status) => {
+                self.emit_audit(DimseAuditEvent::Move {
+                    calling_ae: self.calling_ae.clone(),
+                    peer_addr: Some(self.peer),
+                    destination_ae: dest.ae_title.clone(),
+                    study_uid: None,
+                    completed: 0,
+                    failed: 0,
+                    success: false,
+                });
                 return send_cmd(
                     assoc,
                     pc_id,
@@ -1053,10 +1260,20 @@ impl Session {
                 .await;
             }
         };
+        let study_uid = filter.study_uids.first().cloned();
         let instances = match self.ingestor.index().retrieve_instances(&filter).await {
             Ok(list) => list,
             Err(e) => {
                 warn!(error = %e, "C-MOVE retrieve query failed");
+                self.emit_audit(DimseAuditEvent::Move {
+                    calling_ae: self.calling_ae.clone(),
+                    peer_addr: Some(self.peer),
+                    destination_ae: dest.ae_title.clone(),
+                    study_uid,
+                    completed: 0,
+                    failed: 0,
+                    success: false,
+                });
                 return send_cmd(
                     assoc,
                     pc_id,
@@ -1072,6 +1289,15 @@ impl Session {
             }
         };
         if instances.is_empty() {
+            self.emit_audit(DimseAuditEvent::Move {
+                calling_ae: self.calling_ae.clone(),
+                peer_addr: Some(self.peer),
+                destination_ae: dest.ae_title.clone(),
+                study_uid,
+                completed: 0,
+                failed: 0,
+                success: true,
+            });
             return send_cmd(
                 assoc,
                 pc_id,
@@ -1128,6 +1354,15 @@ impl Session {
                     failed: total,
                     warning: 0,
                 };
+                self.emit_audit(DimseAuditEvent::Move {
+                    calling_ae: self.calling_ae.clone(),
+                    peer_addr: Some(self.peer),
+                    destination_ae: dest.ae_title.clone(),
+                    study_uid,
+                    completed: 0,
+                    failed: total,
+                    success: false,
+                });
                 return send_cmd(
                     assoc,
                     pc_id,
@@ -1247,6 +1482,15 @@ impl Session {
         } else {
             STATUS_SUBOPS_WARNING
         };
+        self.emit_audit(DimseAuditEvent::Move {
+            calling_ae: self.calling_ae.clone(),
+            peer_addr: Some(self.peer),
+            destination_ae: dest.ae_title,
+            study_uid,
+            completed: counts.completed,
+            failed: counts.failed,
+            success: final_status == STATUS_SUCCESS,
+        });
         let has_failed_ds = !failed_uids.is_empty();
         send_cmd(
             assoc,
@@ -1286,6 +1530,14 @@ impl Session {
         let ident = match self.decode_dataset(pc_id, ident_bytes) {
             Ok(obj) => obj,
             Err(status) => {
+                self.emit_audit(DimseAuditEvent::Get {
+                    calling_ae: self.calling_ae.clone(),
+                    peer_addr: Some(self.peer),
+                    study_uid: None,
+                    completed: 0,
+                    failed: 0,
+                    success: false,
+                });
                 return send_cmd(
                     assoc,
                     pc_id,
@@ -1297,6 +1549,14 @@ impl Session {
         let filter = match parse_retrieve_identifier(sop_class_uid, &ident) {
             Ok(f) => f,
             Err(status) => {
+                self.emit_audit(DimseAuditEvent::Get {
+                    calling_ae: self.calling_ae.clone(),
+                    peer_addr: Some(self.peer),
+                    study_uid: None,
+                    completed: 0,
+                    failed: 0,
+                    success: false,
+                });
                 return send_cmd(
                     assoc,
                     pc_id,
@@ -1305,10 +1565,19 @@ impl Session {
                 .await;
             }
         };
+        let study_uid = filter.study_uids.first().cloned();
         let instances = match self.ingestor.index().retrieve_instances(&filter).await {
             Ok(list) => list,
             Err(e) => {
                 warn!(error = %e, "C-GET retrieve query failed");
+                self.emit_audit(DimseAuditEvent::Get {
+                    calling_ae: self.calling_ae.clone(),
+                    peer_addr: Some(self.peer),
+                    study_uid,
+                    completed: 0,
+                    failed: 0,
+                    success: false,
+                });
                 return send_cmd(
                     assoc,
                     pc_id,
@@ -1324,6 +1593,14 @@ impl Session {
             }
         };
         if instances.is_empty() {
+            self.emit_audit(DimseAuditEvent::Get {
+                calling_ae: self.calling_ae.clone(),
+                peer_addr: Some(self.peer),
+                study_uid,
+                completed: 0,
+                failed: 0,
+                success: true,
+            });
             return send_cmd(
                 assoc,
                 pc_id,
@@ -1439,6 +1716,14 @@ impl Session {
         } else {
             STATUS_SUBOPS_WARNING
         };
+        self.emit_audit(DimseAuditEvent::Get {
+            calling_ae: self.calling_ae.clone(),
+            peer_addr: Some(self.peer),
+            study_uid,
+            completed: counts.completed,
+            failed: counts.failed,
+            success: final_status == STATUS_SUCCESS,
+        });
         let has_failed_ds = !failed_uids.is_empty();
         send_cmd(
             assoc,
@@ -1618,6 +1903,14 @@ impl Session {
             Ok(s) => s,
             Err(e) => {
                 warn!(error = %e, "finishing spool file failed");
+                self.emit_audit(DimseAuditEvent::Store {
+                    calling_ae: self.calling_ae.clone(),
+                    peer_addr: Some(self.peer),
+                    study_uid: None,
+                    sop_uid: Some(req.sop_instance_uid.clone()),
+                    status: STATUS_OUT_OF_RESOURCES,
+                    success: false,
+                });
                 return STATUS_OUT_OF_RESOURCES;
             }
         };
@@ -1637,11 +1930,28 @@ impl Session {
                     duplicate = stored.duplicate,
                     "instance stored"
                 );
+                self.emit_audit(DimseAuditEvent::Store {
+                    calling_ae: self.calling_ae.clone(),
+                    peer_addr: Some(self.peer),
+                    study_uid: Some(stored.study_instance_uid),
+                    sop_uid: Some(stored.sop_instance_uid),
+                    status: STATUS_SUCCESS,
+                    success: true,
+                });
                 STATUS_SUCCESS
             }
             Err(e) => {
                 warn!(error = %e, sop_instance_uid = %req.sop_instance_uid, "instance rejected");
-                e.status()
+                let status = e.status();
+                self.emit_audit(DimseAuditEvent::Store {
+                    calling_ae: self.calling_ae.clone(),
+                    peer_addr: Some(self.peer),
+                    study_uid: None,
+                    sop_uid: Some(req.sop_instance_uid.clone()),
+                    status,
+                    success: false,
+                });
+                status
             }
         }
     }

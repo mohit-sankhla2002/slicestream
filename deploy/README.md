@@ -164,8 +164,8 @@ secretConfig:
         roles: ["writer"]
 ```
 
-Keep `allow_anonymous_health: true` so Kubernetes readiness/startup probes
-remain reachable without credentials.
+Keep `allow_anonymous_health: true` so Kubernetes liveness/readiness/startup
+probes remain reachable without credentials.
 
 ## Enabling audit logging (`[audit]`)
 

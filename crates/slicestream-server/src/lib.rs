@@ -104,6 +104,11 @@ pub fn app(state: Arc<AppState>) -> Router {
         read = read.layer(cors);
     }
 
+    // Health probes: always mounted, no CORS.
+    let health = Router::new()
+        .route("/healthz", get(routes::healthz))
+        .route("/readyz", get(routes::readyz));
+
     // Console routes reveal process and storage details: never any CORS.
     let mut console = Router::new();
     if state.metrics.is_some() {
@@ -142,6 +147,7 @@ pub fn app(state: Arc<AppState>) -> Router {
         // CORS.
         .merge(ingest)
         .merge(read)
+        .merge(health)
         .merge(console)
         .merge(archives)
         // Static files answer GET/HEAD only; any other method on a path no
@@ -253,10 +259,12 @@ pub async fn start(config: Config, shutdown: CancellationToken) -> anyhow::Resul
         .then_some(config.dimse.max_associations);
     let scp = if config.dimse.enabled {
         let addr = config.dimse.addr;
+        let audit_for_dimse = prod.audit.clone();
         Some(
             StoreScp::bind(config.dimse, Arc::clone(&ingestor))
                 .await
-                .with_context(|| format!("binding DIMSE on {addr}"))?,
+                .with_context(|| format!("binding DIMSE on {addr}"))?
+                .with_audit_hook(Arc::new(move |ev| audit_for_dimse.record_dimse(ev))),
         )
     } else {
         None

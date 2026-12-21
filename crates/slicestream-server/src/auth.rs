@@ -290,7 +290,12 @@ pub fn is_stream_route(path: &str) -> bool {
 }
 
 /// The route policy: what `method` on `path` requires.
-pub fn required_access(method: &Method, path: &str, allow_anonymous_health: bool) -> Access {
+pub fn required_access(
+    method: &Method,
+    path: &str,
+    allow_anonymous_health: bool,
+    prometheus_require_auth: bool,
+) -> Access {
     let read = method == Method::GET || method == Method::HEAD;
     // CORS preflight carries no credentials; the CORS layer answers it.
     if method == Method::OPTIONS {
@@ -299,7 +304,13 @@ pub fn required_access(method: &Method, path: &str, allow_anonymous_health: bool
     if allow_anonymous_health && matches!(path, "/healthz" | "/readyz" | "/openapi.json") {
         return Access::Public;
     }
-    if under(path, "/metrics") || under(path, "/api/metrics") || under(path, "/api/console") {
+    if under(path, "/metrics") {
+        if !prometheus_require_auth && read {
+            return Access::Public;
+        }
+        return Access::Role(Role::Admin);
+    }
+    if under(path, "/api/metrics") || under(path, "/api/console") {
         return Access::Role(Role::Admin);
     }
     if under(path, "/api") || under(path, "/dicom-web") {
@@ -472,6 +483,8 @@ struct JwtHeader {
 
 struct AuthInner {
     config: AuthConfig,
+    /// Whether `GET`/`HEAD /metrics` requires an admin principal (`[metrics] prometheus_require_auth`).
+    prometheus_require_auth: bool,
     /// Token bytes and the principal they stand for.
     static_tokens: Vec<(Vec<u8>, Principal)>,
     jwks: tokio::sync::RwLock<JwksCache>,
@@ -499,8 +512,18 @@ impl std::fmt::Debug for AuthState {
 }
 
 impl AuthState {
-    /// Build from `[auth]`. Nothing is fetched until the first JWT arrives.
+    /// Build from `[auth]` with `prometheus_require_auth = true` (the default).
+    /// Nothing is fetched until the first JWT arrives.
     pub fn from_config(config: &AuthConfig) -> AuthState {
+        Self::from_config_with_metrics(config, true)
+    }
+
+    /// Build from `[auth]` and `[metrics] prometheus_require_auth`. Nothing is
+    /// fetched until the first JWT arrives.
+    pub fn from_config_with_metrics(
+        config: &AuthConfig,
+        prometheus_require_auth: bool,
+    ) -> AuthState {
         if !config.enabled {
             return AuthState::default();
         }
@@ -521,6 +544,7 @@ impl AuthState {
         AuthState {
             inner: Some(Arc::new(AuthInner {
                 config: config.clone(),
+                prometheus_require_auth,
                 static_tokens,
                 jwks: tokio::sync::RwLock::new(JwksCache::default()),
                 refresh: tokio::sync::Mutex::new(()),
@@ -1008,7 +1032,12 @@ pub async fn auth_middleware(auth: AuthState, mut req: Request, next: Next) -> R
     } else {
         None
     };
-    let need = match required_access(req.method(), &path, inner.config.allow_anonymous_health) {
+    let need = match required_access(
+        req.method(),
+        &path,
+        inner.config.allow_anonymous_health,
+        inner.prometheus_require_auth,
+    ) {
         Access::Public => return next.run(req).await,
         Access::Role(r) => r,
     };
@@ -1299,40 +1328,58 @@ roles = ["reader", "writer"]
         use super::Role::*;
         use Access::*;
         let g = Method::GET;
+        let h = Method::HEAD;
         let p = Method::POST;
-        let cases: &[(&Method, &str, bool, Access)] = &[
-            (&g, "/healthz", true, Public),
-            (&g, "/readyz", true, Public),
-            (&g, "/openapi.json", true, Public),
-            (&g, "/index.html", true, Public),
-            (&g, "/", true, Public),
-            (&g, "/openapi.json", false, Role(Reader)),
-            (&g, "/index.html", false, Role(Reader)),
-            (&g, "/healthz", false, Role(Reader)),
-            (&g, "/api/series", true, Role(Reader)),
-            (&Method::HEAD, "/api/series/1/frames/0", true, Role(Reader)),
-            (&g, "/api/series/1.2/stream", true, Role(Reader)),
-            (&g, "/dicom-web/studies", true, Role(Reader)),
-            (&g, "/api/archives/abc", true, Role(Reader)),
-            (&p, "/dicom-web/studies", true, Role(Writer)),
-            (&p, "/dicom-web/studies/1.2.3", true, Role(Writer)),
-            (&p, "/api/instances", true, Role(Writer)),
-            (&p, "/api/archives", true, Role(Writer)),
-            (&p, "/api/series", true, Role(Admin)),
-            (&Method::DELETE, "/dicom-web/studies/1", true, Role(Admin)),
-            (&g, "/api/metrics", true, Role(Admin)),
-            (&g, "/api/metrics/history", true, Role(Admin)),
-            (&g, "/api/console/series", true, Role(Admin)),
-            (&g, "/metrics", true, Role(Admin)),
-            (&Method::OPTIONS, "/dicom-web/studies", true, Public),
-            (&p, "/upload", true, Public),
-            (&p, "/upload", false, Role(Admin)),
+        let cases: &[(&Method, &str, bool, bool, Access)] = &[
+            (&g, "/healthz", true, true, Public),
+            (&g, "/readyz", true, true, Public),
+            (&g, "/openapi.json", true, true, Public),
+            (&g, "/index.html", true, true, Public),
+            (&g, "/", true, true, Public),
+            (&g, "/openapi.json", false, true, Role(Reader)),
+            (&g, "/index.html", false, true, Role(Reader)),
+            (&g, "/healthz", false, true, Role(Reader)),
+            (&g, "/readyz", false, true, Role(Reader)),
+            (&g, "/api/series", true, true, Role(Reader)),
+            (&h, "/api/series/1/frames/0", true, true, Role(Reader)),
+            (&g, "/api/series/1.2/stream", true, true, Role(Reader)),
+            (&g, "/dicom-web/studies", true, true, Role(Reader)),
+            (&g, "/api/archives/abc", true, true, Role(Reader)),
+            (&p, "/dicom-web/studies", true, true, Role(Writer)),
+            (&p, "/dicom-web/studies/1.2.3", true, true, Role(Writer)),
+            (&p, "/api/instances", true, true, Role(Writer)),
+            (&p, "/api/archives", true, true, Role(Writer)),
+            (&p, "/api/series", true, true, Role(Admin)),
+            (
+                &Method::DELETE,
+                "/dicom-web/studies/1",
+                true,
+                true,
+                Role(Admin),
+            ),
+            (&g, "/api/metrics", true, true, Role(Admin)),
+            (&g, "/api/metrics/history", true, true, Role(Admin)),
+            (&g, "/api/console/series", true, true, Role(Admin)),
+            (&g, "/metrics", true, true, Role(Admin)),
+            (&h, "/metrics", true, true, Role(Admin)),
+            (&g, "/metrics", true, false, Public),
+            (&h, "/metrics", true, false, Public),
+            (&g, "/metrics", false, false, Public),
+            (&p, "/metrics", true, false, Role(Admin)),
+            (&g, "/api/metrics", true, false, Role(Admin)),
+            (&Method::OPTIONS, "/dicom-web/studies", true, true, Public),
+            (&p, "/upload", true, true, Public),
+            (&p, "/upload", false, true, Role(Admin)),
             // Prefix matching is per path segment.
-            (&g, "/apix", true, Public),
-            (&g, "/dicom-webx", true, Public),
+            (&g, "/apix", true, true, Public),
+            (&g, "/dicom-webx", true, true, Public),
         ];
-        for (m, path, anon, want) in cases {
-            assert_eq!(required_access(m, path, *anon), *want, "{m} {path} {anon}");
+        for (m, path, anon, prom_auth, want) in cases {
+            assert_eq!(
+                required_access(m, path, *anon, *prom_auth),
+                *want,
+                "{m} {path} anon={anon} prom_auth={prom_auth}"
+            );
         }
     }
 
@@ -1883,5 +1930,50 @@ roles = ["reader", "writer"]
         assert_eq!(r.status(), StatusCode::FORBIDDEN);
         let r = call(&app, Method::POST, "/api/instances", Some(&scoped)).await;
         assert_eq!(r.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn middleware_honors_health_and_prometheus_auth_flags() {
+        let make_app = |auth: AuthState| {
+            Router::new()
+                .route("/healthz", get(echo))
+                .route("/readyz", get(echo))
+                .route("/metrics", get(echo))
+                .layer(axum::middleware::from_fn(move |req, next| {
+                    auth_middleware(auth.clone(), req, next)
+                }))
+        };
+
+        // allow_anonymous_health = true, prometheus_require_auth = true
+        let app = make_app(AuthState::from_config_with_metrics(&config(), true));
+        assert_eq!(
+            call(&app, Method::GET, "/healthz", None).await.status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            call(&app, Method::GET, "/readyz", None).await.status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            call(&app, Method::GET, "/metrics", None).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        // allow_anonymous_health = false, prometheus_require_auth = false
+        let mut cfg = config();
+        cfg.allow_anonymous_health = false;
+        let app = make_app(AuthState::from_config_with_metrics(&cfg, false));
+        assert_eq!(
+            call(&app, Method::GET, "/healthz", None).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            call(&app, Method::GET, "/readyz", None).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            call(&app, Method::GET, "/metrics", None).await.status(),
+            StatusCode::OK
+        );
     }
 }

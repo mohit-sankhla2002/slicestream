@@ -382,6 +382,52 @@ fn build_rest_paths() -> Value {
                 }
             }
         },
+        "/healthz": {
+            "get": {
+                "tags": ["Health"],
+                "summary": "Liveness probe.",
+                "responses": {
+                    "200": json_ok(
+                        "Server process is alive.",
+                        json!({
+                            "type": "object",
+                            "required": ["status"],
+                            "properties": {
+                                "status": { "type": "string", "enum": ["ok"] }
+                            }
+                        })
+                    )
+                }
+            }
+        },
+        "/readyz": {
+            "get": {
+                "tags": ["Health"],
+                "summary": "Readiness probe checking storage index availability.",
+                "responses": {
+                    "200": json_ok(
+                        "Server is ready to serve requests.",
+                        json!({
+                            "type": "object",
+                            "required": ["status"],
+                            "properties": {
+                                "status": { "type": "string", "enum": ["ready"] }
+                            }
+                        })
+                    ),
+                    "503": json_ok(
+                        "Storage index is unavailable.",
+                        json!({
+                            "type": "object",
+                            "required": ["status"],
+                            "properties": {
+                                "status": { "type": "string", "enum": ["unavailable"] }
+                            }
+                        })
+                    )
+                }
+            }
+        },
         "/metrics": {
             "get": {
                 "tags": ["Console"],
@@ -810,6 +856,8 @@ mod tests {
             "/api/metrics",
             "/api/metrics/history",
             "/api/console/series",
+            "/healthz",
+            "/readyz",
             "/metrics",
             "/openapi.json",
             "/dicom-web/studies",

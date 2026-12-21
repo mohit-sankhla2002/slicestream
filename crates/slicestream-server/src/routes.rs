@@ -36,6 +36,30 @@ fn no_store(mut res: Response) -> Response {
     res
 }
 
+/// `GET /healthz`: liveness probe; returns `200 OK` with `{"status":"ok"}`.
+pub async fn healthz() -> impl IntoResponse {
+    no_store(Json(serde_json::json!({ "status": "ok" })).into_response())
+}
+
+/// `GET /readyz`: readiness probe checking that the SQLite index is queryable.
+/// Returns `200 OK` with `{"status":"ready"}` on success or `503 Service Unavailable`
+/// with `{"status":"unavailable"}` on error.
+pub async fn readyz(State(state): State<Arc<AppState>>) -> Response {
+    match state.ingestor.index().list_studies(None, 1, 0).await {
+        Ok(_) => no_store(Json(serde_json::json!({ "status": "ready" })).into_response()),
+        Err(e) => {
+            tracing::warn!("readiness check failed: {e:#}");
+            no_store(
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(serde_json::json!({ "status": "unavailable" })),
+                )
+                    .into_response(),
+            )
+        }
+    }
+}
+
 /// `GET /api/metrics`: the latest sample, 503 until the first one exists.
 pub async fn metrics_latest(State(state): State<Arc<AppState>>) -> Response {
     let res = match state.metrics.as_ref().and_then(|m| m.latest()) {
@@ -330,5 +354,43 @@ mod tests {
         assert_eq!(stable_list.len(), 1);
         assert_eq!(stable_list[0]["study_uid"], study_uid);
         assert_eq!(stable_list[0]["stable"], true);
+    }
+
+    #[tokio::test]
+    async fn healthz_and_readyz_return_json_200() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let router = app(state);
+
+        let res = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/healthz")
+                    .header(header::HOST, "localhost")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = res.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json, serde_json::json!({ "status": "ok" }));
+
+        let res = router
+            .oneshot(
+                Request::builder()
+                    .uri("/readyz")
+                    .header(header::HOST, "localhost")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = res.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json, serde_json::json!({ "status": "ready" }));
     }
 }

@@ -731,6 +731,216 @@ pub fn http_events(info: &HttpAuditInfo<'_>, source_id: &str) -> Vec<AuditEvent>
     events
 }
 
+/// Map a [`slicestream_dimse::DimseAuditEvent`] into an ATNA [`AuditEvent`].
+pub fn dimse_event(event: slicestream_dimse::DimseAuditEvent, source_id: &str) -> AuditEvent {
+    let now = SystemTime::now();
+    match event {
+        slicestream_dimse::DimseAuditEvent::Store {
+            calling_ae,
+            peer_addr,
+            study_uid,
+            sop_uid,
+            status,
+            success,
+        } => {
+            let outcome = if success {
+                Outcome::Success
+            } else if (0xA700..=0xA7FF).contains(&status) {
+                Outcome::SeriousFailure
+            } else {
+                Outcome::MinorFailure
+            };
+            let mut objects = Vec::new();
+            if let Some(study) = study_uid {
+                objects.push(ParticipantObject {
+                    id: study,
+                    type_code: 2,
+                    type_role: 3,
+                    id_type: codes::STUDY_INSTANCE_UID,
+                    query: None,
+                    instances: sop_uid.into_iter().collect(),
+                });
+            } else if let Some(sop) = sop_uid {
+                objects.push(ParticipantObject {
+                    id: sop.clone(),
+                    type_code: 2,
+                    type_role: 3,
+                    id_type: codes::STUDY_INSTANCE_UID,
+                    query: None,
+                    instances: vec![sop],
+                });
+            }
+            AuditEvent {
+                event_id: codes::INSTANCES_TRANSFERRED,
+                event_types: Vec::new(),
+                action: EventAction::Create,
+                outcome,
+                outcome_description: (!success).then(|| format!("DIMSE 0x{status:04X}")),
+                time: now,
+                participants: vec![
+                    Participant {
+                        user_id: calling_ae,
+                        alt_user_id: None,
+                        is_requestor: true,
+                        network_access_point: peer_addr.map(|a| a.ip().to_string()),
+                        role: Some(codes::ROLE_SOURCE),
+                    },
+                    application_participant(source_id, Some(codes::ROLE_DESTINATION)),
+                ],
+                objects,
+            }
+        }
+        slicestream_dimse::DimseAuditEvent::Find {
+            calling_ae,
+            peer_addr,
+            query_level,
+            matches,
+            success,
+        } => {
+            let outcome = if success {
+                Outcome::Success
+            } else {
+                Outcome::MinorFailure
+            };
+            AuditEvent {
+                event_id: codes::QUERY,
+                event_types: Vec::new(),
+                action: EventAction::Execute,
+                outcome,
+                outcome_description: (!success).then(|| "DIMSE C-FIND failed".to_owned()),
+                time: now,
+                participants: vec![
+                    Participant {
+                        user_id: calling_ae,
+                        alt_user_id: None,
+                        is_requestor: true,
+                        network_access_point: peer_addr.map(|a| a.ip().to_string()),
+                        role: Some(codes::ROLE_SOURCE),
+                    },
+                    application_participant(source_id, Some(codes::ROLE_DESTINATION)),
+                ],
+                objects: vec![ParticipantObject {
+                    id: STUDY_ROOT_FIND.to_owned(),
+                    type_code: 2,
+                    type_role: 24,
+                    id_type: codes::SOP_CLASS_UID,
+                    query: Some(format!(
+                        "QueryRetrieveLevel={query_level};matches={matches}"
+                    )),
+                    instances: Vec::new(),
+                }],
+            }
+        }
+        slicestream_dimse::DimseAuditEvent::Get {
+            calling_ae,
+            peer_addr,
+            study_uid,
+            completed,
+            failed,
+            success,
+        } => {
+            let outcome = if success {
+                Outcome::Success
+            } else if completed == 0 && failed > 0 {
+                Outcome::SeriousFailure
+            } else {
+                Outcome::MinorFailure
+            };
+            let objects = study_uid
+                .map(|study| {
+                    vec![ParticipantObject {
+                        id: study,
+                        type_code: 2,
+                        type_role: 3,
+                        id_type: codes::STUDY_INSTANCE_UID,
+                        query: None,
+                        instances: Vec::new(),
+                    }]
+                })
+                .unwrap_or_default();
+            AuditEvent {
+                event_id: codes::INSTANCES_ACCESSED,
+                event_types: Vec::new(),
+                action: EventAction::Read,
+                outcome,
+                outcome_description: (!success)
+                    .then(|| format!("DIMSE C-GET completed={completed} failed={failed}")),
+                time: now,
+                participants: vec![
+                    Participant {
+                        user_id: calling_ae,
+                        alt_user_id: None,
+                        is_requestor: true,
+                        network_access_point: peer_addr.map(|a| a.ip().to_string()),
+                        role: Some(codes::ROLE_DESTINATION),
+                    },
+                    application_participant(source_id, Some(codes::ROLE_SOURCE)),
+                ],
+                objects,
+            }
+        }
+        slicestream_dimse::DimseAuditEvent::Move {
+            calling_ae,
+            peer_addr,
+            destination_ae,
+            study_uid,
+            completed,
+            failed,
+            success,
+        } => {
+            let outcome = if success {
+                Outcome::Success
+            } else if completed == 0 && failed > 0 {
+                Outcome::SeriousFailure
+            } else {
+                Outcome::MinorFailure
+            };
+            let mut participants = vec![
+                Participant {
+                    user_id: calling_ae,
+                    alt_user_id: None,
+                    is_requestor: true,
+                    network_access_point: peer_addr.map(|a| a.ip().to_string()),
+                    role: None,
+                },
+                application_participant(source_id, Some(codes::ROLE_SOURCE)),
+            ];
+            if !destination_ae.is_empty() {
+                participants.push(Participant {
+                    user_id: destination_ae,
+                    alt_user_id: None,
+                    is_requestor: false,
+                    network_access_point: None,
+                    role: Some(codes::ROLE_DESTINATION),
+                });
+            }
+            let objects = study_uid
+                .map(|study| {
+                    vec![ParticipantObject {
+                        id: study,
+                        type_code: 2,
+                        type_role: 3,
+                        id_type: codes::STUDY_INSTANCE_UID,
+                        query: None,
+                        instances: Vec::new(),
+                    }]
+                })
+                .unwrap_or_default();
+            AuditEvent {
+                event_id: codes::INSTANCES_ACCESSED,
+                event_types: Vec::new(),
+                action: EventAction::Read,
+                outcome,
+                outcome_description: (!success)
+                    .then(|| format!("DIMSE C-MOVE completed={completed} failed={failed}")),
+                time: now,
+                participants,
+                objects,
+            }
+        }
+    }
+}
+
 /// Axum middleware: run the request, then audit it from the method, path,
 /// client address, status, and the [`Principal`] / [`AuthFailure`] the auth
 /// layer left in the response extensions. A no-op when `audit` is disabled.
@@ -883,6 +1093,13 @@ impl AuditLog {
         if let Some(inner) = &self.inner {
             self.emit(AuditEvent::application_activity(start, &inner.source_id));
         }
+    }
+
+    /// Record a DIMSE SCP operation (C-STORE, C-FIND, C-GET, C-MOVE) as an
+    /// ATNA audit event. No-op when auditing is disabled.
+    pub fn record_dimse(&self, event: slicestream_dimse::DimseAuditEvent) {
+        let Some(inner) = &self.inner else { return };
+        self.emit(dimse_event(event, &inner.source_id));
     }
 
     /// Wait until everything queued before this call is written and the
@@ -1905,5 +2122,150 @@ mod tests {
             .unwrap();
         let res = app.oneshot(req).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn record_dimse_disabled_is_noop() {
+        let log = AuditLog::default();
+        log.record_dimse(slicestream_dimse::DimseAuditEvent::Find {
+            calling_ae: "SCU".to_owned(),
+            peer_addr: None,
+            query_level: "STUDY".to_owned(),
+            matches: 0,
+            success: true,
+        });
+        assert_eq!(log.stats(), AuditStats::default());
+    }
+
+    #[test]
+    fn record_dimse_store_find_get_move_xml_and_jsonl() {
+        use slicestream_dimse::DimseAuditEvent;
+
+        let (log, mut rx) = AuditLog::channel(16, "PACS_SRC");
+        let peer: SocketAddr = "10.20.30.40:51234".parse().unwrap();
+
+        // 1. C-STORE success
+        log.record_dimse(DimseAuditEvent::Store {
+            calling_ae: "CT_SCANNER".to_owned(),
+            peer_addr: Some(peer),
+            study_uid: Some("1.2.840.100".to_owned()),
+            sop_uid: Some("1.2.840.100.1.1".to_owned()),
+            status: 0x0000,
+            success: true,
+        });
+        // 2. C-STORE failure (out of resources -> SeriousFailure = 8)
+        log.record_dimse(DimseAuditEvent::Store {
+            calling_ae: "CT_SCANNER".to_owned(),
+            peer_addr: Some(peer),
+            study_uid: None,
+            sop_uid: Some("1.2.840.100.1.2".to_owned()),
+            status: 0xA700,
+            success: false,
+        });
+        // 3. C-FIND
+        log.record_dimse(DimseAuditEvent::Find {
+            calling_ae: "WORKSTATION".to_owned(),
+            peer_addr: Some(peer),
+            query_level: "STUDY".to_owned(),
+            matches: 3,
+            success: true,
+        });
+        // 4. C-GET
+        log.record_dimse(DimseAuditEvent::Get {
+            calling_ae: "VIEWER_AE".to_owned(),
+            peer_addr: Some(peer),
+            study_uid: Some("1.2.840.200".to_owned()),
+            completed: 5,
+            failed: 0,
+            success: true,
+        });
+        // 5. C-MOVE
+        log.record_dimse(DimseAuditEvent::Move {
+            calling_ae: "ROUTER_AE".to_owned(),
+            peer_addr: Some(peer),
+            destination_ae: "ARCHIVE_AE".to_owned(),
+            study_uid: Some("1.2.840.300".to_owned()),
+            completed: 4,
+            failed: 1,
+            success: false,
+        });
+
+        let evs = drain(&mut rx);
+        assert_eq!(evs.len(), 5);
+
+        // Verify Store success (XML + JSONL)
+        let store_xml = evs[0].to_xml("PACS_SRC");
+        assert!(store_xml.contains("EventActionCode=\"C\""));
+        assert!(store_xml.contains("EventOutcomeIndicator=\"0\""));
+        assert!(store_xml.contains("csd-code=\"110104\""));
+        assert!(store_xml.contains("UserID=\"CT_SCANNER\""));
+        assert!(store_xml.contains("NetworkAccessPointID=\"10.20.30.40\""));
+        assert!(store_xml.contains("ParticipantObjectID=\"1.2.840.100\""));
+        assert!(store_xml.contains("<Instance UID=\"1.2.840.100.1.1\"/>"));
+        let store_json: serde_json::Value =
+            serde_json::from_str(&evs[0].to_json("PACS_SRC")).unwrap();
+        assert_eq!(store_json["event_id"]["code"], "110104");
+        assert_eq!(store_json["action"], "C");
+        assert_eq!(store_json["outcome"], 0);
+        assert_eq!(store_json["participants"][0]["user_id"], "CT_SCANNER");
+        assert_eq!(
+            store_json["participants"][0]["network_access_point_id"],
+            "10.20.30.40"
+        );
+        assert_eq!(store_json["objects"][0]["id"], "1.2.840.100");
+        assert_eq!(
+            store_json["objects"][0]["sop_instance_uids"][0],
+            "1.2.840.100.1.1"
+        );
+
+        // Verify Store failure
+        let fail_xml = evs[1].to_xml("PACS_SRC");
+        assert!(fail_xml.contains("EventOutcomeIndicator=\"8\""));
+        assert!(fail_xml.contains("DIMSE 0xA700"));
+        assert!(fail_xml.contains("<Instance UID=\"1.2.840.100.1.2\"/>"));
+
+        // Verify Find (XML + JSONL)
+        let find_xml = evs[2].to_xml("PACS_SRC");
+        assert!(find_xml.contains("EventActionCode=\"E\""));
+        assert!(find_xml.contains("EventOutcomeIndicator=\"0\""));
+        assert!(find_xml.contains("csd-code=\"110112\""));
+        assert!(find_xml.contains("UserID=\"WORKSTATION\""));
+        assert!(find_xml.contains("NetworkAccessPointID=\"10.20.30.40\""));
+        let find_json: serde_json::Value =
+            serde_json::from_str(&evs[2].to_json("PACS_SRC")).unwrap();
+        assert_eq!(find_json["event_id"]["code"], "110112");
+        assert_eq!(find_json["action"], "E");
+        assert_eq!(find_json["participants"][0]["user_id"], "WORKSTATION");
+
+        // Verify Get (XML + JSONL)
+        let get_xml = evs[3].to_xml("PACS_SRC");
+        assert!(get_xml.contains("EventActionCode=\"R\""));
+        assert!(get_xml.contains("EventOutcomeIndicator=\"0\""));
+        assert!(get_xml.contains("csd-code=\"110103\""));
+        assert!(get_xml.contains("UserID=\"VIEWER_AE\""));
+        assert!(get_xml.contains("NetworkAccessPointID=\"10.20.30.40\""));
+        assert!(get_xml.contains("ParticipantObjectID=\"1.2.840.200\""));
+        let get_json: serde_json::Value =
+            serde_json::from_str(&evs[3].to_json("PACS_SRC")).unwrap();
+        assert_eq!(get_json["event_id"]["code"], "110103");
+        assert_eq!(get_json["action"], "R");
+        assert_eq!(get_json["objects"][0]["id"], "1.2.840.200");
+
+        // Verify Move (XML + JSONL, including destination_ae)
+        let move_xml = evs[4].to_xml("PACS_SRC");
+        assert!(move_xml.contains("EventActionCode=\"R\""));
+        assert!(move_xml.contains("EventOutcomeIndicator=\"4\""));
+        assert!(move_xml.contains("csd-code=\"110103\""));
+        assert!(move_xml.contains("UserID=\"ROUTER_AE\""));
+        assert!(move_xml.contains("UserID=\"ARCHIVE_AE\""));
+        assert!(move_xml.contains("ParticipantObjectID=\"1.2.840.300\""));
+        let move_json: serde_json::Value =
+            serde_json::from_str(&evs[4].to_json("PACS_SRC")).unwrap();
+        assert_eq!(move_json["event_id"]["code"], "110103");
+        assert_eq!(move_json["action"], "R");
+        assert_eq!(move_json["outcome"], 4);
+        assert_eq!(move_json["participants"][0]["user_id"], "ROUTER_AE");
+        assert_eq!(move_json["participants"][2]["user_id"], "ARCHIVE_AE");
+        assert_eq!(move_json["objects"][0]["id"], "1.2.840.300");
     }
 }

@@ -557,3 +557,85 @@ async fn websocket_stream_requires_valid_access_token() {
     drop(ws);
     server.stop().await;
 }
+
+#[tokio::test]
+async fn health_and_prometheus_auth_flags_are_honored() {
+    let key = EcKey::new("k1");
+    let idp = MockIdp::start(&[&key]).await;
+
+    // 1. Default flags: allow_anonymous_health = true, prometheus_require_auth = true
+    let issuer = idp.issuer.clone();
+    let server = TestServer::start(|cfg| {
+        cfg.auth.enabled = true;
+        cfg.auth.issuer = Some(issuer);
+        cfg.auth.audience = Some(AUDIENCE.to_owned());
+        cfg.auth.allow_anonymous_health = true;
+        cfg.metrics.prometheus_enabled = true;
+        cfg.metrics.prometheus_require_auth = true;
+    })
+    .await;
+
+    let client = http_client();
+    let base = format!("http://{}", server.addr());
+
+    let healthz = client.get(format!("{base}/healthz")).send().await.unwrap();
+    assert_eq!(healthz.status(), 200);
+    let body: Value = serde_json::from_slice(&healthz.bytes().await.unwrap()).unwrap();
+    assert_eq!(body, json!({ "status": "ok" }));
+
+    let readyz = client.get(format!("{base}/readyz")).send().await.unwrap();
+    assert_eq!(readyz.status(), 200);
+    let body: Value = serde_json::from_slice(&readyz.bytes().await.unwrap()).unwrap();
+    assert_eq!(body, json!({ "status": "ready" }));
+
+    let metrics = client.get(format!("{base}/metrics")).send().await.unwrap();
+    assert_eq!(
+        metrics.status(),
+        401,
+        "/metrics must require auth when prometheus_require_auth = true"
+    );
+
+    server.stop().await;
+
+    // 2. Inverted flags: allow_anonymous_health = false, prometheus_require_auth = false
+    let issuer = idp.issuer.clone();
+    let server = TestServer::start(|cfg| {
+        cfg.auth.enabled = true;
+        cfg.auth.issuer = Some(issuer);
+        cfg.auth.audience = Some(AUDIENCE.to_owned());
+        cfg.auth.allow_anonymous_health = false;
+        cfg.metrics.prometheus_enabled = true;
+        cfg.metrics.prometheus_require_auth = false;
+    })
+    .await;
+
+    let base = format!("http://{}", server.addr());
+    let reader_tok = key.sign(&idp.claims("alice-reader", &["reader"]));
+
+    for path in ["/healthz", "/readyz"] {
+        let resp = client.get(format!("{base}{path}")).send().await.unwrap();
+        assert_eq!(
+            resp.status(),
+            401,
+            "{path} must require auth when allow_anonymous_health = false"
+        );
+        let resp = client
+            .get(format!("{base}{path}"))
+            .bearer_auth(&reader_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200, "{path} should accept a reader token");
+    }
+
+    let metrics = client.get(format!("{base}/metrics")).send().await.unwrap();
+    assert_eq!(
+        metrics.status(),
+        200,
+        "/metrics must be public when prometheus_require_auth = false"
+    );
+    let text = metrics.text().await.unwrap();
+    assert!(text.contains("slicestream_"), "{text}");
+
+    server.stop().await;
+}
