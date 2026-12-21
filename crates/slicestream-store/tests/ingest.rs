@@ -911,21 +911,112 @@ async fn ensure_scanned_single() {
 }
 
 #[tokio::test]
-async fn ingest_rejects_deflated_as_before() {
+async fn ingest_accepts_deflated_dataset() {
     let d = tempfile::tempdir().unwrap();
     let ing = Ingestor::open(config(&d.path().join("store")))
         .await
         .unwrap();
     let file = support::deflated(&d.path().join("src"));
-    let err = ing.import_file(&file).await.unwrap_err();
-    assert!(
-        matches!(&err.error, IngestError::Unparseable(m)
-            if m == "unsupported transfer syntax 1.2.840.10008.1.2.1.99"),
-        "{err:?}"
+    let stored = ing.import_file(&file).await.unwrap();
+    assert!(!stored.duplicate);
+    assert!(!stored.replaced);
+
+    let series = ing.index().list_series().await.unwrap();
+    assert_eq!(series.len(), 1);
+    assert_eq!(series[0].instance_count, 1);
+
+    let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM instances")
+        .fetch_all(&index_pool(&ing.config().root).await)
+        .await
+        .unwrap();
+    assert_eq!(ids.len(), 1);
+
+    let data = ing.index().stored_data(ids[0]).await.unwrap().unwrap();
+    assert!(!data.offsets_valid);
+    assert_eq!(data.frames, None);
+    assert_eq!(data.problem, None);
+
+    let md = ing.index().metadata_batch(&ids).await.unwrap();
+    let slicestream_store::MetadataState::Ready(json) = &md[0].1 else {
+        panic!("metadata not ready: {:?}", md[0].1);
+    };
+    let v: serde_json::Value = serde_json::from_slice(json).unwrap();
+    assert_eq!(v["00100010"]["Value"][0]["Alphabetic"], "SCAN^TEST");
+    assert_eq!(v["7FE00010"]["BulkDataURI"], "bulk/7FE00010");
+
+    // Read every frame back bit-for-bit from the committed deflated blob.
+    let info = ing.index().frame_info(ids[0]).await.unwrap().unwrap();
+    assert_eq!(
+        info.transfer_syntax,
+        dicom_dictionary_std::uids::DEFLATED_EXPLICIT_VR_LITTLE_ENDIAN
     );
-    assert_eq!(err.status(), 0xC000);
-    assert!(ing.index().list_series().await.unwrap().is_empty());
-    assert!(files_under(&ing.config().root.join("objects")).is_empty());
+    let local = ing
+        .blobs()
+        .local_file(&stored.blob, BlobKind::Dicom)
+        .await
+        .unwrap();
+    let expected = support::pixel_bytes(2 * 4 * 4 * 2);
+    let frame_len = 4 * 4 * 2;
+    for k in 0..2u32 {
+        let got = slicestream_core::frame::read_frame_bytes(local.path(), k, &info).unwrap();
+        let start = k as usize * frame_len;
+        assert_eq!(&got[..], &expected[start..start + frame_len], "frame {k}");
+    }
+}
+
+#[tokio::test]
+async fn ingest_dcmtk_deflated_roundtrip() {
+    let dcmconv = Path::new("/usr/bin/dcmconv");
+    if !dcmconv.exists() {
+        eprintln!("skipping: /usr/bin/dcmconv not installed");
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let src = support::native(&d.path().join("src"), 3, 16, 16, 16);
+    let deflated = d.path().join("src/dcmtk_deflated.dcm");
+    let status = std::process::Command::new(dcmconv)
+        .args([
+            "--write-xfer-deflated",
+            src.to_str().unwrap(),
+            deflated.to_str().unwrap(),
+        ])
+        .status()
+        .expect("run dcmconv");
+    assert!(status.success(), "dcmconv failed: {status}");
+
+    let ing = Ingestor::open(config(&d.path().join("store")))
+        .await
+        .unwrap();
+    let stored = ing.import_file(&deflated).await.unwrap();
+    assert!(!stored.duplicate);
+
+    let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM instances")
+        .fetch_all(&index_pool(&ing.config().root).await)
+        .await
+        .unwrap();
+    let data = ing.index().stored_data(ids[0]).await.unwrap().unwrap();
+    assert!(!data.offsets_valid);
+    assert_eq!(data.problem, None);
+
+    let orig_info = slicestream_store::read_header(&src)
+        .unwrap()
+        .frame_info
+        .unwrap();
+    let stored_info = ing.index().frame_info(ids[0]).await.unwrap().unwrap();
+    assert_eq!(
+        stored_info.transfer_syntax,
+        dicom_dictionary_std::uids::DEFLATED_EXPLICIT_VR_LITTLE_ENDIAN
+    );
+    let local = ing
+        .blobs()
+        .local_file(&stored.blob, BlobKind::Dicom)
+        .await
+        .unwrap();
+    for k in 0..3u32 {
+        let want = slicestream_core::frame::read_frame_bytes(&src, k, &orig_info).unwrap();
+        let got = slicestream_core::frame::read_frame_bytes(local.path(), k, &stored_info).unwrap();
+        assert_eq!(got, want, "DCMTK ingested deflated frame {k} mismatch");
+    }
 }
 
 /// Run `sql` on the index through a second connection.

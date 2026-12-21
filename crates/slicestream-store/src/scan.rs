@@ -24,9 +24,9 @@ use slicestream_core::attrs::get_str;
 
 use crate::frames::{FrameTable, group_fragments, native_table};
 use crate::header::{
-    DataSetSource, HeaderError, ITEM_DELIMITER, InstanceHeader, LAST_NEEDED, MAX_SEQUENCE_DEPTH,
-    MAX_VALUE_BYTES, NEEDED, Walker, header_from, is_eof_at_tag, is_sequence, open_data_set,
-    read_header, unparseable,
+    DataSetSource, HeaderError, ITEM_DELIMITER, InstanceHeader, LAST_NEEDED,
+    MAX_DEFLATED_DATASET_BYTES, MAX_SEQUENCE_DEPTH, MAX_VALUE_BYTES, NEEDED, Walker, header_from,
+    is_eof_at_tag, is_sequence, open_data_set_with_limit, read_header_with_limit, unparseable,
 };
 use crate::json::DicomJsonWriter;
 
@@ -68,6 +68,9 @@ pub struct ScanLimits {
     /// Encapsulated pixel data with more fragments than this gets no frame
     /// table; the count is recorded as a problem.
     pub max_fragments: usize,
+    /// Maximum expanded dataset size for deflated transfer syntaxes
+    /// (`1.2.840.10008.1.2.1.99`), guarding against zip-bomb OOM.
+    pub max_inflated_bytes: u64,
 }
 
 impl Default for ScanLimits {
@@ -75,6 +78,7 @@ impl Default for ScanLimits {
         Self {
             max_metadata_bytes: MAX_METADATA_BYTES,
             max_fragments: MAX_FRAGMENTS,
+            max_inflated_bytes: MAX_DEFLATED_DATASET_BYTES,
         }
     }
 }
@@ -109,9 +113,10 @@ pub struct InstanceData {
     /// `None` when the instance has no usable pixel data.
     pub frames: Option<FrameTable>,
     pub bulk: Vec<BulkValue>,
-    /// False when the data set was read through a codec (deflate, which is
-    /// not enabled: deflated data sets are rejected): no frame or bulk
-    /// offsets are recorded.
+    /// False when the data set was read through a dataset-level codec (such as
+    /// Deflated Explicit VR Little Endian, `1.2.840.10008.1.2.1.99`): no raw
+    /// file frame or bulk offsets are recorded, so readers fall back to
+    /// inflating the dataset cleanly.
     pub offsets_valid: bool,
     /// What went wrong, if anything. The instance is still stored.
     pub problem: Option<String>,
@@ -141,13 +146,16 @@ pub fn scan_instance_traced(
     path: &Path,
     limits: &ScanLimits,
 ) -> Result<(InstanceScan, ScanTrace), HeaderError> {
-    let mut scanner = Scanner::new(open_data_set(path)?, limits);
+    let mut scanner = Scanner::new(
+        open_data_set_with_limit(path, limits.max_inflated_bytes)?,
+        limits,
+    );
     let stop = scanner.run().err();
     let header = match scanner.header.take() {
         Some(header) => header,
         // Stopped before the header attributes were complete: accept or
         // reject exactly as read_header does.
-        None => read_header(path)?,
+        None => read_header_with_limit(path, limits.max_inflated_bytes)?,
     };
     Ok(scanner.finish(header, stop))
 }

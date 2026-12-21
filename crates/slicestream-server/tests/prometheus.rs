@@ -368,6 +368,26 @@ async fn metrics_endpoint_can_be_disabled() {
     server.stop().await;
 }
 
+#[tokio::test]
+async fn metrics_compression_counters_when_enabled() {
+    let server = TestServer::start(|c| c.compression.enabled = true).await;
+    let (s, types) = scrape(&server).await;
+    for name in [
+        "slicestream_compression_frames_total",
+        "slicestream_compression_errors_total",
+        "slicestream_compression_raw_bytes_total",
+        "slicestream_compression_compressed_bytes_total",
+    ] {
+        assert_eq!(
+            types.get(name).map(String::as_str),
+            Some("counter"),
+            "{name}"
+        );
+        assert_eq!(value(&s, name, &[]), 0.0, "{name}");
+    }
+    server.stop().await;
+}
+
 #[test]
 fn parser_rejects_malformed_lines() {
     for bad in [

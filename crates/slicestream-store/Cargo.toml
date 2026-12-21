@@ -19,7 +19,8 @@ dicom-dictionary-std = { version = "0.10.1", features = ["sop-class"] }
 dicom-encoding = "0.10.1"
 dicom-object = "0.10.1"
 dicom-parser = "0.10.1"
-dicom-transfer-syntax-registry = "0.10.1"
+dicom-transfer-syntax-registry = { version = "0.10.1", features = ["deflate"] }
+flate2 = "1.1.11"
 fs4 = "1.1.0"
 futures-util = "0.3"
 object_store = { version = "0.12", features = ["aws", "gcp", "azure"] }

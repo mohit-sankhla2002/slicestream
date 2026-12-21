@@ -308,14 +308,17 @@ async fn c_store_three_slices() {
     h.stop().await;
 }
 
-/// Deflated Explicit VR Little Endian is not supported for storage: a
-/// presentation context that proposes only it is rejected at negotiation;
-/// the rest of the association is accepted.
+/// Deflated Explicit VR Little Endian (`1.2.840.10008.1.2.1.99`) is accepted
+/// for storage: a presentation context proposing only it is accepted, and a
+/// C-STORE carrying a deflated dataset is stored with valid Part-10 File Meta.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn deflated_presentation_context_rejected() {
-    const DEFLATED: &str = "1.2.840.10008.1.2.1.99";
+async fn deflated_presentation_context_accepted() {
+    use dicom_transfer_syntax_registry::entries::DEFLATED_EXPLICIT_VR_LITTLE_ENDIAN;
+    use slicestream_store::BlobKind;
+
+    const DEFLATED: &str = uids::DEFLATED_EXPLICIT_VR_LITTLE_ENDIAN;
     let h = Harness::start(|_| {}, |_| {}).await;
-    let scu = ClientAssociationOptions::new()
+    let mut scu = ClientAssociationOptions::new()
         .calling_ae_title("TESTSCU")
         .called_ae_title("SLICESTREAM")
         .with_presentation_context(uids::CT_IMAGE_STORAGE, vec![DEFLATED])
@@ -325,13 +328,78 @@ async fn deflated_presentation_context_rejected() {
         .establish_async(h.addr)
         .await
         .expect("association accepted");
-    let accepted: Vec<&str> = scu
+    let accepted: Vec<(&str, &str)> = scu
         .presentation_contexts()
         .iter()
-        .map(|pc| pc.abstract_syntax.trim_end_matches('\0'))
+        .map(|pc| {
+            (
+                pc.abstract_syntax.trim_end_matches('\0'),
+                pc.transfer_syntax.trim_end_matches('\0'),
+            )
+        })
         .collect();
-    assert_eq!(accepted, [uids::VERIFICATION]);
+    assert_eq!(
+        accepted,
+        [
+            (uids::CT_IMAGE_STORAGE, DEFLATED),
+            (uids::VERIFICATION, IMPLICIT_VR_LITTLE_ENDIAN.uid()),
+        ]
+    );
+
+    // Send a C-STORE with a deflated dataset over the negotiated .99 context.
+    let src = tempfile::tempdir().unwrap();
+    phantom::write_phantom(src.path(), 1, 16).unwrap();
+    let obj = open_file(src.path().join("IM00001.dcm")).unwrap();
+    let sop_class = obj
+        .meta()
+        .media_storage_sop_class_uid()
+        .trim_end_matches('\0')
+        .to_string();
+    let sop_instance = obj
+        .meta()
+        .media_storage_sop_instance_uid()
+        .trim_end_matches('\0')
+        .to_string();
+    let mut deflated_dataset = Vec::new();
+    obj.write_dataset_with_ts(
+        &mut deflated_dataset,
+        &DEFLATED_EXPLICIT_VR_LITTLE_ENDIAN.erased(),
+    )
+    .unwrap();
+    let inst = Instance {
+        sop_class,
+        sop_instance: sop_instance.clone(),
+        dataset: deflated_dataset,
+    };
+
+    let status = store(&mut scu, 1, &inst, &sop_instance).await;
+    assert_eq!(status, 0x0000);
     scu.release().await.unwrap();
+
+    let row = h
+        .ingestor
+        .index()
+        .instance(&sop_instance)
+        .await
+        .unwrap()
+        .expect("deflated instance indexed");
+    let local = h
+        .ingestor
+        .blobs()
+        .local_file(&row.blob, BlobKind::Dicom)
+        .await
+        .unwrap();
+    let stored_obj = open_file(local.path()).unwrap();
+    assert_eq!(stored_obj.meta().transfer_syntax(), DEFLATED);
+    assert_eq!(
+        stored_obj
+            .element(tags::SOP_INSTANCE_UID)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .trim_end_matches('\0'),
+        sop_instance
+    );
     h.stop().await;
 }
 

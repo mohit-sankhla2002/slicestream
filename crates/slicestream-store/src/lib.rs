@@ -29,7 +29,7 @@ pub use cache::{CacheStats, TieredCache};
 pub use config::{ObjectStoreConfig, StorageBackend, StorageConfig, TieredCacheConfig};
 pub use derived::{CopyFrame, CopyFrames, CopyState};
 pub use frames::FrameTable;
-pub use header::{HeaderError, InstanceHeader, read_header};
+pub use header::{HeaderError, InstanceHeader, MAX_DEFLATED_DATASET_BYTES, read_header};
 pub use index::{
     CONSOLE_SERIES_LIMIT, ConsoleSeriesRow, DuplicatePolicy, Index, InstanceRecord, InstanceRef,
     InstanceSummary, MetadataState, MetadataStateKind, NiftiMeta, NiftiRow, Scope, SeriesRow,

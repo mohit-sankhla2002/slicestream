@@ -42,7 +42,7 @@ slicestream-store      ingest, blob store, SQLite index, scan           (exists;
 slicestream-index      Index trait: SQLite (sqlx), PostgreSQL              planned
 slicestream-dicomweb   QIDO-RS parsing, Accept negotiation, multipart      (exists)
 slicestream-dimse      C-ECHO/C-STORE/C-FIND/C-MOVE/C-GET SCP              (exists)
-slicestream-codec      lossless/lossy HTJ2K, JPEG-LS (.80/.81), RLE Lossless, JPEG Baseline, /rendered PNG/JPEG rasterization (exists; JPEG 2000 Part 1 / JPEG XL future)
+slicestream-codec      lossless/lossy HTJ2K, JPEG 2000 Part 1 (.90/.91), JPEG-LS (.80/.81), JPEG Lossless (.57/.70), RLE Lossless, JPEG Baseline, PALETTE COLOR/YBR_*, verified compression profiles, /rendered PNG/JPEG (exists; JPEG XL future)
 slicestream-wasm       in-browser WASM HTJ2K decoder via vendored openjph-core (exists)
 slicestream-ffi        C ABI + include/slicestream.h                     (exists)
 bindings/python        ctypes FFI bindings + HTTP/DICOMweb client          (exists)
@@ -173,13 +173,26 @@ control (`?flow=credit`) on the plain WebSocket stream, a multi-stage distroless
 `Dockerfile` and Kubernetes Helm chart in `deploy/helm/slicestream/`, and a PACS
 benchmark harness (`scripts/bench-pacs.sh`, `docs/BENCHMARKS.md`).
 
+**M7 — Full DICOM Codecs & Heavy Compression (done).** Pure-Rust JPEG 2000 Part 1
+Lossless (`1.2.840.10008.1.2.4.90`) and Irreversible (`1.2.840.10008.1.2.4.91`)
+encoding and decoding, JPEG Lossless Process 14 (`1.2.840.10008.1.2.4.57`) and
+Selection Value 1 (`1.2.840.10008.1.2.4.70`) encoding and decoding, Deflated
+Explicit VR Little Endian (`1.2.840.10008.1.2.1.99`) ingest, scanning, and
+native frame serving, full photometric color conversion (`PALETTE COLOR`,
+`YBR_FULL`, `YBR_FULL_422`, `YBR_ICT`, `YBR_RCT`, and planar RGB), on-demand
+WADO-RS frame transcoding and `/rendered`/`/thumbnail` support across all of
+these transfer syntaxes, and a verified frame compression policy (`[compression]`)
+with bit-exact lossless round-trip checks, bounded-error JPEG-LS near-lossless,
+adaptive PSNR-guarded lossy compression with optional lossless fallback,
+per-modality profile overrides, and Prometheus compression counters.
+
 ## Known limits of the current scaffold
 
 - Frames are read at offsets recorded at ingest. Instances stored before
   M1 have none until the background scan reaches them, and are read by
   parsing the whole file.
-- Deflated data sets (Deflated Explicit VR Little Endian) are not accepted
-  for storage.
+- JPIP Referenced Deflate (`1.2.840.10008.1.2.4.95`) and JPIP HTJ2K Referenced
+  Deflate (`1.2.840.10008.1.2.4.205`) are not accepted for storage.
 - `[auth]` provides OIDC/JWT and static-token RBAC across HTTP, DICOMweb, and
   WebSocket routes, but is disabled by default (`enabled = false`). Keep the
   server on loopback, enable `[auth]`, or run behind an authenticating proxy
@@ -188,12 +201,15 @@ benchmark harness (`scripts/bench-pacs.sh`, `docs/BENCHMARKS.md`).
   (eligible native monochrome 8/16-bit frames) as well as on-demand
   transcoding to Explicit VR Little Endian (`1.2.840.10008.1.2.1`), RLE
   Lossless (`1.2.840.10008.1.2.5`), JPEG Baseline (`1.2.840.10008.1.2.4.50`),
-  JPEG-LS Lossless (`1.2.840.10008.1.2.4.80`), JPEG-LS Near-Lossless
-  (`1.2.840.10008.1.2.4.81`), HTJ2K Lossless RPCL (`1.2.840.10008.1.2.4.202`),
+  JPEG Lossless Process 14 (`1.2.840.10008.1.2.4.57`), JPEG Lossless SV1
+  (`1.2.840.10008.1.2.4.70`), JPEG-LS Lossless (`1.2.840.10008.1.2.4.80`),
+  JPEG-LS Near-Lossless (`1.2.840.10008.1.2.4.81`), JPEG 2000 Part 1 Lossless
+  (`1.2.840.10008.1.2.4.90`), JPEG 2000 Part 1 Irreversible
+  (`1.2.840.10008.1.2.4.91`), HTJ2K Lossless RPCL (`1.2.840.10008.1.2.4.202`),
   and HTJ2K Lossy (`1.2.840.10008.1.2.4.203`). WADO-RS `/rendered` and
   `/thumbnail` serve `image/jpeg` and `image/png` (plus `multipart/related`
-  for multi-frame `/rendered`). JPEG 2000 Part 1, JPEG XL transcoding/rendering
-  and `application/dicom+xml` responses remain unimplemented. HTTP `Range` is
+  for multi-frame `/rendered`). JPEG XL transcoding/rendering and
+  `application/dicom+xml` responses remain unimplemented. HTTP `Range` is
   supported only for single-frame HTJ2K answers from a copy.
 - Each HTJ2K copy is a second file next to its original, so eligible
   instances take extra disk: about a third more for uncompressed CT in

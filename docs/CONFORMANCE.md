@@ -74,15 +74,15 @@ The SCP accepts every transfer syntax in `dicom-transfer-syntax-registry`
 Pixel data is never decoded or transcoded on ingest. Instances are stored
 exactly as received, wrapped in a Part-10 file.
 
-Deflated Explicit VR Little Endian (`1.2.840.10008.1.2.1.99`) is not
-supported for storage, and neither are JPIP Referenced Deflate
-(`1.2.840.10008.1.2.4.95`) and JPIP HTJ2K Referenced Deflate
-(`1.2.840.10008.1.2.4.205`): their whole data set is compressed. The SCP
-rejects a presentation context that proposes only these (result
-"transfer syntaxes not supported"); other presentation contexts of the
-association are still accepted. A deflated instance sent with STOW-RS or
-`POST /api/instances` fails with 0xC000 (`unsupported transfer syntax`),
-and nothing is stored.
+Deflated Explicit VR Little Endian (`1.2.840.10008.1.2.1.99`) is supported for
+storage, scanning, WADO-RS frame retrieval (served as native Explicit VR Little
+Endian pixels), and `/rendered`/`/thumbnail` rasterization. JPIP Referenced
+Deflate (`1.2.840.10008.1.2.4.95`) and JPIP HTJ2K Referenced Deflate
+(`1.2.840.10008.1.2.4.205`) are not supported for storage: the SCP rejects a
+presentation context that proposes only these (result "transfer syntaxes not
+supported"); other presentation contexts of the association are still accepted.
+A JPIP-deflated instance sent with STOW-RS or `POST /api/instances` fails with
+0xC000 (`unsupported transfer syntax`), and nothing is stored.
 
 ## Status codes
 
@@ -536,16 +536,19 @@ type of the parts.
 |---|---|
 | `application/octet-stream` (no transfer syntax) | Uncompressed little-endian pixels (`transfer-syntax=1.2.840.10008.1.2.1`). Native little-endian data as stored; big-endian data byte-swapped (Bits Allocated 16 or 32); supported encapsulated frames decoded on demand to native little-endian. Unsupported encapsulated formats give 406. |
 | `application/octet-stream; transfer-syntax=*` | As stored (or the HTJ2K copy when `[htj2k] prefer_for_wildcard = true`); if encapsulated and not accepted otherwise, may decode to `1.2.840.10008.1.2.1`. Each part's `Content-Type` carries `transfer-syntax=<UID>`. |
-| `application/octet-stream; transfer-syntax=<UID>` | As stored if the UID matches; else the HTJ2K copy for `.202`; else transcoded on demand when `<UID>` is a supported target (`1.2.840.10008.1.2.1`, `1.2.840.10008.1.2.5`, `1.2.840.10008.1.2.4.50`, `1.2.840.10008.1.2.4.80`, `1.2.840.10008.1.2.4.81`, `1.2.840.10008.1.2.4.203`); else 406. |
+| `application/octet-stream; transfer-syntax=<UID>` | As stored if the UID matches; else the HTJ2K copy for `.202`; else transcoded on demand when `<UID>` is a supported target (`1.2.840.10008.1.2.1`, `1.2.840.10008.1.2.5`, `1.2.840.10008.1.2.4.50`, `1.2.840.10008.1.2.4.57`, `1.2.840.10008.1.2.4.70`, `1.2.840.10008.1.2.4.80`, `1.2.840.10008.1.2.4.81`, `1.2.840.10008.1.2.4.90`, `1.2.840.10008.1.2.4.91`, `1.2.840.10008.1.2.4.203`); else 406. |
 | `image/jphc`, with no transfer syntax, `*`, `1.2.840.10008.1.2.4.201` or `1.2.840.10008.1.2.4.202` | The HTJ2K copy (`.202`) when the instance is eligible and copies are on; each part is `image/jphc; transfer-syntax=1.2.840.10008.1.2.4.202`. An instance already stored as HTJ2K is sent as stored (no copy is made of it). Else, 406. |
 | `image/jphc; transfer-syntax=1.2.840.10008.1.2.4.203` | Stored as `.203` if already HTJ2K Lossy, else transcoded on demand to HTJ2K Lossy (`.203`) for eligible 1-sample frames, else 406. |
 | `*/*`, `image/*` or `application/*`, with `transfer-syntax=1.2.840.10008.1.2.4.202` or `.201` | The HTJ2K copy (an `application/*` range gets `application/octet-stream` parts, the others `image/jphc`). When no copy can be served, that range is not acceptable and the next range in `Accept` is tried, else 406. An instance already stored in that syntax is sent as stored. |
-| `*/*`, `image/*` or `application/*`, with `transfer-syntax=1.2.840.10008.1.2.4.203`, `1.2.840.10008.1.2.4.80`, `1.2.840.10008.1.2.4.81`, `1.2.840.10008.1.2.5`, `1.2.840.10008.1.2.4.50`, or `1.2.840.10008.1.2.1` | As stored if matching, else transcoded on demand when eligible (`application/*` yields `application/octet-stream`; `*/*` and `image/*` yield `image/jphc`, `image/jls`, `image/dicom-rle`, or `image/jpeg` respectively; `1.2.840.10008.1.2.1` yields `application/octet-stream` except for `image/*`), else 406. |
+| `*/*`, `image/*` or `application/*`, with `transfer-syntax=1.2.840.10008.1.2.4.203`, `1.2.840.10008.1.2.4.90`, `1.2.840.10008.1.2.4.91`, `1.2.840.10008.1.2.4.80`, `1.2.840.10008.1.2.4.81`, `1.2.840.10008.1.2.4.57`, `1.2.840.10008.1.2.4.70`, `1.2.840.10008.1.2.5`, `1.2.840.10008.1.2.4.50`, or `1.2.840.10008.1.2.1` | As stored if matching, else transcoded on demand when eligible (`application/*` yields `application/octet-stream`; `*/*` and `image/*` yield `image/jphc`, `image/jp2`, `image/jls`, `image/dicom-rle`, or `image/jpeg` respectively; `1.2.840.10008.1.2.1` yields `application/octet-stream` except for `image/*`), else 406. |
 | `image/dicom-rle` (no syntax, `*`, or `1.2.840.10008.1.2.5`) | As stored if RLE, else transcoded on demand to RLE Lossless (`1.2.840.10008.1.2.5`) when eligible, else 406. |
 | `image/jpeg` (no syntax, `*`, or `1.2.840.10008.1.2.4.50`) | As stored if JPEG (any supported JPEG syntax for no syntax/`*`), else transcoded on demand to JPEG Baseline (`1.2.840.10008.1.2.4.50`) when eligible, else 406. |
+| `image/jpeg; transfer-syntax=1.2.840.10008.1.2.4.57` or `.70` | As stored if matching, else transcoded on demand to JPEG Lossless Process 14 (`.57`) or SV1 (`.70`) when eligible, else 406. |
 | `image/jls` (no syntax, `*`, or `1.2.840.10008.1.2.4.80`) | As stored if JPEG-LS (`.80` or `.81` when no syntax/`*` is requested), else transcoded on demand to JPEG-LS Lossless (`1.2.840.10008.1.2.4.80`) when eligible, else 406. |
 | `image/jls; transfer-syntax=1.2.840.10008.1.2.4.81` | As stored if JPEG-LS Near-Lossless (`.81`), else transcoded on demand to JPEG-LS Near-Lossless (`1.2.840.10008.1.2.4.81`) when eligible, else 406. |
-| `image/jp2`, `image/jxl` (with or without a transfer syntax), and `image/jpeg` / `image/jls` / `image/jphc` with other transfer syntaxes | As stored if the stored transfer syntax belongs to that media type (and matches the requested one, if given), else 406. |
+| `image/jp2` (no syntax, `*`, or `1.2.840.10008.1.2.4.90`) | As stored if JPEG 2000 Part 1 (`.90` or `.91` when no syntax/`*` is requested), else transcoded on demand to JPEG 2000 Part 1 Lossless (`1.2.840.10008.1.2.4.90`) when eligible, else 406. |
+| `image/jp2; transfer-syntax=1.2.840.10008.1.2.4.91` | As stored if JPEG 2000 Part 1 Irreversible (`.91`), else transcoded on demand to JPEG 2000 Part 1 Irreversible (`1.2.840.10008.1.2.4.91`) when eligible, else 406. |
+| `image/jxl` (with or without a transfer syntax), and `image/jpeg` / `image/jls` / `image/jp2` / `image/jphc` with other transfer syntaxes | As stored if the stored transfer syntax belongs to that media type (and matches the requested one, if given), else 406. |
 | `*/*`, or no `Accept` | As stored: the image media type of the stored transfer syntax, or `application/octet-stream` for native data. With `[htj2k] prefer_for_wildcard = true`, the HTJ2K copy when one can be served, else as stored. |
 
 `Accept` may list several choices, with q-values. The `type` parameter works
@@ -558,13 +561,14 @@ first, then stored passthrough, and falls back to on-demand frame transcoding
 when the stored syntax does not directly satisfy `Accept`:
 
 - *Supported sources:* native uncompressed (`1.2.840.10008.1.2`,
-  `1.2.840.10008.1.2.1`, `1.2.840.10008.1.2.2`), RLE Lossless
-  (`1.2.840.10008.1.2.5`), JPEG (`1.2.840.10008.1.2.4.50`, `.51`, `.57`, `.70`),
-  JPEG-LS (`1.2.840.10008.1.2.4.80`, `.81`), and HTJ2K
-  (`1.2.840.10008.1.2.4.201`, `.202`, `.203`), with 8 or 16 `BitsAllocated`,
-  `1 <= BitsStored <= BitsAllocated`, `1` or `3` `SamplesPerPixel`
-  (`8-bit` / `16-bit` gray and `8-bit` RGB for JPEG-LS and JPEG sources), and
-  at most 67,108,864 pixels per frame.
+  `1.2.840.10008.1.2.1`, `1.2.840.10008.1.2.2`, `1.2.840.10008.1.2.1.99`),
+  RLE Lossless (`1.2.840.10008.1.2.5`), JPEG (`1.2.840.10008.1.2.4.50`, `.51`,
+  `.57`, `.70`), JPEG-LS (`1.2.840.10008.1.2.4.80`, `.81`), JPEG 2000 Part 1
+  (`1.2.840.10008.1.2.4.90`, `.91`), and HTJ2K (`1.2.840.10008.1.2.4.201`,
+  `.202`, `.203`), with 8 or 16 `BitsAllocated`, `1 <= BitsStored <=
+  BitsAllocated`, `1` or `3` `SamplesPerPixel` (`8-bit` / `16-bit` gray and
+  `8-bit` RGB for JPEG-LS and JPEG sources), and at most 67,108,864 pixels per
+  frame.
 - *Supported targets:*
   - `1.2.840.10008.1.2.1` (Explicit VR Little Endian): decodes encapsulated
     sources (1 or 3 samples, 8 or 16 bit) to native little-endian pixel bytes.
@@ -574,19 +578,28 @@ when the stored syntax does not directly satisfy `Accept`:
     and 3-sample 8-bit frames. 16-bit or signed grayscale frames are scaled to
     8-bit using the frame's Modality LUT (`RescaleSlope` / `RescaleIntercept`)
     and VOI window (`WindowCenter` / `WindowWidth`, or sample min/max).
+  - `1.2.840.10008.1.2.4.57` (JPEG Lossless Process 14, `image/jpeg`) and
+    `1.2.840.10008.1.2.4.70` (JPEG Lossless SV1, `image/jpeg`): require
+    explicit `transfer-syntax`; encode 1- or 3-sample frames losslessly
+    (precision 2–8 for 8-bit, 9–16 for 16-bit).
   - `1.2.840.10008.1.2.4.80` (JPEG-LS Lossless, `image/jls`): encodes `8-bit` /
     `16-bit` gray and `8-bit` RGB frames losslessly (`NEAR = 0`).
   - `1.2.840.10008.1.2.4.81` (JPEG-LS Near-Lossless, `image/jls`): requires
     explicit `transfer-syntax=1.2.840.10008.1.2.4.81`; encodes `8-bit` / `16-bit`
     gray and `8-bit` RGB frames in near-lossless mode (`NEAR > 0`).
+  - `1.2.840.10008.1.2.4.90` (JPEG 2000 Part 1 Lossless, `image/jp2`): encodes
+    1- or 3-sample, 8- or 16-bit frames with the reversible 5/3 wavelet.
+  - `1.2.840.10008.1.2.4.91` (JPEG 2000 Part 1 Irreversible, `image/jp2`):
+    requires explicit `transfer-syntax=1.2.840.10008.1.2.4.91`; encodes 1- or
+    3-sample, 8- or 16-bit frames with the irreversible 9/7 wavelet.
   - `1.2.840.10008.1.2.4.202` (HTJ2K Lossless RPCL): served from cached or
     on-demand HTJ2K copies for eligible 1-sample native frames (and supported in
     `slicestream-codec` for 1-sample frames).
   - `1.2.840.10008.1.2.4.203` (HTJ2K Lossy, 9/7 irreversible wavelet in RPCL
     order): requires explicit `transfer-syntax=1.2.840.10008.1.2.4.203`;
     supported for 1-sample 8- or 16-bit frames.
-- JPEG 2000 Part 1 (`image/jp2`) and JPEG XL (`image/jxl`) are not transcoded
-  on demand and are served only when already stored in that syntax.
+- JPEG XL (`image/jxl`) is not transcoded on demand and is served only when
+  already stored in that syntax.
 
 **HTJ2K answers.** `[htj2k] prefer_for_wildcard` (default `false`) decides
 what `transfer-syntax=*`, `*/*` and a missing `Accept` get: by default the
@@ -643,12 +656,15 @@ with no recorded offsets (not scanned yet), the file is parsed and the value
 of the element at that path is sent.
 
 **Rendered and thumbnail (`/rendered`, `/thumbnail`).** Both resources
-rasterize DICOM frames (native uncompressed, RLE Lossless, JPEG
-Baseline/Extended/Lossless, JPEG-LS Lossless/Near-Lossless
-`1.2.840.10008.1.2.4.80`/`.81` for `8-bit`/`16-bit` gray and `8-bit` RGB, and
-HTJ2K) to `image/jpeg` or `image/png`, applying Modality LUT (`RescaleSlope` /
-`RescaleIntercept`), VOI LUT windowing (`MONOCHROME1` inverted), and optional
-viewport cropping/resizing.
+rasterize DICOM frames (native uncompressed including Deflated Explicit VR
+Little Endian `1.2.840.10008.1.2.1.99`, RLE Lossless, JPEG
+Baseline/Extended/Lossless `.50`/`.51`/`.57`/`.70`, JPEG-LS
+Lossless/Near-Lossless `1.2.840.10008.1.2.4.80`/`.81`, JPEG 2000 Part 1
+Lossless/Irreversible `1.2.840.10008.1.2.4.90`/`.91`, and HTJ2K) to
+`image/jpeg` or `image/png`, applying Modality LUT (`RescaleSlope` /
+`RescaleIntercept`), VOI LUT windowing (`MONOCHROME1` inverted), photometric
+color conversion (`RGB`, planar RGB, `PALETTE COLOR`, `YBR_FULL`,
+`YBR_FULL_422`, `YBR_ICT`, `YBR_RCT`), and optional viewport cropping/resizing.
 
 - *Representative selection:* study- and series-level `/rendered` and `/thumbnail`
   select the middle image instance in storage/slice order and its middle
@@ -682,8 +698,7 @@ viewport cropping/resizing.
   `image/jpeg` / `image/png` on multi-frame `/rendered`, `q=0`, or unsupported
   media types return `406`.
 - *Unsupported source codecs:* frames stored in a transfer syntax or pixel
-  format that cannot be decoded for rendering (such as JPEG 2000 Part 1 or
-  JPEG XL) return `415`.
+  format that cannot be decoded for rendering (such as JPEG XL) return `415`.
 
 | HTTP status | Meaning |
 |---|---|
@@ -1034,6 +1049,27 @@ Enabled by default (`[frame_cache] enabled = true`, `max_bytes = 268435456` /
 - Evicts least-recently-used entries to stay within `max_bytes` (including
   per-entry overhead); individual frames larger than `max_bytes / 8` are
   bypassed so one huge frame cannot flush the cache.
+
+### Verified compression policy (`[compression]`)
+
+Disabled by default (`[compression] enabled = false`). When enabled,
+`[compression]` configures verified frame compression profiles with per-modality
+overrides (`[compression.modality_profiles]`) and exposes Prometheus counters
+(`slicestream_compression_frames_total`, `slicestream_compression_errors_total`,
+`slicestream_compression_raw_bytes_total`, and
+`slicestream_compression_compressed_bytes_total`) on `GET /metrics`:
+
+- **Supported profiles:** `htj2k_lossless` (`.202`), `jpegls_lossless` (`.80`),
+  `j2k_lossless` (`.90`), `jpeg_lossless_sv1` (`.70`), `rle_lossless` (`.5`),
+  `jpegls_near_lossless` (`.81`, bounded `max_abs_error <= near_lossless_near`),
+  `htj2k_lossy` (`.203`), and `j2k_lossy` (`.91`).
+- **Verification & guardrails:** lossless profiles perform a bit-exact
+  round-trip decode check; near-lossless JPEG-LS verifies every sample stays
+  within `near_lossless_near` (default `2`); lossy profiles adaptively refine
+  `qstep` from `lossy_initial_qstep` (default `0.02`) down to `lossy_min_qstep`
+  (default `0.001`) over up to `lossy_max_attempts` (default `5`) until PSNR
+  meets `lossy_min_psnr_db` (default `45.0` dB), optionally falling back to
+  bit-exact lossless (`lossy_fallback_to_lossless = true`).
 
 ### Plain WebSocket stream credit flow control (`?flow=credit`)
 

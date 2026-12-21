@@ -28,6 +28,10 @@ use slicestream_core::series::slice_position;
 /// Largest value the header parser materializes, in bytes.
 pub const MAX_VALUE_BYTES: u32 = 64 * 1024;
 
+/// Default upper bound on inflated dataset bytes when reading a deflated
+/// transfer syntax (`1.2.840.10008.1.2.1.99`), guarding against zip-bomb OOM.
+pub const MAX_DEFLATED_DATASET_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
 /// Sequences nested deeper than this are rejected as unparseable.
 pub(crate) const MAX_SEQUENCE_DEPTH: usize = 32;
 
@@ -126,18 +130,44 @@ pub(crate) struct ReadStats {
 /// Read the attributes [`InstanceHeader`] needs from the Part-10 file at
 /// `path`, holding at most [`MAX_VALUE_BYTES`] per value in memory. Blocking.
 pub fn read_header(path: &Path) -> Result<InstanceHeader, HeaderError> {
-    read_header_with_stats(path).map(|(h, _)| h)
+    read_header_with_limit(path, MAX_DEFLATED_DATASET_BYTES)
 }
 
+pub(crate) fn read_header_with_limit(
+    path: &Path,
+    max_inflated_bytes: u64,
+) -> Result<InstanceHeader, HeaderError> {
+    read_header_with_stats_and_limit(path, max_inflated_bytes).map(|(h, _)| h)
+}
+
+#[cfg(test)]
 pub(crate) fn read_header_with_stats(
     path: &Path,
 ) -> Result<(InstanceHeader, ReadStats), HeaderError> {
-    let source = open_data_set(path)?;
+    read_header_with_stats_and_limit(path, MAX_DEFLATED_DATASET_BYTES)
+}
+
+fn read_header_with_stats_and_limit(
+    path: &Path,
+    max_inflated_bytes: u64,
+) -> Result<(InstanceHeader, ReadStats), HeaderError> {
+    let source = open_data_set_with_limit(path, max_inflated_bytes)?;
+    let inflated_exceeded = std::rc::Rc::clone(&source.inflated_exceeded);
     let mut walker = Walker {
         decoder: source.decoder,
         stats: ReadStats::default(),
     };
-    let obj = walker.read_top_level()?;
+    let obj = match walker.read_top_level() {
+        Ok(obj) => obj,
+        Err(e) => {
+            if inflated_exceeded.get() {
+                return Err(unparseable(format!(
+                    "deflated dataset exceeds maximum expanded size of {max_inflated_bytes} bytes"
+                )));
+            }
+            return Err(e);
+        }
+    };
     let mut stats = walker.stats;
     stats.bytes_read = source.bytes_read.get();
     Ok((header_from(&obj, source.transfer_syntax)?, stats))
@@ -147,20 +177,29 @@ pub(crate) fn read_header_with_stats(
 pub(crate) struct DataSetSource {
     pub decoder: DynStatefulDecoder<Box<dyn Read>>,
     pub transfer_syntax: String,
-    /// False when the data set is read through a codec, so decoder
-    /// positions are not file offsets. No such codec is enabled (deflated
-    /// data sets are rejected as unsupported), so this is true in practice.
+    /// False when the data set is read through a dataset-level codec (such as
+    /// Deflated Explicit VR Little Endian, `1.2.840.10008.1.2.1.99`), so
+    /// decoder positions are inflated-stream offsets rather than raw file
+    /// offsets.
     pub offsets_valid: bool,
     /// File size, when the file system reports it.
     pub file_len: Option<u64>,
     /// Bytes pulled from the file so far (including read-ahead buffering).
     pub bytes_read: std::rc::Rc<std::cell::Cell<u64>>,
+    /// Set to `true` if a deflated dataset exceeded its inflated size cap.
+    pub inflated_exceeded: std::rc::Rc<std::cell::Cell<bool>>,
 }
 
 /// Open `path`, read its preamble and file meta group, and set up a decoder
 /// whose `position()` is a file offset (unless a data set codec is in use,
 /// see [`DataSetSource::offsets_valid`]).
-pub(crate) fn open_data_set(path: &Path) -> Result<DataSetSource, HeaderError> {
+///
+/// Deflated datasets (`1.2.840.10008.1.2.1.99`) are inflated with a hard cap
+/// of `max_inflated_bytes` expanded bytes to prevent zip-bomb OOM.
+pub(crate) fn open_data_set_with_limit(
+    path: &Path,
+    max_inflated_bytes: u64,
+) -> Result<DataSetSource, HeaderError> {
     let file = File::open(path).map_err(unparseable)?;
     let file_len = file.metadata().ok().map(|m| m.len());
     let counter = CountingReader {
@@ -184,8 +223,20 @@ pub(crate) fn open_data_set(path: &Path) -> Result<DataSetSource, HeaderError> {
     let ts = TransferSyntaxRegistry
         .get(&transfer_syntax)
         .ok_or_else(|| unparseable(format!("unknown transfer syntax {transfer_syntax}")))?;
+    let inflated_exceeded = std::rc::Rc::new(std::cell::Cell::new(false));
     let (reader, offsets_valid): (Box<dyn Read>, bool) = match ts.codec() {
-        Codec::Dataset(Some(adapter)) => (adapter.adapt_reader(Box::new(src)), false),
+        Codec::Dataset(Some(adapter)) => {
+            let adapted = adapter.adapt_reader(Box::new(src));
+            (
+                Box::new(BoundedReader {
+                    inner: adapted,
+                    read: 0,
+                    limit: max_inflated_bytes,
+                    exceeded: std::rc::Rc::clone(&inflated_exceeded),
+                }),
+                false,
+            )
+        }
         Codec::Dataset(None) => {
             return Err(unparseable(format!(
                 "unsupported transfer syntax {transfer_syntax}"
@@ -193,14 +244,15 @@ pub(crate) fn open_data_set(path: &Path) -> Result<DataSetSource, HeaderError> {
         }
         Codec::None | Codec::EncapsulatedPixelData(..) => (Box::new(src), true),
     };
-    let decoder =
-        DynStatefulDecoder::new_with_ts(reader, ts, dataset_start).map_err(unparseable)?;
+    let start_pos = if offsets_valid { dataset_start } else { 0 };
+    let decoder = DynStatefulDecoder::new_with_ts(reader, ts, start_pos).map_err(unparseable)?;
     Ok(DataSetSource {
         decoder,
         transfer_syntax,
         offsets_valid,
         file_len,
         bytes_read,
+        inflated_exceeded,
     })
 }
 
@@ -256,6 +308,38 @@ impl<R: Read> Read for CountingReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let n = self.inner.read(buf)?;
         self.count.set(self.count.get() + n as u64);
+        Ok(n)
+    }
+}
+
+/// Guards inflated dataset reads against zip-bomb expansion by failing once
+/// more than `limit` expanded bytes have been produced.
+struct BoundedReader<R> {
+    inner: R,
+    read: u64,
+    limit: u64,
+    exceeded: std::rc::Rc<std::cell::Cell<bool>>,
+}
+
+impl<R: Read> Read for BoundedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let remaining = self.limit.saturating_sub(self.read);
+        let max_read = remaining.saturating_add(1).min(buf.len() as u64) as usize;
+        let n = self.inner.read(&mut buf[..max_read])?;
+        self.read = self.read.saturating_add(n as u64);
+        if self.read > self.limit {
+            self.exceeded.set(true);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "deflated dataset exceeds maximum expanded size of {} bytes",
+                    self.limit
+                ),
+            ));
+        }
         Ok(n)
     }
 }

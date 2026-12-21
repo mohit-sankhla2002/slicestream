@@ -8,6 +8,10 @@ use flate2::write::ZlibEncoder;
 use slicestream_core::FrameInfo;
 
 use crate::CodecError;
+use crate::color::{
+    PaletteLut, palette_to_rgb8, rgb_planar_to_interleaved, ybr_full_422_to_rgb8, ybr_full_to_rgb8,
+    ybr_ict_to_rgb8, ybr_rct_to_rgb8,
+};
 use crate::encode::decode_htj2k_planes;
 use crate::jpeg::{DecodedJpegRaw, decode_jpeg_raw, encode_jpeg_8bit};
 use crate::jpegls::{JPEGLS_LOSSLESS, JPEGLS_NEAR_LOSSLESS, decode_jpegls};
@@ -42,13 +46,31 @@ pub struct ViewportSpec {
 }
 
 /// Rendering options for [`render_frame`].
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct RenderOptions {
     pub format: RenderedFormat,
     pub quality: u8,
     pub window: Option<WindowOverride>,
     pub viewport: Option<ViewportSpec>,
     pub preserve_aspect: bool,
+    /// Palette Color Lookup Table used when rendering `PALETTE COLOR` frames.
+    pub palette: Option<PaletteLut>,
+    /// DICOM Planar Configuration (`0` = color-by-pixel, `1` = color-by-plane).
+    pub planar_configuration: u16,
+}
+
+impl Default for RenderOptions {
+    fn default() -> Self {
+        Self {
+            format: RenderedFormat::Png,
+            quality: 90,
+            window: None,
+            viewport: None,
+            preserve_aspect: true,
+            palette: None,
+            planar_configuration: 0,
+        }
+    }
 }
 
 enum DecodedPixels {
@@ -141,25 +163,11 @@ fn effective_gray_info(info: &FrameInfo, transfer_syntax: &str) -> FrameInfo {
     out
 }
 
-fn ybr_full_to_rgb(bytes: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(bytes.len());
-    for px in bytes.as_chunks::<3>().0 {
-        let y = f64::from(px[0]);
-        let cb = f64::from(px[1]) - 128.0;
-        let cr = f64::from(px[2]) - 128.0;
-        let r = (y + 1.402 * cr).round().clamp(0.0, 255.0) as u8;
-        let g = (y - 0.344136 * cb - 0.714136 * cr)
-            .round()
-            .clamp(0.0, 255.0) as u8;
-        let b = (y + 1.772 * cb).round().clamp(0.0, 255.0) as u8;
-        out.push(r);
-        out.push(g);
-        out.push(b);
-    }
-    out
-}
-
-fn decode_native_pixels(frame_bytes: &[u8], info: &FrameInfo) -> Result<DecodedPixels, CodecError> {
+fn decode_native_pixels(
+    frame_bytes: &[u8],
+    info: &FrameInfo,
+    planar: bool,
+) -> Result<DecodedPixels, CodecError> {
     if info.rows == 0 || info.columns == 0 {
         return Err(CodecError::BadFrame("empty frame".into()));
     }
@@ -188,17 +196,26 @@ fn decode_native_pixels(frame_bytes: &[u8], info: &FrameInfo) -> Result<DecodedP
                     info.bits_allocated
                 )));
             }
-            let expected = pixel_count as usize * 3;
-            if frame_bytes.len() != expected {
-                return Err(CodecError::BadFrame(format!(
-                    "expected {expected} RGB bytes, got {}",
-                    frame_bytes.len()
-                )));
-            }
-            let pixels = if info.photometric_interpretation == "YBR_FULL" {
-                ybr_full_to_rgb(frame_bytes)
-            } else {
-                frame_bytes.to_vec()
+            let (w, h) = (width as usize, height as usize);
+            let pixels = match info.photometric_interpretation.trim() {
+                "YBR_FULL_422" => ybr_full_422_to_rgb8(frame_bytes, w, h)?,
+                "YBR_FULL" => ybr_full_to_rgb8(frame_bytes, w, h, planar)?,
+                "YBR_ICT" => ybr_ict_to_rgb8(frame_bytes, w, h, planar)?,
+                "YBR_RCT" => ybr_rct_to_rgb8(frame_bytes, w, h, planar)?,
+                _ => {
+                    if planar {
+                        rgb_planar_to_interleaved(frame_bytes, pixel_count as usize, 1)?
+                    } else {
+                        let expected = pixel_count as usize * 3;
+                        if frame_bytes.len() != expected {
+                            return Err(CodecError::BadFrame(format!(
+                                "expected {expected} RGB bytes, got {}",
+                                frame_bytes.len()
+                            )));
+                        }
+                        frame_bytes.to_vec()
+                    }
+                }
             };
             Ok(DecodedPixels::Rgb {
                 width,
@@ -212,15 +229,19 @@ fn decode_native_pixels(frame_bytes: &[u8], info: &FrameInfo) -> Result<DecodedP
     }
 }
 
-fn decode_frame_pixels(frame_bytes: &[u8], info: &FrameInfo) -> Result<DecodedPixels, CodecError> {
+fn decode_frame_pixels(
+    frame_bytes: &[u8],
+    info: &FrameInfo,
+    planar: bool,
+) -> Result<DecodedPixels, CodecError> {
     match info.transfer_syntax.as_str() {
         "1.2.840.10008.1.2" | "1.2.840.10008.1.2.1" | "1.2.840.10008.1.2.2" => {
-            decode_native_pixels(frame_bytes, info)
+            decode_native_pixels(frame_bytes, info, planar)
         }
         RLE_LOSSLESS => {
             let native_le = decode_rle(frame_bytes, info)?;
             let le_info = effective_gray_info(info, "1.2.840.10008.1.2.1");
-            decode_native_pixels(&native_le, &le_info)
+            decode_native_pixels(&native_le, &le_info, planar)
         }
         JPEGLS_LOSSLESS | JPEGLS_NEAR_LOSSLESS => {
             let decoded = decode_jpegls(frame_bytes)?;
@@ -231,7 +252,7 @@ fn decode_frame_pixels(frame_bytes: &[u8], info: &FrameInfo) -> Result<DecodedPi
             le_info.samples_per_pixel = decoded.samples_per_pixel;
             le_info.bits_allocated = if decoded.precision > 8 { 16 } else { 8 };
             le_info.bits_stored = u16::from(decoded.precision);
-            decode_native_pixels(&decoded.pixels, &le_info)
+            decode_native_pixels(&decoded.pixels, &le_info, planar)
         }
         "1.2.840.10008.1.2.4.50"
         | "1.2.840.10008.1.2.4.51"
@@ -477,15 +498,26 @@ pub fn render_frame(
     info: &FrameInfo,
     opts: &RenderOptions,
 ) -> Result<Vec<u8>, CodecError> {
-    let decoded = decode_frame_pixels(frame_bytes, info)?;
+    let planar = opts.planar_configuration == 1;
+    let decoded = decode_frame_pixels(frame_bytes, info, planar)?;
     let (src_w, src_h, is_rgb, pixels_8bit) = match decoded {
         DecodedPixels::Gray {
             width,
             height,
             samples,
         } => {
-            let windowed = apply_grayscale_lut(&samples, info, opts.window);
-            (width, height, false, windowed)
+            if info.photometric_interpretation.trim() == "PALETTE COLOR" {
+                let lut = opts.palette.as_ref().ok_or_else(|| {
+                    CodecError::BadFrame(
+                        "PALETTE COLOR frame requires RenderOptions::palette".into(),
+                    )
+                })?;
+                let rgb = palette_to_rgb8(&samples, lut);
+                (width, height, true, rgb)
+            } else {
+                let windowed = apply_grayscale_lut(&samples, info, opts.window);
+                (width, height, false, windowed)
+            }
         }
         DecodedPixels::Rgb {
             width,
@@ -630,6 +662,7 @@ mod tests {
             }),
             viewport: None,
             preserve_aspect: true,
+            ..RenderOptions::default()
         };
         let (_, _, _, p2) = decode_test_png(&render_frame(&raw, &info, &opts).unwrap());
         assert_eq!(p2, vec![0, 128, 255]);
@@ -663,6 +696,7 @@ mod tests {
                 crop: None,
             }),
             preserve_aspect: true,
+            ..RenderOptions::default()
         };
         let (w, h, _, _) = decode_test_png(&render_frame(&pixels, &info, &opts_aspect).unwrap());
         assert_eq!((w, h), (16, 8));
@@ -681,6 +715,7 @@ mod tests {
                 crop: Some((0.0, 0.0, -8.0, 4.0)),
             }),
             preserve_aspect: false,
+            ..RenderOptions::default()
         };
         let (_, _, _, flipped) =
             decode_test_png(&render_frame(&pixels, &info, &opts_flip).unwrap());
@@ -700,6 +735,7 @@ mod tests {
             window: None,
             viewport: None,
             preserve_aspect: true,
+            ..RenderOptions::default()
         };
         let rendered_jpg = render_frame(&rle, &rle_info, &jpeg_opts).unwrap();
         let dec_jpg = decode_jpeg(&rendered_jpg).unwrap();
@@ -715,7 +751,7 @@ mod tests {
             &jpg_info,
             &RenderOptions {
                 format: RenderedFormat::Png,
-                ..jpeg_opts
+                ..jpeg_opts.clone()
             },
         )
         .unwrap();
@@ -735,7 +771,7 @@ mod tests {
                     center: 127.5,
                     width: 255.0,
                 }),
-                ..jpeg_opts
+                ..jpeg_opts.clone()
             },
         )
         .unwrap();
@@ -762,5 +798,199 @@ mod tests {
         let (jw, jh, _, jpix) = decode_test_png(&jpls_png);
         assert_eq!((jw, jh), (16, 16));
         assert_eq!(jpix, pixels);
+    }
+
+    fn color_info(rows: u16, cols: u16, photometric: &str) -> FrameInfo {
+        FrameInfo {
+            rows,
+            columns: cols,
+            bits_allocated: 8,
+            bits_stored: 8,
+            samples_per_pixel: 3,
+            pixel_representation: 0,
+            photometric_interpretation: photometric.into(),
+            transfer_syntax: "1.2.840.10008.1.2.1".into(),
+            rescale_slope: 1.0,
+            rescale_intercept: 0.0,
+            window_center: None,
+            window_width: None,
+        }
+    }
+
+    fn assert_valid_png_and_jpeg(
+        frame: &[u8],
+        info: &FrameInfo,
+        base_opts: &RenderOptions,
+        expected_rgb: &[u8],
+        tolerance: u8,
+    ) {
+        let png = render_frame(
+            frame,
+            info,
+            &RenderOptions {
+                format: RenderedFormat::Png,
+                ..base_opts.clone()
+            },
+        )
+        .unwrap();
+        let (pw, ph, ct, dec_png) = decode_test_png(&png);
+        assert_eq!(
+            (pw, ph, ct),
+            (u32::from(info.columns), u32::from(info.rows), 2)
+        );
+        assert_eq!(dec_png.len(), expected_rgb.len());
+        for (a, b) in dec_png.iter().zip(expected_rgb.iter()) {
+            assert!(
+                a.abs_diff(*b) <= tolerance,
+                "PNG pixel mismatch for {}: got {a}, expected {b}",
+                info.photometric_interpretation
+            );
+        }
+
+        let jpg = render_frame(
+            frame,
+            info,
+            &RenderOptions {
+                format: RenderedFormat::Jpeg,
+                quality: 95,
+                ..base_opts.clone()
+            },
+        )
+        .unwrap();
+        let dec_jpg = decode_jpeg(&jpg).unwrap();
+        assert_eq!(
+            (dec_jpg.width, dec_jpg.height, dec_jpg.samples_per_pixel),
+            (info.columns, info.rows, 3)
+        );
+    }
+
+    #[test]
+    fn render_palette_color_png_jpeg_viewport_and_missing_lut_error() {
+        let mut info = gray_info(2, 2, 8, "1.2.840.10008.1.2.1");
+        info.photometric_interpretation = "PALETTE COLOR".into();
+        let indices = vec![0u8, 1, 2, 3];
+
+        // Missing palette must return BadFrame
+        assert!(matches!(
+            render_frame(&indices, &info, &RenderOptions::default()),
+            Err(CodecError::BadFrame(_))
+        ));
+
+        let desc = crate::color::PaletteLutDescriptor {
+            entries: 4,
+            first_mapped: 0,
+            bits: 8,
+        };
+        let lut = PaletteLut {
+            red: (desc, vec![255, 0, 0, 128]),
+            green: (desc, vec![0, 255, 0, 128]),
+            blue: (desc, vec![0, 0, 255, 128]),
+        };
+        let expected_rgb = vec![255, 0, 0, 0, 255, 0, 0, 0, 255, 128, 128, 128];
+        let opts = RenderOptions {
+            palette: Some(lut),
+            ..RenderOptions::default()
+        };
+        assert_valid_png_and_jpeg(&indices, &info, &opts, &expected_rgb, 0);
+
+        // Viewport scaling on PALETTE COLOR
+        let scaled_png = render_frame(
+            &indices,
+            &info,
+            &RenderOptions {
+                viewport: Some(ViewportSpec {
+                    vw: 4,
+                    vh: 4,
+                    crop: None,
+                }),
+                ..opts
+            },
+        )
+        .unwrap();
+        let (sw, sh, ct, _) = decode_test_png(&scaled_png);
+        assert_eq!((sw, sh, ct), (4, 4, 2));
+    }
+
+    #[test]
+    fn render_ybr_full_ybr_422_ybr_ict_ybr_rct_and_planar_rgb() {
+        let rgb = vec![
+            255, 0, 0, // red
+            0, 255, 0, // green
+            0, 0, 255, // blue
+            120, 180, 60, // arbitrary
+        ];
+        let ybr = crate::color::rgb8_to_ybr_full(&rgb);
+
+        // YBR_FULL interleaved
+        let ybr_info = color_info(2, 2, "YBR_FULL");
+        assert_valid_png_and_jpeg(&ybr, &ybr_info, &RenderOptions::default(), &rgb, 1);
+
+        // YBR_FULL planar
+        let ybr_planar = vec![
+            ybr[0], ybr[3], ybr[6], ybr[9], // Y
+            ybr[1], ybr[4], ybr[7], ybr[10], // Cb
+            ybr[2], ybr[5], ybr[8], ybr[11], // Cr
+        ];
+        assert_valid_png_and_jpeg(
+            &ybr_planar,
+            &ybr_info,
+            &RenderOptions {
+                planar_configuration: 1,
+                ..RenderOptions::default()
+            },
+            &rgb,
+            1,
+        );
+
+        // YBR_FULL_422 (2x2 neutral gray pairs)
+        let ybr422_info = color_info(2, 2, "YBR_FULL_422");
+        let ybr422 = vec![40, 80, 128, 128, 160, 220, 128, 128];
+        let expected_422 = vec![40, 40, 40, 80, 80, 80, 160, 160, 160, 220, 220, 220];
+        assert_valid_png_and_jpeg(
+            &ybr422,
+            &ybr422_info,
+            &RenderOptions::default(),
+            &expected_422,
+            0,
+        );
+
+        // YBR_ICT interleaved
+        let ict_info = color_info(2, 2, "YBR_ICT");
+        assert_valid_png_and_jpeg(&ybr, &ict_info, &RenderOptions::default(), &rgb, 1);
+
+        // YBR_RCT interleaved
+        let rct_info = color_info(1, 2, "YBR_RCT");
+        let rct = vec![105, 108, 168, 92, 168, 98];
+        let expected_rct = vec![140, 100, 80, 60, 90, 130];
+        assert_valid_png_and_jpeg(&rct, &rct_info, &RenderOptions::default(), &expected_rct, 0);
+
+        // RGB planar (planar_configuration == 1) + viewport scaling
+        let rgb_info = color_info(2, 2, "RGB");
+        let rgb_planar = vec![
+            255, 0, 0, 120, // R
+            0, 255, 0, 180, // G
+            0, 0, 255, 60, // B
+        ];
+        let planar_opts = RenderOptions {
+            planar_configuration: 1,
+            ..RenderOptions::default()
+        };
+        assert_valid_png_and_jpeg(&rgb_planar, &rgb_info, &planar_opts, &rgb, 0);
+
+        let scaled = render_frame(
+            &rgb_planar,
+            &rgb_info,
+            &RenderOptions {
+                viewport: Some(ViewportSpec {
+                    vw: 6,
+                    vh: 6,
+                    crop: None,
+                }),
+                ..planar_opts
+            },
+        )
+        .unwrap();
+        let (sw, sh, ct, _) = decode_test_png(&scaled);
+        assert_eq!((sw, sh, ct), (6, 6, 2));
     }
 }

@@ -27,6 +27,7 @@ pub mod archive_jobs;
 pub mod audit;
 pub mod auth;
 pub mod catalog;
+pub mod compression;
 pub mod config;
 pub mod dicomweb;
 pub mod frame_cache;

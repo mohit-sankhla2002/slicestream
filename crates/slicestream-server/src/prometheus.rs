@@ -262,6 +262,9 @@ pub async fn render(state: &AppState) -> String {
     if let Some(a) = audit_snapshot(&state.prod) {
         render_audit(&mut e, &a);
     }
+    if let Some(comp) = compression_snapshot(&state.prod) {
+        render_compression(&mut e, &comp);
+    }
 
     render_webhooks(&mut e, &state.prod.prometheus.webhooks);
 
@@ -566,6 +569,55 @@ fn render_audit(e: &mut Exposition, a: &AuditSnapshot) {
         "Audit events dropped (queue full or sink error).",
         MetricType::Counter,
         a.dropped,
+    );
+}
+
+/// Verified compression policy numbers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CompressionSnapshot {
+    pub frames_compressed: u64,
+    pub frames_failed: u64,
+    pub raw_bytes: u64,
+    pub compressed_bytes: u64,
+}
+
+/// Compression policy stats, `None` while `[compression]` is disabled.
+fn compression_snapshot(prod: &ProdState) -> Option<CompressionSnapshot> {
+    prod.compression.is_enabled().then(|| {
+        let s = prod.compression.stats();
+        CompressionSnapshot {
+            frames_compressed: s.frames_compressed,
+            frames_failed: s.frames_failed,
+            raw_bytes: s.raw_bytes,
+            compressed_bytes: s.compressed_bytes,
+        }
+    })
+}
+
+fn render_compression(e: &mut Exposition, c: &CompressionSnapshot) {
+    e.single(
+        "slicestream_compression_frames_total",
+        "Frames compressed and verified by the compression policy.",
+        MetricType::Counter,
+        c.frames_compressed,
+    );
+    e.single(
+        "slicestream_compression_errors_total",
+        "Frame compression or verification failures.",
+        MetricType::Counter,
+        c.frames_failed,
+    );
+    e.single(
+        "slicestream_compression_raw_bytes_total",
+        "Uncompressed input bytes processed by the compression policy.",
+        MetricType::Counter,
+        c.raw_bytes,
+    );
+    e.single(
+        "slicestream_compression_compressed_bytes_total",
+        "Compressed output bytes produced by the compression policy.",
+        MetricType::Counter,
+        c.compressed_bytes,
     );
 }
 

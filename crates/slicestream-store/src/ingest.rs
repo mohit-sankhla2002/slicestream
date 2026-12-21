@@ -27,8 +27,9 @@ use tracing::{error, warn};
 
 use crate::{
     BlobHash, BlobKind, BlobStore, DuplicatePolicy, HeaderError, Index, InstanceHeader,
-    InstanceRecord, InstanceScan, NiftiMeta, SpoolError, SpooledBlob, StorageBackend,
+    InstanceRecord, InstanceScan, NiftiMeta, ScanLimits, SpoolError, SpooledBlob, StorageBackend,
     StorageConfig, StudyStableEvent, TempBlob, TieredCache, UpsertOutcome, scan_instance,
+    scan_instance_with,
 };
 
 /// Capacity of the [`StoredEvent`] broadcast channel.
@@ -889,8 +890,12 @@ impl Ingestor {
         source: IngestSource,
         expect: Expectations,
     ) -> Result<Stored, IngestFailure> {
+        let limits = ScanLimits {
+            max_inflated_bytes: self.cfg.max_instance_bytes,
+            ..ScanLimits::default()
+        };
         let (spooled, scan) = blocking(move || {
-            let scan = scan_instance(spooled.path());
+            let scan = scan_instance_with(spooled.path(), &limits);
             (spooled, scan)
         })
         .await?;

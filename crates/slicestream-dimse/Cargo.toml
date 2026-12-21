@@ -14,7 +14,7 @@ bytes = "1"
 dicom-core = "0.10.1"
 dicom-dictionary-std = { version = "0.10.1", features = ["sop-class"] }
 dicom-object = "0.10.1"
-dicom-transfer-syntax-registry = "0.10.1"
+dicom-transfer-syntax-registry = { version = "0.10.1", features = ["deflate"] }
 dicom-ul = { version = "0.10.1", features = ["async"] }
 futures-util = "0.3"
 serde = { version = "1.0.229", features = ["derive"] }

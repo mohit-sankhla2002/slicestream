@@ -10,7 +10,9 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::Response;
 use futures_util::{Stream, stream};
 use slicestream_codec::{
-    CodecError, RenderOptions, RenderedFormat, ViewportSpec, WindowOverride, render_frame,
+    CodecError, DEFLATED_EXPLICIT_VR_LE, EXPLICIT_VR_LE, J2K_LOSSLESS, J2K_LOSSY,
+    JPEG_LOSSLESS_P14, JPEG_LOSSLESS_SV1, RenderOptions, RenderedFormat, ViewportSpec,
+    WindowOverride, render_frame, transcode_frame,
 };
 use slicestream_dicomweb::{
     Multipart, RenderQuery, RenderedFormat as WebRenderedFormat, negotiate_rendered,
@@ -343,6 +345,7 @@ async fn respond_frames(
         window,
         viewport,
         preserve_aspect: true,
+        ..RenderOptions::default()
     };
 
     let stored = match frame_source(data) {
@@ -366,7 +369,7 @@ async fn respond_frames(
     };
 
     // Render the first frame before sending headers so failures map to HTTP status codes.
-    let first = match render_one(&reader, first_number, opts).await {
+    let first = match render_one(&reader, first_number, opts.clone()).await {
         Ok(bytes) => bytes,
         Err(RenderError::Read(e)) => return read_error(&reader, e),
         Err(RenderError::Codec(e)) => return codec_error(e),
@@ -422,7 +425,21 @@ async fn render_one(
 ) -> Result<Bytes, RenderError> {
     let raw = reader.read(number).await.map_err(RenderError::Read)?;
     let info_cloned = reader.info.clone();
-    let rendered = tokio::task::spawn_blocking(move || render_frame(&raw, &info_cloned, &opts))
+    let rendered =
+        tokio::task::spawn_blocking(move || match info_cloned.transfer_syntax.as_str() {
+            J2K_LOSSLESS | J2K_LOSSY | JPEG_LOSSLESS_P14 | JPEG_LOSSLESS_SV1 => {
+                let decoded = transcode_frame(&raw, &info_cloned, EXPLICIT_VR_LE, 90)?;
+                let mut le_info = info_cloned;
+                le_info.transfer_syntax = EXPLICIT_VR_LE.to_string();
+                render_frame(&decoded, &le_info, &opts)
+            }
+            DEFLATED_EXPLICIT_VR_LE => {
+                let mut le_info = info_cloned;
+                le_info.transfer_syntax = EXPLICIT_VR_LE.to_string();
+                render_frame(&raw, &le_info, &opts)
+            }
+            _ => render_frame(&raw, &info_cloned, &opts),
+        })
         .await
         .map_err(|e| RenderError::Read(ReadError::Frame(join_failed(e))))?
         .map_err(RenderError::Codec)?;
@@ -475,7 +492,7 @@ fn part_stream(parts: RenderedParts) -> impl Stream<Item = std::io::Result<Bytes
             let Some(number) = p.numbers.next() else {
                 return Some((Ok(p.multipart.close()), None));
             };
-            match render_one(&p.reader, number, p.opts).await {
+            match render_one(&p.reader, number, p.opts.clone()).await {
                 Ok(f) => f,
                 Err(e) => {
                     tracing::error!(

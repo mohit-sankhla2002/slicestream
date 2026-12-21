@@ -153,3 +153,20 @@ enabled = false
 # syslog_addr = "127.0.0.1:514"    # host:port for syslog_udp / syslog_tcp
 # queue_capacity = 4096            # queued events before new ones are dropped (at least 1)
 # source_id = "SLICESTREAM"        # AuditSourceID and syslog APP-NAME
+
+# Verified frame compression policy with round-trip integrity and PSNR guardrails.
+# Profiles: htj2k_lossless, jpegls_lossless, j2k_lossless, jpeg_lossless_sv1,
+# rle_lossless, jpegls_near_lossless, htj2k_lossy, j2k_lossy.
+# [compression]
+# enabled = false
+# default_profile = "htj2k_lossless"
+# near_lossless_near = 2           # max per-sample error for jpegls_near_lossless (>= 1)
+# lossy_min_psnr_db = 45.0         # minimum acceptable PSNR in dB for lossy profiles (> 0)
+# lossy_initial_qstep = 0.02       # initial quantization step (> 0)
+# lossy_min_qstep = 0.001          # minimum quantization step floor (> 0)
+# lossy_max_attempts = 5           # adaptive retry attempts before fallback/error
+# lossy_fallback_to_lossless = true
+#
+# [compression.modality_profiles]
+# CT = "jpegls_lossless"
+# US = "j2k_lossy"

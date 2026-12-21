@@ -43,6 +43,8 @@ pub struct ProdState {
     pub frame_cache: crate::frame_cache::FrameCache,
     /// Prometheus registry and `/metrics` switch (`[metrics]`).
     pub prometheus: crate::prometheus::Prometheus,
+    /// Verified frame compression policy and telemetry (`[compression]`).
+    pub compression: crate::compression::CompressionPolicy,
 }
 
 impl ProdState {
@@ -57,6 +59,7 @@ impl ProdState {
             audit: crate::audit::AuditLog::new(&config.audit, &config.storage.root),
             frame_cache: crate::frame_cache::FrameCache::new(&config.frame_cache),
             prometheus: crate::prometheus::Prometheus::from_config(&config.metrics),
+            compression: crate::compression::CompressionPolicy::new(&config.compression),
         })
     }
 }

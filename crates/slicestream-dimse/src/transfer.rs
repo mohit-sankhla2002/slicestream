@@ -303,7 +303,10 @@ pub fn failed_sop_dataset(failed_uids: &[String]) -> InMemDicomObject {
 fn is_uncompressed_ts(ts: &str) -> bool {
     matches!(
         ts,
-        uids::IMPLICIT_VR_LITTLE_ENDIAN | uids::EXPLICIT_VR_LITTLE_ENDIAN | "1.2.840.10008.1.2.2"
+        uids::IMPLICIT_VR_LITTLE_ENDIAN
+            | uids::EXPLICIT_VR_LITTLE_ENDIAN
+            | uids::DEFLATED_EXPLICIT_VR_LITTLE_ENDIAN
+            | "1.2.840.10008.1.2.2"
     )
 }
 

@@ -265,17 +265,144 @@ fn scan_big_endian_offsets() {
 }
 
 #[test]
-fn scan_rejects_deflated_like_read_header() {
+fn scan_accepts_deflated_dataset() {
     let dir = tempfile::tempdir().unwrap();
     let p = support::deflated(dir.path());
-    // Rejected as before M1: the data set encoding is not supported.
-    let want = read_header(&p).unwrap_err();
+    let header = read_header(&p).unwrap();
     assert_eq!(
-        want.to_string(),
-        "unparseable DICOM: unsupported transfer syntax 1.2.840.10008.1.2.1.99"
+        header.transfer_syntax,
+        uids::DEFLATED_EXPLICIT_VR_LITTLE_ENDIAN
     );
-    let got = scan_instance(&p).unwrap_err();
-    assert_eq!(format!("{got:?}"), format!("{want:?}"));
+    assert_eq!(header.number_of_frames, 2);
+    let info = header.frame_info.clone().expect("frame info");
+    assert_eq!((info.rows, info.columns, info.bits_allocated), (4, 4, 16));
+
+    let scan = scan_instance(&p).unwrap();
+    assert_eq!(shared(scan.header.clone()), header);
+    assert_eq!(scan.data.problem, None);
+    assert!(!scan.data.offsets_valid);
+    assert_eq!(scan.data.frames, None);
+    assert!(scan.data.bulk.is_empty());
+
+    let v = metadata(&scan);
+    assert_eq!(v["00280010"], json!({"vr":"US","Value":[4]}));
+    assert_eq!(v["00280011"], json!({"vr":"US","Value":[4]}));
+    assert_eq!(
+        v["00100010"],
+        json!({"vr":"PN","Value":[{"Alphabetic":"SCAN^TEST"}]})
+    );
+    assert_eq!(v["7FE00010"]["BulkDataURI"], "bulk/7FE00010");
+
+    // Frames read back bit-for-bit via the inflated dataset path.
+    let expected = pixel_bytes(2 * 4 * 4 * 2);
+    let frame_len = 4 * 4 * 2;
+    for k in 0..2u32 {
+        let got = read_frame_bytes(&p, k, &info).unwrap();
+        let start = k as usize * frame_len;
+        assert_eq!(&got[..], &expected[start..start + frame_len], "frame {k}");
+    }
+}
+
+#[test]
+fn scan_rejects_deflated_zip_bomb() {
+    use flate2::Compression;
+    use flate2::write::DeflateEncoder;
+    use std::io::Write as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    // Build a small compressed file whose inflated dataset exceeds a tight limit.
+    let mut ds = Vec::new();
+    ds.extend(ui(
+        tags::SOP_CLASS_UID,
+        uids::SECONDARY_CAPTURE_IMAGE_STORAGE,
+    ));
+    ds.extend(ui(tags::SOP_INSTANCE_UID, support::SOP_UID));
+    ds.extend(ele(Tag(0x0009, 0x0010), b"LO", b"SLICESTREAM TEST"));
+    ds.extend(ele_long(
+        Tag(0x0009, 0x1001),
+        b"OB",
+        1024 * 1024,
+        &vec![0u8; 1024 * 1024],
+    ));
+    ds.extend(ui(tags::STUDY_INSTANCE_UID, support::STUDY_UID));
+    ds.extend(ui(tags::SERIES_INSTANCE_UID, support::SERIES_UID));
+
+    let meta = dicom_object::FileMetaTableBuilder::new()
+        .transfer_syntax(uids::DEFLATED_EXPLICIT_VR_LITTLE_ENDIAN)
+        .media_storage_sop_class_uid(uids::SECONDARY_CAPTURE_IMAGE_STORAGE)
+        .media_storage_sop_instance_uid(support::SOP_UID)
+        .build()
+        .unwrap();
+    let mut file_bytes = vec![0u8; 128];
+    file_bytes.extend_from_slice(b"DICM");
+    meta.write(&mut file_bytes).unwrap();
+    let mut enc = DeflateEncoder::new(Vec::new(), Compression::best());
+    enc.write_all(&ds).unwrap();
+    let compressed = enc.finish().unwrap();
+    assert!(
+        compressed.len() < 4096,
+        "1 MiB zeros should compress tightly"
+    );
+    file_bytes.extend_from_slice(&compressed);
+
+    let p = dir.path().join("bomb.dcm");
+    std::fs::write(&p, &file_bytes).unwrap();
+
+    let err = scan_instance_with(
+        &p,
+        &ScanLimits {
+            max_inflated_bytes: 64 * 1024,
+            ..ScanLimits::default()
+        },
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("exceeds maximum expanded size"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn scan_dcmtk_deflated_frames_bit_exact() {
+    let dcmconv = Path::new("/usr/bin/dcmconv");
+    if !dcmconv.exists() {
+        eprintln!("skipping: /usr/bin/dcmconv not installed");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let src = support::native(&dir.path().join("src"), 3, 16, 16, 16);
+    let dst = dir.path().join("dcmtk_deflated.dcm");
+    let status = std::process::Command::new(dcmconv)
+        .args([
+            "--write-xfer-deflated",
+            src.to_str().unwrap(),
+            dst.to_str().unwrap(),
+        ])
+        .status()
+        .expect("run dcmconv");
+    assert!(status.success(), "dcmconv failed: {status}");
+
+    let orig_scan = scan_instance(&src).unwrap();
+    let defl_scan = scan_instance(&dst).unwrap();
+    assert_eq!(
+        defl_scan.header.transfer_syntax,
+        uids::DEFLATED_EXPLICIT_VR_LITTLE_ENDIAN
+    );
+    assert_eq!(defl_scan.data.problem, None);
+    assert!(!defl_scan.data.offsets_valid);
+    assert_eq!(defl_scan.header.number_of_frames, 3);
+
+    let orig_info = orig_scan.header.frame_info.unwrap();
+    let defl_info = defl_scan.header.frame_info.unwrap();
+    assert_eq!(
+        (defl_info.rows, defl_info.columns, defl_info.bits_allocated),
+        (orig_info.rows, orig_info.columns, orig_info.bits_allocated)
+    );
+    for k in 0..3u32 {
+        let want = read_frame_bytes(&src, k, &orig_info).unwrap();
+        let got = read_frame_bytes(&dst, k, &defl_info).unwrap();
+        assert_eq!(got, want, "DCMTK deflated frame {k} mismatch");
+    }
 }
 
 #[test]

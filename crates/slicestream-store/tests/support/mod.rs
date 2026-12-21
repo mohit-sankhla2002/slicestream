@@ -164,9 +164,8 @@ pub fn big_endian_pixels() -> Vec<u16> {
     (0..12u16).map(|i| 0x0102 + i * 0x0101).collect()
 }
 
-/// Two 4x4 16-bit frames, Deflated Explicit VR Little Endian. Written by
-/// hand (the store does not read or write deflated data sets): the Explicit
-/// VR Little Endian data set as raw DEFLATE stored blocks.
+/// Two 4x4 16-bit frames, Deflated Explicit VR Little Endian. Written as an
+/// Explicit VR Little Endian data set wrapped in raw DEFLATE stored blocks.
 pub fn deflated(dir: &Path) -> PathBuf {
     let mut obj = base(2, 4, 4, 16);
     obj.put(DataElement::new(

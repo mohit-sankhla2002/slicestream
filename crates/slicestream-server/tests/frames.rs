@@ -29,7 +29,7 @@ const EXPLICIT_LE: &str = "1.2.840.10008.1.2.1";
 const EXPLICIT_BE: &str = "1.2.840.10008.1.2.2";
 const DEFLATED: &str = "1.2.840.10008.1.2.1.99";
 const JPEG: &str = "1.2.840.10008.1.2.4.50";
-const JPEG_2000: &str = "1.2.840.10008.1.2.4.90";
+const JPEG_XL: &str = "1.2.840.10008.1.2.4.110";
 const OCTET: &str = "multipart/related; type=\"application/octet-stream\"";
 const OCTET_ANY: &str = "multipart/related; type=\"application/octet-stream\"; transfer-syntax=*";
 
@@ -289,7 +289,7 @@ async fn encapsulated_frames_octet_406() {
         &image_sop(1),
         &jpeg_frames(),
         true,
-        JPEG_2000,
+        JPEG_XL,
     )])
     .await;
     for accept in [
@@ -364,10 +364,10 @@ async fn image_jpeg_accept() {
     assert_eq!(r.body, want[1]);
     for (list, accept) in [
         ("1,2", "image/jpeg"),
-        ("1", "multipart/related; type=\"image/jp2\""),
+        ("1", "multipart/related; type=\"image/jxl\""),
         (
             "1",
-            "multipart/related; type=\"image/jpeg\"; transfer-syntax=1.2.840.10008.1.2.4.70",
+            "multipart/related; type=\"image/jpeg\"; transfer-syntax=1.2.840.10008.1.2.4.51",
         ),
     ] {
         let r = get(&srv, &frames_path(&image_sop(1), list), accept).await;
@@ -528,16 +528,17 @@ fn deflated_part10(obj: InMemDicomObject) -> Vec<u8> {
     z.finish().unwrap()
 }
 
-/// Deflated data sets are rejected at ingest, as before M1: their data
-/// set encoding is not supported.
+/// Deflated Explicit VR Little Endian (`.99`) is accepted at ingest and its
+/// frames are served as native little-endian pixels.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn deflated_upload_rejected() {
+async fn deflated_upload_and_frame_read_succeeds() {
     let srv = TestServer::start(|_| {}).await;
+    let raw = pixel_bytes(2 * 4 * 4 * 2);
     let mut obj = with_private_ob(image(&image_sop(1), 2, 4, 4, 16));
     obj.put(DataElement::new(
         tags::PIXEL_DATA,
         VR::OW,
-        PrimitiveValue::from(pixel_bytes(2 * 4 * 4 * 2)),
+        PrimitiveValue::from(raw.clone()),
     ));
     let file = deflated_part10(obj);
     // The file really is deflated: its data set inflates to valid DICOM.
@@ -550,30 +551,122 @@ async fn deflated_upload_rejected() {
         &[],
     )
     .await;
-    assert_eq!(r.status, 409, "{}", r.text());
-    let failed = &r.json()["00081198"]["Value"];
-    assert_eq!(failed.as_array().map(Vec::len), Some(1), "{}", r.text());
-    assert_eq!(failed[0]["00081197"]["Value"][0], 0xC000);
+    assert_eq!(r.status, 200, "{}", r.text());
 
-    let r = http_request(
-        srv.addr(),
-        "POST",
-        "/api/instances",
-        &[("Content-Type", "application/dicom")],
-        &file,
-    )
-    .await;
-    assert_eq!(r.status, 400, "{}", r.text());
-    assert_eq!(r.json()["status"], 0xC000);
-    let error = r.json()["error"].as_str().unwrap_or_default().to_owned();
-    assert!(
-        error.contains("unsupported transfer syntax 1.2.840.10008.1.2.1.99"),
-        "{error}"
+    let frame_len = 4 * 4 * 2;
+    let r = get(&srv, &frames_path(&image_sop(1), "1"), OCTET).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(
+        parts(&r),
+        [(octet_type(EXPLICIT_LE), raw[..frame_len].to_vec())]
     );
 
-    let r = srv.get("/dicom-web/instances", &[]).await;
-    assert_eq!(r.status, 200);
-    assert_eq!(r.json(), serde_json::json!([]));
+    let r2 = get(&srv, &frames_path(&image_sop(1), "1,2"), OCTET).await;
+    assert_eq!(r2.status, 200, "{}", r2.text());
+    assert_eq!(
+        bodies(&r2),
+        [raw[..frame_len].to_vec(), raw[frame_len..].to_vec()]
+    );
+    srv.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frames_on_demand_transcode_j2k_and_jpeg_lossless() {
+    let srv = TestServer::start(|_| {}).await;
+    let (rows, cols) = (16u16, 16u16);
+    let mut frame1 = Vec::with_capacity(usize::from(rows) * usize::from(cols) * 2);
+    for y in 0..usize::from(rows) {
+        for x in 0..usize::from(cols) {
+            let v = ((x * 31 + y * 17) % 4096) as u16;
+            frame1.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    let expected_samples: Vec<i32> = frame1
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| i32::from(u16::from_le_bytes(*c)))
+        .collect();
+    let dcm = native_image(&image_sop(1), 1, rows, cols, 16, frame1.clone());
+    srv.stow(&[dcm]).await;
+    let path = frames_path(&image_sop(1), "1");
+
+    // 1. JPEG 2000 Part 1 Lossless (.90)
+    let r90 = get(
+        &srv,
+        &path,
+        "image/jp2; transfer-syntax=1.2.840.10008.1.2.4.90",
+    )
+    .await;
+    assert_eq!(r90.status, 200, "{}", r90.text());
+    assert_eq!(
+        r90.header("content-type"),
+        Some("image/jp2; transfer-syntax=1.2.840.10008.1.2.4.90")
+    );
+    let dec90 = slicestream_codec::decode_j2k(&r90.body).unwrap();
+    assert_eq!(
+        (dec90.width, dec90.height),
+        (u32::from(cols), u32::from(rows))
+    );
+    assert_eq!(dec90.samples, expected_samples);
+
+    // 2. JPEG 2000 Part 1 Irreversible (.91)
+    let r91 = get(
+        &srv,
+        &path,
+        "image/jp2; transfer-syntax=1.2.840.10008.1.2.4.91",
+    )
+    .await;
+    assert_eq!(r91.status, 200, "{}", r91.text());
+    assert_eq!(
+        r91.header("content-type"),
+        Some("image/jp2; transfer-syntax=1.2.840.10008.1.2.4.91")
+    );
+    let dec91 = slicestream_codec::decode_j2k(&r91.body).unwrap();
+    assert_eq!(
+        (dec91.width, dec91.height),
+        (u32::from(cols), u32::from(rows))
+    );
+    assert_eq!(dec91.samples.len(), expected_samples.len());
+
+    // 3. JPEG Lossless SV1 (.70)
+    let r70 = get(
+        &srv,
+        &path,
+        "image/jpeg; transfer-syntax=1.2.840.10008.1.2.4.70",
+    )
+    .await;
+    assert_eq!(r70.status, 200, "{}", r70.text());
+    assert_eq!(
+        r70.header("content-type"),
+        Some("image/jpeg; transfer-syntax=1.2.840.10008.1.2.4.70")
+    );
+    let dec70 = slicestream_codec::decode_jpeg_lossless(&r70.body).unwrap();
+    assert_eq!(
+        (dec70.width, dec70.height, dec70.samples_per_pixel),
+        (cols, rows, 1)
+    );
+    assert_eq!(dec70.pixels, frame1);
+
+    // 4. JPEG Lossless Process 14 (.57)
+    let r57 = get(
+        &srv,
+        &path,
+        "image/jpeg; transfer-syntax=1.2.840.10008.1.2.4.57",
+    )
+    .await;
+    assert_eq!(r57.status, 200, "{}", r57.text());
+    assert_eq!(
+        r57.header("content-type"),
+        Some("image/jpeg; transfer-syntax=1.2.840.10008.1.2.4.57")
+    );
+    let dec57 = slicestream_codec::decode_jpeg_lossless(&r57.body).unwrap();
+    assert_eq!(
+        (dec57.width, dec57.height, dec57.samples_per_pixel),
+        (cols, rows, 1)
+    );
+    assert_eq!(dec57.pixels, frame1);
+
     srv.stop().await;
 }
 

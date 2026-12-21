@@ -15,7 +15,7 @@ use slicestream_store::StorageConfig;
 
 /// The whole configuration file. Every section and key has a default, and
 /// unknown keys are rejected so typos do not silently fall back to defaults.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub storage: StorageConfig,
@@ -38,6 +38,9 @@ pub struct Config {
     /// `[audit]`: ATNA audit trail.
     #[serde(default)]
     pub audit: crate::audit::AuditConfig,
+    /// `[compression]`: verified frame compression policy and telemetry.
+    #[serde(default)]
+    pub compression: crate::compression::CompressionConfig,
 }
 
 impl Config {
@@ -66,6 +69,9 @@ impl Config {
             .validate(&self.http)
             .map_err(|m| anyhow::anyhow!("{m}"))?;
         self.audit.validate().map_err(|m| anyhow::anyhow!("{m}"))?;
+        self.compression
+            .validate()
+            .map_err(|m| anyhow::anyhow!("{m}"))?;
         if let Some(url) = &self.http.public_url
             && !has_http_host(url)
         {

@@ -11,16 +11,17 @@ use dicom_dictionary_std::{tags, uids};
 use dicom_object::InMemDicomObject;
 use flate2::read::ZlibDecoder;
 use slicestream_codec::{
-    EXPLICIT_VR_LE, HTJ2K_LOSSY, HTJ2K_RPCL, JPEG_BASELINE, JPEGLS_LOSSLESS, JPEGLS_NEAR_LOSSLESS,
-    RLE_LOSSLESS, decode_jpeg, decode_jpegls, decode_resolution, decode_rle, encode,
-    encode_jpeg_8bit, encode_jpegls, encode_rle,
+    EXPLICIT_VR_LE, HTJ2K_LOSSY, HTJ2K_RPCL, J2K_LOSSLESS, JPEG_BASELINE, JPEG_LOSSLESS_SV1,
+    JPEGLS_LOSSLESS, JPEGLS_NEAR_LOSSLESS, RLE_LOSSLESS, decode_jpeg, decode_jpegls,
+    decode_resolution, decode_rle, encode, encode_j2k_lossless, encode_jpeg_8bit,
+    encode_jpeg_lossless_sv1, encode_jpegls, encode_rle,
 };
 use slicestream_core::FrameInfo;
 use support::*;
 
 const EXPLICIT_LE: &str = EXPLICIT_VR_LE;
 const EXPLICIT_BE: &str = "1.2.840.10008.1.2.2";
-const JPEG_2000: &str = "1.2.840.10008.1.2.4.90";
+const JPEG_XL: &str = "1.2.840.10008.1.2.4.110";
 
 fn study_rendered_path(study: &str) -> String {
     format!("/dicom-web/studies/{study}/rendered")
@@ -376,13 +377,13 @@ async fn rendered_query_params_and_error_status_codes() {
         DataElement::new(tags::MODALITY, VR::CS, PrimitiveValue::from("SR")),
     ]);
 
-    // Also store an instance with unsupported transfer syntax (JPEG 2000).
+    // Also store an instance with unsupported transfer syntax (JPEG XL).
     let unsup_sop = image_sop(2);
     let unsup_dcm = encapsulated_image(
         &unsup_sop,
-        &[vec![vec![0xFF, 0xD8, 0x00, 0x00]]],
+        &[vec![vec![0xFF, 0x0A, 0x00, 0x00]]],
         true,
-        JPEG_2000,
+        JPEG_XL,
     );
 
     srv.stow(&[part10(obj, EXPLICIT_LE), part10(sr, EXPLICIT_LE), unsup_dcm])
@@ -898,6 +899,69 @@ async fn frames_on_demand_transcoding_rle_htj2k_jpeg_and_native() {
     // Unused helper sanity: verify constants match slicestream_codec.
     assert_eq!(HTJ2K_LOSSY, "1.2.840.10008.1.2.4.203");
     assert_eq!(JPEG_BASELINE, "1.2.840.10008.1.2.4.50");
+
+    srv.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rendered_from_j2k_part1_and_jpeg_lossless_sv1() {
+    let srv = TestServer::start(|_| {}).await;
+    let (rows, cols) = (16u16, 16u16);
+    let gray16_le = ramp_u16_le(rows, cols, 250);
+    let info16 = frame_info_gray(rows, cols, 16, EXPLICIT_VR_LE);
+
+    // 1. JPEG 2000 Part 1 Lossless (.90)
+    let sop_j2k = image_sop(1);
+    let j2k_bytes = encode_j2k_lossless(&info16, &gray16_le).unwrap();
+    let obj_j2k = build_gray_obj(&sop_j2k, 1, 1, rows, cols, 16);
+
+    // 2. JPEG Lossless SV1 (.70)
+    let sop_sv1 = image_sop(2);
+    let sv1_bytes = encode_jpeg_lossless_sv1(&info16, &gray16_le).unwrap();
+    let obj_sv1 = build_gray_obj(&sop_sv1, 2, 1, rows, cols, 16);
+
+    srv.stow(&[
+        encapsulated_part10(obj_j2k, vec![j2k_bytes], J2K_LOSSLESS),
+        encapsulated_part10(obj_sv1, vec![sv1_bytes], JPEG_LOSSLESS_SV1),
+    ])
+    .await;
+
+    for sop in [&sop_j2k, &sop_sv1] {
+        let url = instance_rendered_path(IMAGE_STUDY, IMAGE_SERIES, sop);
+        let r_png = srv.get(&url, &[("Accept", "image/png")]).await;
+        assert_eq!(r_png.status, 200, "{sop} png: {}", r_png.text());
+        assert_eq!(r_png.header("content-type"), Some("image/png"));
+        let (pw, ph, _, _) = decode_png_ihdr_and_pixels(&r_png.body);
+        assert_eq!((pw, ph), (u32::from(cols), u32::from(rows)));
+
+        let r_jpg = srv.get(&url, &[("Accept", "image/jpeg")]).await;
+        assert_eq!(r_jpg.status, 200, "{sop} jpeg: {}", r_jpg.text());
+        assert_eq!(r_jpg.header("content-type"), Some("image/jpeg"));
+        assert_is_jpeg(&r_jpg.body);
+        let dec = decode_jpeg(&r_jpg.body).unwrap();
+        assert_eq!((dec.width, dec.height), (cols, rows));
+    }
+
+    // Both lossless encodings render to the exact same PNG.
+    let png_j2k = srv
+        .get(
+            &format!(
+                "{}?window=300,300",
+                instance_rendered_path(IMAGE_STUDY, IMAGE_SERIES, &sop_j2k)
+            ),
+            &[("Accept", "image/png")],
+        )
+        .await;
+    let png_sv1 = srv
+        .get(
+            &format!(
+                "{}?window=300,300",
+                instance_rendered_path(IMAGE_STUDY, IMAGE_SERIES, &sop_sv1)
+            ),
+            &[("Accept", "image/png")],
+        )
+        .await;
+    assert_eq!(png_j2k.body, png_sv1.body);
 
     srv.stop().await;
 }

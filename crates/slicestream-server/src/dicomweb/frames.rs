@@ -18,7 +18,8 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::Response;
 use futures_util::{Stream, stream};
 use slicestream_codec::{
-    CodecError, EXPLICIT_VR_LE, HTJ2K_LOSSY, JPEG_BASELINE, JPEGLS_LOSSLESS, JPEGLS_NEAR_LOSSLESS,
+    CodecError, DEFLATED_EXPLICIT_VR_LE, EXPLICIT_VR_LE, HTJ2K_LOSSY, J2K_LOSSLESS, J2K_LOSSY,
+    JPEG_BASELINE, JPEG_LOSSLESS_P14, JPEG_LOSSLESS_SV1, JPEGLS_LOSSLESS, JPEGLS_NEAR_LOSSLESS,
     RLE_LOSSLESS, can_transcode, eligibility, transcode_frame,
 };
 use slicestream_core::frame::{read_frame_bytes, swap_to_little_endian};
@@ -176,6 +177,10 @@ pub(super) async fn respond(
         can_transcode_htj2k_lossy: listed && can_transcode(info, HTJ2K_LOSSY),
         can_transcode_jpegls_lossless: listed && can_transcode(info, JPEGLS_LOSSLESS),
         can_transcode_jpegls_near_lossless: listed && can_transcode(info, JPEGLS_NEAR_LOSSLESS),
+        can_transcode_j2k_lossless: listed && can_transcode(info, J2K_LOSSLESS),
+        can_transcode_j2k_lossy: listed && can_transcode(info, J2K_LOSSY),
+        can_transcode_jpeg_lossless_p14: listed && can_transcode(info, JPEG_LOSSLESS_P14),
+        can_transcode_jpeg_lossless_sv1: listed && can_transcode(info, JPEG_LOSSLESS_SV1),
         can_decode_to_native: listed && encapsulated && can_transcode(info, EXPLICIT_VR_LE),
     };
     let accept = accept_ranges(headers);
@@ -507,6 +512,7 @@ pub(super) fn frame_source(data: Option<StoredData>) -> Result<Source, Box<Respo
 fn served_syntax(stored: &str) -> (&str, bool) {
     match stored {
         IMPLICIT_LE | EXPLICIT_LE | EXPLICIT_BE => (stored, false),
+        DEFLATED_EXPLICIT_VR_LE => (EXPLICIT_LE, false),
         _ => (stored, true),
     }
 }
@@ -858,6 +864,7 @@ mod tests {
     fn served_syntaxes() {
         assert_eq!(served_syntax(IMPLICIT_LE), (IMPLICIT_LE, false));
         assert_eq!(served_syntax(EXPLICIT_BE), (EXPLICIT_BE, false));
+        assert_eq!(served_syntax(DEFLATED_EXPLICIT_VR_LE), (EXPLICIT_LE, false));
         assert_eq!(
             served_syntax("1.2.840.10008.1.2.4.50"),
             ("1.2.840.10008.1.2.4.50", true)

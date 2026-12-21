@@ -14,10 +14,15 @@ const HTJ2K_RPCL: &str = "1.2.840.10008.1.2.4.202";
 const HTJ2K_LOSSLESS: &str = "1.2.840.10008.1.2.4.201";
 const RLE: &str = "1.2.840.10008.1.2.5";
 const JPEG_BASELINE: &str = "1.2.840.10008.1.2.4.50";
+const JPEG_LOSSLESS_P14: &str = "1.2.840.10008.1.2.4.57";
+const JPEG_LOSSLESS_SV1: &str = "1.2.840.10008.1.2.4.70";
 const HTJ2K_LOSSY: &str = "1.2.840.10008.1.2.4.203";
 const JLS: &str = "image/jls";
 const JPEGLS_LOSSLESS: &str = "1.2.840.10008.1.2.4.80";
 const JPEGLS_NEAR_LOSSLESS: &str = "1.2.840.10008.1.2.4.81";
+const JP2: &str = "image/jp2";
+const J2K_LOSSLESS: &str = "1.2.840.10008.1.2.4.90";
+const J2K_LOSSY: &str = "1.2.840.10008.1.2.4.91";
 
 /// One entry of an `Accept` header.
 #[derive(Debug, Clone, PartialEq)]
@@ -301,6 +306,14 @@ pub struct FrameSource<'a> {
     pub can_transcode_jpegls_lossless: bool,
     /// Can transcode frames on-demand to JPEG-LS Near-Lossless (`1.2.840.10008.1.2.4.81`).
     pub can_transcode_jpegls_near_lossless: bool,
+    /// Can transcode frames on-demand to JPEG 2000 Part 1 Lossless (`1.2.840.10008.1.2.4.90`).
+    pub can_transcode_j2k_lossless: bool,
+    /// Can transcode frames on-demand to JPEG 2000 Part 1 Irreversible (`1.2.840.10008.1.2.4.91`).
+    pub can_transcode_j2k_lossy: bool,
+    /// Can transcode frames on-demand to JPEG Lossless Process 14 (`1.2.840.10008.1.2.4.57`).
+    pub can_transcode_jpeg_lossless_p14: bool,
+    /// Can transcode frames on-demand to JPEG Lossless SV1 (`1.2.840.10008.1.2.4.70`).
+    pub can_transcode_jpeg_lossless_sv1: bool,
     /// Can decode encapsulated frames on-demand to native little-endian (`1.2.840.10008.1.2.1`).
     pub can_decode_to_native: bool,
 }
@@ -319,6 +332,10 @@ impl<'a> FrameSource<'a> {
             can_transcode_htj2k_lossy: false,
             can_transcode_jpegls_lossless: false,
             can_transcode_jpegls_near_lossless: false,
+            can_transcode_j2k_lossless: false,
+            can_transcode_j2k_lossy: false,
+            can_transcode_jpeg_lossless_p14: false,
+            can_transcode_jpeg_lossless_sv1: false,
             can_decode_to_native: false,
         }
     }
@@ -441,6 +458,27 @@ fn transcode_plan(
                 format!("image/jpeg; transfer-syntax={JPEG_BASELINE}"),
             ))
         }
+        "image/jpeg" if ts == Some(JPEG_LOSSLESS_P14) && src.can_transcode_jpeg_lossless_p14 => {
+            Some((
+                JPEG_LOSSLESS_P14,
+                format!("image/jpeg; transfer-syntax={JPEG_LOSSLESS_P14}"),
+            ))
+        }
+        "image/jpeg" if ts == Some(JPEG_LOSSLESS_SV1) && src.can_transcode_jpeg_lossless_sv1 => {
+            Some((
+                JPEG_LOSSLESS_SV1,
+                format!("image/jpeg; transfer-syntax={JPEG_LOSSLESS_SV1}"),
+            ))
+        }
+        JP2 if (wildcard_ts || ts == Some(J2K_LOSSLESS)) && src.can_transcode_j2k_lossless => {
+            Some((
+                J2K_LOSSLESS,
+                format!("{JP2}; transfer-syntax={J2K_LOSSLESS}"),
+            ))
+        }
+        JP2 if ts == Some(J2K_LOSSY) && src.can_transcode_j2k_lossy => {
+            Some((J2K_LOSSY, format!("{JP2}; transfer-syntax={J2K_LOSSY}")))
+        }
         JPHC if ts == Some(HTJ2K_LOSSY) && src.can_transcode_htj2k_lossy => Some((
             HTJ2K_LOSSY,
             format!("{JPHC}; transfer-syntax={HTJ2K_LOSSY}"),
@@ -466,6 +504,21 @@ fn transcode_plan(
             JPEG_BASELINE,
             format!("{OCTET}; transfer-syntax={JPEG_BASELINE}"),
         )),
+        OCTET if ts == Some(JPEG_LOSSLESS_P14) && src.can_transcode_jpeg_lossless_p14 => Some((
+            JPEG_LOSSLESS_P14,
+            format!("{OCTET}; transfer-syntax={JPEG_LOSSLESS_P14}"),
+        )),
+        OCTET if ts == Some(JPEG_LOSSLESS_SV1) && src.can_transcode_jpeg_lossless_sv1 => Some((
+            JPEG_LOSSLESS_SV1,
+            format!("{OCTET}; transfer-syntax={JPEG_LOSSLESS_SV1}"),
+        )),
+        OCTET if ts == Some(J2K_LOSSLESS) && src.can_transcode_j2k_lossless => Some((
+            J2K_LOSSLESS,
+            format!("{OCTET}; transfer-syntax={J2K_LOSSLESS}"),
+        )),
+        OCTET if ts == Some(J2K_LOSSY) && src.can_transcode_j2k_lossy => {
+            Some((J2K_LOSSY, format!("{OCTET}; transfer-syntax={J2K_LOSSY}")))
+        }
         OCTET if ts == Some(HTJ2K_LOSSY) && src.can_transcode_htj2k_lossy => Some((
             HTJ2K_LOSSY,
             format!("{OCTET}; transfer-syntax={HTJ2K_LOSSY}"),
@@ -495,6 +548,17 @@ fn transcode_plan(
                 let mt = wildcard_media(JPHC);
                 Some((HTJ2K_LOSSY, format!("{mt}; transfer-syntax={HTJ2K_LOSSY}")))
             }
+            Some(J2K_LOSSLESS) if src.can_transcode_j2k_lossless => {
+                let mt = wildcard_media(JP2);
+                Some((
+                    J2K_LOSSLESS,
+                    format!("{mt}; transfer-syntax={J2K_LOSSLESS}"),
+                ))
+            }
+            Some(J2K_LOSSY) if src.can_transcode_j2k_lossy => {
+                let mt = wildcard_media(JP2);
+                Some((J2K_LOSSY, format!("{mt}; transfer-syntax={J2K_LOSSY}")))
+            }
             Some(RLE) if src.can_transcode_rle => {
                 let mt = wildcard_media("image/dicom-rle");
                 Some((RLE, format!("{mt}; transfer-syntax={RLE}")))
@@ -504,6 +568,20 @@ fn transcode_plan(
                 Some((
                     JPEG_BASELINE,
                     format!("{mt}; transfer-syntax={JPEG_BASELINE}"),
+                ))
+            }
+            Some(JPEG_LOSSLESS_P14) if src.can_transcode_jpeg_lossless_p14 => {
+                let mt = wildcard_media("image/jpeg");
+                Some((
+                    JPEG_LOSSLESS_P14,
+                    format!("{mt}; transfer-syntax={JPEG_LOSSLESS_P14}"),
+                ))
+            }
+            Some(JPEG_LOSSLESS_SV1) if src.can_transcode_jpeg_lossless_sv1 => {
+                let mt = wildcard_media("image/jpeg");
+                Some((
+                    JPEG_LOSSLESS_SV1,
+                    format!("{mt}; transfer-syntax={JPEG_LOSSLESS_SV1}"),
                 ))
             }
             Some(JPEGLS_LOSSLESS) if src.can_transcode_jpegls_lossless => {
@@ -1445,5 +1523,271 @@ mod tests {
         .unwrap();
         assert!(!p.use_copy);
         assert_eq!(p.transcode_to, Some(JPEGLS_NEAR_LOSSLESS));
+    }
+
+    #[test]
+    fn frames_j2k_part1_lossless_and_lossy() {
+        const J2K_LOSSLESS: &str = "1.2.840.10008.1.2.4.90";
+        const J2K_LOSSY: &str = "1.2.840.10008.1.2.4.91";
+
+        for (ts, other) in [(J2K_LOSSLESS, J2K_LOSSY), (J2K_LOSSY, J2K_LOSSLESS)] {
+            let s = src(ts, true, 16);
+
+            // Bare and multipart image/jp2 negotiation.
+            let p = frames("image/jp2", &s, 1).unwrap();
+            assert!(p.single_part && !p.byte_swap && !p.use_copy);
+            assert_eq!(p.transcode_to, None);
+            assert_eq!(
+                p.part_content_type,
+                format!("image/jp2; transfer-syntax={ts}")
+            );
+            assert!(frames("image/jp2", &s, 2).is_err());
+
+            for h in [
+                "multipart/related; type=\"image/jp2\"".to_owned(),
+                "multipart/related; type=image/jp2; transfer-syntax=*".to_owned(),
+                format!("multipart/related; type=image/jp2; transfer-syntax={ts}"),
+                "*/*".to_owned(),
+                format!("*/*; transfer-syntax={ts}"),
+            ] {
+                let p = frames(&h, &s, 2).unwrap();
+                assert!(!p.single_part && !p.byte_swap && !p.use_copy, "{h}");
+                assert_eq!(p.transcode_to, None, "{h}");
+                assert_eq!(
+                    p.part_content_type,
+                    format!("image/jp2; transfer-syntax={ts}"),
+                    "{h}"
+                );
+            }
+
+            // Octet-stream with wildcard or explicit stored TS.
+            for h in [
+                OHIF.to_owned(),
+                format!("multipart/related; type=application/octet-stream; transfer-syntax={ts}"),
+            ] {
+                let p = frames(&h, &s, 2).unwrap();
+                assert!(!p.single_part && !p.byte_swap && !p.use_copy, "{h}");
+                assert_eq!(p.transcode_to, None, "{h}");
+                assert_eq!(
+                    p.part_content_type,
+                    format!("{OCTET}; transfer-syntax={ts}"),
+                    "{h}"
+                );
+            }
+
+            // Mismatched TS or wrong image media type -> 406.
+            assert!(
+                frames(
+                    &format!("multipart/related; type=image/jp2; transfer-syntax={other}"),
+                    &s,
+                    1
+                )
+                .is_err()
+            );
+            assert!(
+                frames(
+                    &format!("application/octet-stream; transfer-syntax={other}"),
+                    &s,
+                    1
+                )
+                .is_err()
+            );
+            assert!(frames(&format!("*/*; transfer-syntax={other}"), &s, 1).is_err());
+            assert!(frames("image/jpeg", &s, 1).is_err());
+
+            // Plain octet-stream requires decode-to-native capability.
+            assert!(frames(DWC, &s, 1).is_err());
+            let mut decodable = src(ts, true, 16);
+            decodable.can_decode_to_native = true;
+            let p = frames(DWC, &decodable, 2).unwrap();
+            assert!(!p.single_part);
+            assert_eq!(p.transcode_to, Some(LE_EXPLICIT));
+            assert_eq!(
+                p.part_content_type,
+                format!("{OCTET}; transfer-syntax={LE_EXPLICIT}")
+            );
+
+            // Instance negotiation.
+            let h = format!("multipart/related; type=\"application/dicom\"; transfer-syntax={ts}");
+            assert!(negotiate_instances(&parse_accept(Some(&h)), &[ts], 1).is_ok());
+            assert!(negotiate_instances(&parse_accept(Some(&h)), &[other], 1).is_err());
+        }
+    }
+
+    #[test]
+    fn frames_jpeg_lossless_57_and_70() {
+        const JPEG_LL_14: &str = "1.2.840.10008.1.2.4.57";
+        const JPEG_LL_SV1: &str = "1.2.840.10008.1.2.4.70";
+
+        for (ts, other) in [(JPEG_LL_14, JPEG_LL_SV1), (JPEG_LL_SV1, JPEG_LL_14)] {
+            let s = src(ts, true, 16);
+
+            // Bare and multipart image/jpeg negotiation.
+            let p = frames("image/jpeg", &s, 1).unwrap();
+            assert!(p.single_part && !p.byte_swap && !p.use_copy);
+            assert_eq!(p.transcode_to, None);
+            assert_eq!(
+                p.part_content_type,
+                format!("image/jpeg; transfer-syntax={ts}")
+            );
+            assert!(frames("image/jpeg", &s, 2).is_err());
+
+            for h in [
+                "multipart/related; type=\"image/jpeg\"".to_owned(),
+                "multipart/related; type=image/jpeg; transfer-syntax=*".to_owned(),
+                format!("multipart/related; type=image/jpeg; transfer-syntax={ts}"),
+                "*/*".to_owned(),
+                format!("*/*; transfer-syntax={ts}"),
+            ] {
+                let p = frames(&h, &s, 2).unwrap();
+                assert!(!p.single_part && !p.byte_swap && !p.use_copy, "{h}");
+                assert_eq!(p.transcode_to, None, "{h}");
+                assert_eq!(
+                    p.part_content_type,
+                    format!("image/jpeg; transfer-syntax={ts}"),
+                    "{h}"
+                );
+            }
+
+            // Octet-stream with wildcard or explicit stored TS.
+            for h in [
+                OHIF.to_owned(),
+                format!("multipart/related; type=application/octet-stream; transfer-syntax={ts}"),
+            ] {
+                let p = frames(&h, &s, 2).unwrap();
+                assert!(!p.single_part && !p.byte_swap && !p.use_copy, "{h}");
+                assert_eq!(p.transcode_to, None, "{h}");
+                assert_eq!(
+                    p.part_content_type,
+                    format!("{OCTET}; transfer-syntax={ts}"),
+                    "{h}"
+                );
+            }
+
+            // Mismatched TS or wrong media type -> 406.
+            for wrong in [other, JPEG_BASELINE] {
+                assert!(
+                    frames(
+                        &format!("multipart/related; type=image/jpeg; transfer-syntax={wrong}"),
+                        &s,
+                        1
+                    )
+                    .is_err()
+                );
+                assert!(frames(&format!("*/*; transfer-syntax={wrong}"), &s, 1).is_err());
+            }
+            assert!(frames("image/jp2", &s, 1).is_err());
+
+            // Passthrough takes priority over baseline JPEG transcoding for plain image/jpeg,
+            // while explicit .50 triggers transcoding when enabled.
+            let mut transcoder = src(ts, true, 16);
+            transcoder.can_transcode_jpeg = true;
+            transcoder.can_decode_to_native = true;
+
+            let p = frames("image/jpeg", &transcoder, 1).unwrap();
+            assert_eq!(p.transcode_to, None);
+            assert_eq!(
+                p.part_content_type,
+                format!("image/jpeg; transfer-syntax={ts}")
+            );
+
+            let p = frames(
+                &format!("image/jpeg; transfer-syntax={JPEG_BASELINE}"),
+                &transcoder,
+                1,
+            )
+            .unwrap();
+            assert_eq!(p.transcode_to, Some(JPEG_BASELINE));
+            assert_eq!(
+                p.part_content_type,
+                format!("image/jpeg; transfer-syntax={JPEG_BASELINE}")
+            );
+
+            // Plain octet-stream decodes to native LE when enabled.
+            assert!(frames(DWC, &s, 1).is_err());
+            let p = frames(DWC, &transcoder, 2).unwrap();
+            assert_eq!(p.transcode_to, Some(LE_EXPLICIT));
+            assert_eq!(
+                p.part_content_type,
+                format!("{OCTET}; transfer-syntax={LE_EXPLICIT}")
+            );
+
+            // Instance negotiation.
+            let h = format!("multipart/related; type=\"application/dicom\"; transfer-syntax={ts}");
+            assert!(negotiate_instances(&parse_accept(Some(&h)), &[ts], 1).is_ok());
+            assert!(negotiate_instances(&parse_accept(Some(&h)), &[other], 1).is_err());
+        }
+    }
+
+    #[test]
+    fn frames_deflated_explicit_le() {
+        const DEFLATED_LE: &str = "1.2.840.10008.1.2.1.99";
+        let s = src(DEFLATED_LE, false, 16);
+
+        // Plain octet-stream (uncompressed) serves native Explicit VR Little Endian without byte swap.
+        let p = frames(DWC, &s, 2).unwrap();
+        assert!(!p.single_part && !p.byte_swap && !p.use_copy);
+        assert_eq!(p.transcode_to, None);
+        assert_eq!(
+            p.part_content_type,
+            format!("{OCTET}; transfer-syntax={LE_EXPLICIT}")
+        );
+
+        let p = frames("application/octet-stream", &s, 1).unwrap();
+        assert!(p.single_part && !p.byte_swap && !p.use_copy);
+        assert_eq!(p.transcode_to, None);
+        assert_eq!(
+            p.part_content_type,
+            format!("{OCTET}; transfer-syntax={LE_EXPLICIT}")
+        );
+
+        // Explicit .99 or wildcard serves application/octet-stream as stored.
+        for h in [
+            OHIF.to_owned(),
+            "*/*".to_owned(),
+            format!("*/*; transfer-syntax={DEFLATED_LE}"),
+            format!(
+                "multipart/related; type=application/octet-stream; transfer-syntax={DEFLATED_LE}"
+            ),
+        ] {
+            let p = frames(&h, &s, 2).unwrap();
+            assert!(!p.single_part && !p.byte_swap && !p.use_copy, "{h}");
+            assert_eq!(p.transcode_to, None, "{h}");
+            assert_eq!(
+                p.part_content_type,
+                format!("{OCTET}; transfer-syntax={DEFLATED_LE}"),
+                "{h}"
+            );
+        }
+
+        let p = frames(
+            &format!("application/octet-stream; transfer-syntax={DEFLATED_LE}"),
+            &s,
+            1,
+        )
+        .unwrap();
+        assert!(p.single_part && !p.byte_swap && !p.use_copy);
+        assert_eq!(
+            p.part_content_type,
+            format!("{OCTET}; transfer-syntax={DEFLATED_LE}")
+        );
+
+        // Encapsulated media types or mismatched explicit TS -> 406.
+        assert!(frames("image/jp2", &s, 1).is_err());
+        assert!(frames("image/jpeg", &s, 1).is_err());
+        assert!(
+            frames(
+                "application/octet-stream; transfer-syntax=1.2.840.10008.1.2.4.90",
+                &s,
+                1
+            )
+            .is_err()
+        );
+
+        // Instance negotiation.
+        let h =
+            format!("multipart/related; type=\"application/dicom\"; transfer-syntax={DEFLATED_LE}");
+        assert!(negotiate_instances(&parse_accept(Some(&h)), &[DEFLATED_LE], 1).is_ok());
+        assert!(negotiate_instances(&parse_accept(Some(&h)), &[LE], 1).is_err());
     }
 }

@@ -468,6 +468,7 @@ pub unsafe extern "C" fn slicestream_render_frame(
             window,
             viewport,
             preserve_aspect: true,
+            ..RenderOptions::default()
         };
 
         let frame = match s.load_frame(index) {
