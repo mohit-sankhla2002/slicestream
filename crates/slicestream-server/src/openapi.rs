@@ -287,6 +287,52 @@ fn build_rest_paths() -> Value {
                 }
             }
         },
+        "/api/studies/{study}/anonymize": {
+            "post": {
+                "tags": ["Studies"],
+                "summary": "Create a DICOM PS3.15 anonymized copy of a study with deterministic per-job UIDs.",
+                "security": [{}, { "bearerAuth": [] }],
+                "parameters": [path_param("study", "Source StudyInstanceUID")],
+                "requestBody": {
+                    "required": false,
+                    "content": {
+                        "application/json": {
+                            "schema": { "$ref": "#/components/schemas/AnonymizeOptions" }
+                        }
+                    }
+                },
+                "responses": {
+                    "201": json_ok("Anonymized study created.", json!({ "$ref": "#/components/schemas/StudyTransformResponse" })),
+                    "400": json_ok("Invalid anonymization options or tag specifier.", json!({ "$ref": "#/components/schemas/ErrorResponse" })),
+                    "401": { "description": "Missing or invalid Bearer token." },
+                    "403": { "description": "Writer or admin role required." },
+                    "404": json_ok("Source study not found.", json!({ "$ref": "#/components/schemas/ErrorResponse" }))
+                }
+            }
+        },
+        "/api/studies/{study}/modify": {
+            "post": {
+                "tags": ["Studies"],
+                "summary": "Create a copy-on-write modified copy of a study with fresh UIDs.",
+                "security": [{}, { "bearerAuth": [] }],
+                "parameters": [path_param("study", "Source StudyInstanceUID")],
+                "requestBody": {
+                    "required": true,
+                    "content": {
+                        "application/json": {
+                            "schema": { "$ref": "#/components/schemas/ModifyRequest" }
+                        }
+                    }
+                },
+                "responses": {
+                    "201": json_ok("Modified study created.", json!({ "$ref": "#/components/schemas/StudyTransformResponse" })),
+                    "400": json_ok("Invalid modify payload or tag specifier.", json!({ "$ref": "#/components/schemas/ErrorResponse" })),
+                    "401": { "description": "Missing or invalid Bearer token." },
+                    "403": { "description": "Writer or admin role required." },
+                    "404": json_ok("Source study not found.", json!({ "$ref": "#/components/schemas/ErrorResponse" }))
+                }
+            }
+        },
         "/api/events/studies": {
             "get": {
                 "tags": ["Studies"],
@@ -905,6 +951,45 @@ fn build_schemas() -> Value {
                 "stats": { "$ref": "#/components/schemas/PluginStatsSnapshot" }
             }
         },
+        "AnonymizeOptions": {
+            "type": "object",
+            "properties": {
+                "retainLongitudinalModifiedDates": { "type": "boolean" },
+                "retainSafePrivate": { "type": "boolean" },
+                "retainDeviceIdentity": { "type": "boolean" },
+                "keepTags": { "type": "array", "items": { "type": "string" } },
+                "replaceTags": {
+                    "type": "object",
+                    "additionalProperties": { "type": "string" }
+                },
+                "removeTags": { "type": "array", "items": { "type": "string" } },
+                "uidRoot": { "type": ["string", "null"] }
+            }
+        },
+        "ModifyRequest": {
+            "type": "object",
+            "properties": {
+                "replace": {
+                    "type": "object",
+                    "additionalProperties": { "type": "string" }
+                },
+                "remove": { "type": "array", "items": { "type": "string" } }
+            }
+        },
+        "StudyTransformResponse": {
+            "type": "object",
+            "required": [
+                "sourceStudyUid", "studyInstanceUid", "seriesUids",
+                "instancesCreated", "failed"
+            ],
+            "properties": {
+                "sourceStudyUid": { "type": "string" },
+                "studyInstanceUid": { "type": "string" },
+                "seriesUids": { "type": "array", "items": { "type": "string" } },
+                "instancesCreated": { "type": "integer", "minimum": 0 },
+                "failed": { "type": "integer", "minimum": 0 }
+            }
+        },
         "ErrorResponse": {
             "type": "object",
             "required": ["error", "status"],
@@ -937,6 +1022,8 @@ mod tests {
             "/api/series/{uid}/stream",
             "/api/studies",
             "/api/studies/{uid}",
+            "/api/studies/{study}/anonymize",
+            "/api/studies/{study}/modify",
             "/api/events/studies",
             "/api/instances",
             "/api/archives",
@@ -994,6 +1081,9 @@ mod tests {
             "WebhookEnvelope",
             "PluginSummary",
             "PluginStatsSnapshot",
+            "AnonymizeOptions",
+            "ModifyRequest",
+            "StudyTransformResponse",
         ] {
             assert!(schemas.contains_key(schema), "missing schema {schema}");
         }

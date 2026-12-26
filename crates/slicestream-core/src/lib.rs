@@ -12,6 +12,7 @@
 //! * [`flow`] — ack-driven send window.
 //! * [`protocol`] — the small binary/JSON wire format spoken over WebSocket.
 
+pub mod anonymize;
 pub mod error;
 pub mod flow;
 pub mod frame;
@@ -25,6 +26,7 @@ pub mod attrs {
     pub use crate::frame::{get_f64s, get_i64, get_str};
 }
 
+pub use anonymize::{AnonymizeOptions, UidMap, anonymize_dicom_bytes, modify_dicom_bytes};
 pub use error::{Error, Result};
 pub use flow::FlowWindow;
 pub use frame::{Frame, FrameInfo, FrameLocation};

@@ -1,6 +1,44 @@
 {
   "components": {
     "schemas": {
+      "AnonymizeOptions": {
+        "properties": {
+          "keepTags": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "removeTags": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "replaceTags": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "retainDeviceIdentity": {
+            "type": "boolean"
+          },
+          "retainLongitudinalModifiedDates": {
+            "type": "boolean"
+          },
+          "retainSafePrivate": {
+            "type": "boolean"
+          },
+          "uidRoot": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "ArchiveJobView": {
         "properties": {
           "bytes_expanded": {
@@ -248,6 +286,23 @@
         ],
         "type": "object"
       },
+      "ModifyRequest": {
+        "properties": {
+          "remove": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "replace": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          }
+        },
+        "type": "object"
+      },
       "PluginStatsSnapshot": {
         "properties": {
           "events_dropped": {
@@ -488,6 +543,38 @@
           "stable",
           "created_at",
           "updated_at"
+        ],
+        "type": "object"
+      },
+      "StudyTransformResponse": {
+        "properties": {
+          "failed": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "instancesCreated": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "seriesUids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "sourceStudyUid": {
+            "type": "string"
+          },
+          "studyInstanceUid": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "sourceStudyUid",
+          "studyInstanceUid",
+          "seriesUids",
+          "instancesCreated",
+          "failed"
         ],
         "type": "object"
       },
@@ -1111,6 +1198,152 @@
           }
         },
         "summary": "List studies with stability status and aggregates.",
+        "tags": [
+          "Studies"
+        ]
+      }
+    },
+    "/api/studies/{study}/anonymize": {
+      "post": {
+        "parameters": [
+          {
+            "description": "Source StudyInstanceUID",
+            "in": "path",
+            "name": "study",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AnonymizeOptions"
+              }
+            }
+          },
+          "required": false
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StudyTransformResponse"
+                }
+              }
+            },
+            "description": "Anonymized study created."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid anonymization options or tag specifier."
+          },
+          "401": {
+            "description": "Missing or invalid Bearer token."
+          },
+          "403": {
+            "description": "Writer or admin role required."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Source study not found."
+          }
+        },
+        "security": [
+          {},
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Create a DICOM PS3.15 anonymized copy of a study with deterministic per-job UIDs.",
+        "tags": [
+          "Studies"
+        ]
+      }
+    },
+    "/api/studies/{study}/modify": {
+      "post": {
+        "parameters": [
+          {
+            "description": "Source StudyInstanceUID",
+            "in": "path",
+            "name": "study",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ModifyRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StudyTransformResponse"
+                }
+              }
+            },
+            "description": "Modified study created."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid modify payload or tag specifier."
+          },
+          "401": {
+            "description": "Missing or invalid Bearer token."
+          },
+          "403": {
+            "description": "Writer or admin role required."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Source study not found."
+          }
+        },
+        "security": [
+          {},
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Create a copy-on-write modified copy of a study with fresh UIDs.",
         "tags": [
           "Studies"
         ]

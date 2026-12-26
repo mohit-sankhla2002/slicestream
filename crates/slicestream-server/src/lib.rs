@@ -22,6 +22,7 @@ use tokio_util::sync::CancellationToken;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::services::ServeDir;
 
+pub mod anonymize;
 pub mod archive_ingest;
 pub mod archive_jobs;
 pub mod audit;
@@ -86,6 +87,15 @@ pub fn app(state: Arc<AppState>) -> Router {
             .route("/dicom-web/studies/{study}", get(not_found));
     }
     let ingest = ingest.layer(DefaultBodyLimit::disable());
+
+    // Copy-on-write study anonymization and tag modification: no CORS, keep
+    // Axum's default JSON body limit.
+    let study_transforms = Router::new()
+        .route(
+            "/api/studies/{study}/anonymize",
+            post(anonymize::anonymize_study),
+        )
+        .route("/api/studies/{study}/modify", post(anonymize::modify_study));
 
     // CORS only for the read API and only for configured origins. Ingest
     // routes and static files never get CORS, so cross-origin pages cannot
@@ -157,6 +167,7 @@ pub fn app(state: Arc<AppState>) -> Router {
         // `read` last gives preflight the read CORS layer; POST never gets
         // CORS.
         .merge(ingest)
+        .merge(study_transforms)
         .merge(read)
         .merge(health)
         .merge(console)
@@ -339,6 +350,13 @@ pub async fn start(config: Config, shutdown: CancellationToken) -> anyhow::Resul
     let plugin_worker = prod
         .plugins
         .spawn_event_worker(Arc::clone(&ingestor), shutdown.clone());
+    let compressor = config.compression.enabled.then(|| {
+        compression::spawn_worker(
+            Arc::clone(&ingestor),
+            prod.compression.clone(),
+            shutdown.clone(),
+        )
+    });
     if config.dicomweb.enabled && !config.auth.enabled && !http_addr.ip().is_loopback() {
         tracing::warn!(
             "DICOMweb read routes are unauthenticated: anyone who can reach {http_addr} can read patient data (see SECURITY.md)"
@@ -462,7 +480,7 @@ pub async fn start(config: Config, shutdown: CancellationToken) -> anyhow::Resul
             let _ = h.await;
         }
         let workers = async {
-            let (backfill, copier, stability, webhooks, plugin_worker, pg_listener) = tokio::join!(
+            let (backfill, copier, stability, webhooks, plugin_worker, compressor, pg_listener) = tokio::join!(
                 backfill,
                 async {
                     match copier {
@@ -489,6 +507,12 @@ pub async fn start(config: Config, shutdown: CancellationToken) -> anyhow::Resul
                     }
                 },
                 async {
+                    match compressor {
+                        Some(c) => c.await.map(Some),
+                        None => Ok(None),
+                    }
+                },
+                async {
                     match pg_listener {
                         Some(p) => p.await.map(Some),
                         None => Ok(None),
@@ -501,6 +525,7 @@ pub async fn start(config: Config, shutdown: CancellationToken) -> anyhow::Resul
                 stability,
                 webhooks,
                 plugin_worker,
+                compressor,
                 pg_listener,
             ));
         };
@@ -509,7 +534,7 @@ pub async fn start(config: Config, shutdown: CancellationToken) -> anyhow::Resul
             .is_err()
         {
             tracing::warn!(
-                "metadata backfill, HTJ2K copy, study stability, or webhook worker still running after the grace period"
+                "metadata backfill, HTJ2K copy, study stability, webhook, or compression worker still running after the grace period"
             );
         }
         audit.application_activity(false);
