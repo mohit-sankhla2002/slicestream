@@ -51,7 +51,7 @@ pub fn encode_jpeg_8bit(
         )));
     }
 
-    let mut buf = Vec::new();
+    let mut buf = Vec::with_capacity((expected / 8).max(4096));
     let encoder = Encoder::new(&mut buf, quality.clamp(1, 100));
     let color = if rgb { ColorType::Rgb } else { ColorType::Luma };
     encoder

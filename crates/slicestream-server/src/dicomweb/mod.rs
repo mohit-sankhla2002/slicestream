@@ -9,7 +9,7 @@ use axum::http::{Extensions, HeaderMap, HeaderValue, StatusCode, Version, header
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use slicestream_dicomweb::{MediaRange, parse_accept};
-use slicestream_store::{InstanceRef, Scope, StoredData, StoredDataState};
+use slicestream_store::{InstanceRef, Scope, StoredData};
 use tower_http::compression::predicate::{Predicate, SizeAbove};
 use tower_http::compression::{CompressionLayer, CompressionLevel};
 
@@ -168,38 +168,39 @@ pub(crate) async fn find(
 }
 
 /// The instance with these UIDs and what the scan stored for its current
-/// blob (`None`: not scanned yet), or the response to send. Both come from
-/// the same blob: when an overwrite lands between the two reads, the
-/// instance is looked up again, once; if it changes again, 503.
+/// blob (`None`: not scanned yet), or the response to send. Served from the
+/// sharded in-memory instance cache when `content_version` matches, else read
+/// in a single SQL `LEFT JOIN` round-trip.
 pub(crate) async fn find_instance_data(
     state: &AppState,
     study: String,
     series: String,
     sop: String,
 ) -> Result<(InstanceRef, Option<StoredData>), Box<Response>> {
-    let scope = Scope::Instance(study, series, sop);
-    for _ in 0..2 {
-        let inst = find(state, &scope).await?.swap_remove(0);
-        let stored = state
-            .ingestor
-            .index()
-            .stored_data_for(inst.id, &inst.blob)
-            .await;
-        match stored {
-            Ok(StoredDataState::Ready(data)) => return Ok((inst, Some(data))),
-            Ok(StoredDataState::Unscanned) => return Ok((inst, None)),
-            Ok(StoredDataState::Replaced) => continue,
-            Err(e) => {
-                return Err(Box::new(crate::routes::internal_error(
-                    &anyhow::Error::new(e),
-                )));
-            }
-        }
+    let version = state.ingestor.content_version();
+    if let Some(hit) = state
+        .prod
+        .instance_cache
+        .get(&study, &series, &sop, version)
+    {
+        return Ok((*hit).clone());
     }
-    Err(Box::new(plain(
-        StatusCode::SERVICE_UNAVAILABLE,
-        "the instance was replaced while it was being read; try again".into(),
-    )))
+    let found = state
+        .ingestor
+        .index()
+        .find_instance_with_data(&study, &series, &sop)
+        .await
+        .map_err(|e| Box::new(crate::routes::internal_error(&anyhow::Error::new(e))))?;
+    let Some((inst, data)) = found else {
+        return Err(Box::new(plain(StatusCode::NOT_FOUND, "not found".into())));
+    };
+    if state.ingestor.content_version() == version {
+        state
+            .prod
+            .instance_cache
+            .insert(study, series, sop, version, (inst.clone(), data.clone()));
+    }
+    Ok((inst, data))
 }
 
 /// A plain-text response (errors).

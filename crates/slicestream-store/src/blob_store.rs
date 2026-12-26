@@ -104,7 +104,8 @@ impl std::fmt::Debug for Backend {
 impl BlobStore {
     /// Open a [`BlobStore`] from [`StorageConfig`].
     pub fn open(cfg: &StorageConfig) -> io::Result<Self> {
-        let spool = FsBlobStore::open(&cfg.root)?;
+        let strict_sync = cfg.durability == crate::StorageDurability::Strict;
+        let spool = FsBlobStore::open_with_sync(&cfg.root, strict_sync)?;
         let backend = match cfg.backend {
             StorageBackend::Filesystem => Backend::Filesystem(spool.clone()),
             StorageBackend::S3 => {

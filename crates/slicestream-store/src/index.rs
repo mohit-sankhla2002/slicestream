@@ -481,13 +481,27 @@ macro_rules! decode_instance_summary {
 }
 
 impl Index {
-    /// Open (creating if missing) the SQLite database at `db_path` and run migrations.
+    /// Open (creating if missing) the SQLite database at `db_path` with strict
+    /// durability and run migrations.
     pub async fn open(db_path: &Path) -> Result<Index, sqlx::Error> {
+        Self::open_with_durability(db_path, crate::StorageDurability::Strict).await
+    }
+
+    /// Open (creating if missing) the SQLite database at `db_path` using the
+    /// requested [`StorageDurability`] mode and run migrations.
+    pub async fn open_with_durability(
+        db_path: &Path,
+        durability: crate::StorageDurability,
+    ) -> Result<Index, sqlx::Error> {
+        let sync_mode = match durability {
+            crate::StorageDurability::Strict => SqliteSynchronous::Full,
+            crate::StorageDurability::Relaxed => SqliteSynchronous::Normal,
+        };
         let opts = SqliteConnectOptions::new()
             .filename(db_path)
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal)
-            .synchronous(SqliteSynchronous::Full)
+            .synchronous(sync_mode)
             .foreign_keys(true)
             .busy_timeout(Duration::from_secs(5));
         let pool = SqlitePoolOptions::new().connect_with(opts).await?;
@@ -520,7 +534,9 @@ impl Index {
     /// index depending on `cfg.index.backend`.
     pub async fn open_from_config(cfg: &StorageConfig) -> Result<Index, sqlx::Error> {
         match cfg.index.backend {
-            IndexBackend::Sqlite => Index::open(&cfg.root.join("index.sqlite")).await,
+            IndexBackend::Sqlite => {
+                Index::open_with_durability(&cfg.root.join("index.sqlite"), cfg.durability).await
+            }
             IndexBackend::Postgres => Index::open_postgres(&cfg.index).await,
         }
     }
@@ -1664,6 +1680,87 @@ impl Index {
                 }
                 let rows = q.fetch_all(pool).await?;
                 rows.iter().map(|r| decode_instance_ref!(r)).collect()
+            }
+        }
+    }
+
+    /// One instance addressed by `(study, series, sop)` together with its
+    /// scanned `StoredData` (`None` if unscanned) in a single SQL round-trip.
+    /// Returns `Ok(None)` when no matching instance exists.
+    pub async fn find_instance_with_data(
+        &self,
+        study: &str,
+        series: &str,
+        sop: &str,
+    ) -> Result<Option<(InstanceRef, Option<StoredData>)>, sqlx::Error> {
+        match &self.pool {
+            DbPool::Sqlite(pool) => {
+                let row = sqlx::query(
+                    "SELECT i.id, st.study_instance_uid, s.series_instance_uid, i.sop_instance_uid,
+                            i.sop_class_uid, i.blob_sha256, i.transfer_syntax, i.number_of_frames,
+                            i.frame_info, i.scan_version,
+                            i.scan_problem, d.frames, d.bulk, d.offsets_valid
+                     FROM instances i
+                     JOIN series s ON s.id = i.series_fk
+                     JOIN studies st ON st.id = s.study_fk
+                     LEFT JOIN instance_data d ON d.instance_fk = i.id
+                     WHERE st.study_instance_uid = ?1
+                       AND s.series_instance_uid = ?2
+                       AND i.sop_instance_uid = ?3
+                     LIMIT 1",
+                )
+                .bind(study)
+                .bind(series)
+                .bind(sop)
+                .fetch_optional(pool)
+                .await?;
+                let Some(r) = row else { return Ok(None) };
+                let inst = (|| -> Result<InstanceRef, sqlx::Error> { decode_instance_ref!(&r) })()?;
+                let offsets_valid = r.try_get::<Option<bool>, _>(13)?.unwrap_or(false);
+                let data = decode_stored_row(
+                    r.try_get(5)?,
+                    r.try_get(9)?,
+                    r.try_get(10)?,
+                    r.try_get(11)?,
+                    r.try_get(12)?,
+                    offsets_valid,
+                )?
+                .and_then(|(_, d)| d);
+                Ok(Some((inst, data)))
+            }
+            DbPool::Postgres(pool) => {
+                let row = sqlx::query(
+                    "SELECT i.id, st.study_instance_uid, s.series_instance_uid, i.sop_instance_uid,
+                            i.sop_class_uid, i.blob_sha256, i.transfer_syntax, i.number_of_frames,
+                            i.frame_info, i.scan_version,
+                            i.scan_problem, d.frames, d.bulk, d.offsets_valid
+                     FROM instances i
+                     JOIN series s ON s.id = i.series_fk
+                     JOIN studies st ON st.id = s.study_fk
+                     LEFT JOIN instance_data d ON d.instance_fk = i.id
+                     WHERE st.study_instance_uid = $1
+                       AND s.series_instance_uid = $2
+                       AND i.sop_instance_uid = $3
+                     LIMIT 1",
+                )
+                .bind(study)
+                .bind(series)
+                .bind(sop)
+                .fetch_optional(pool)
+                .await?;
+                let Some(r) = row else { return Ok(None) };
+                let inst = (|| -> Result<InstanceRef, sqlx::Error> { decode_instance_ref!(&r) })()?;
+                let offsets_valid = r.try_get::<Option<i16>, _>(13)?.is_some_and(|v| v != 0);
+                let data = decode_stored_row(
+                    r.try_get(5)?,
+                    r.try_get(9)?,
+                    r.try_get(10)?,
+                    r.try_get(11)?,
+                    r.try_get(12)?,
+                    offsets_valid,
+                )?
+                .and_then(|(_, d)| d);
+                Ok(Some((inst, data)))
             }
         }
     }

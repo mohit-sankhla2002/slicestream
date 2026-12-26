@@ -251,10 +251,15 @@ pub(super) async fn respond(
         };
         return whole_or_range(first, &plan.part_content_type, plan.use_copy, range);
     }
-    if plan.use_copy && count == 1 {
-        // The whole multipart body, the same bytes on every request for this
-        // frame (copy or encoded now), so `Range` can select from it.
-        let multipart = Multipart::with_boundary(frame_boundary(&inst.blob, first_number));
+    if count == 1 {
+        // Single-frame multipart: emit an exact Content-Length response
+        // instead of chunked streaming. For HTJ2K copies, the boundary is
+        // deterministic per frame so HTTP `Range` can select from it.
+        let multipart = if plan.use_copy {
+            Multipart::with_boundary(frame_boundary(&inst.blob, first_number))
+        } else {
+            Multipart::new()
+        };
         let content_type = multipart.content_type(essence(&plan.part_content_type));
         let head = multipart.part_header(&plan.part_content_type);
         let close = multipart.close();
@@ -265,8 +270,12 @@ pub(super) async fn respond(
         return whole_or_range(
             Bytes::from(body),
             &content_type,
-            true,
-            single_range(headers),
+            plan.use_copy,
+            if plan.use_copy {
+                single_range(headers)
+            } else {
+                None
+            },
         );
     }
 

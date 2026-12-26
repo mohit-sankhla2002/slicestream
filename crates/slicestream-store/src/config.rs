@@ -7,6 +7,19 @@ use serde::{Deserialize, Serialize};
 
 use crate::DuplicatePolicy;
 
+/// Crash-safety vs write-throughput durability mode for `[storage].durability`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StorageDurability {
+    /// Per-blob `fsync`, ancestor directory `fsync`, and SQLite `SYNCHRONOUS=FULL`
+    /// (default; survives abrupt power loss without losing acknowledged writes).
+    #[default]
+    Strict,
+    /// SQLite WAL `SYNCHRONOUS=NORMAL` without per-blob `fsync` (survives
+    /// process crashes with significantly higher STOW-RS/import throughput).
+    Relaxed,
+}
+
 /// Backing blob storage provider for `[storage].backend`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -183,6 +196,8 @@ pub struct StorageConfig {
     pub max_instance_bytes: u64,
     /// What to do when a SOP Instance UID arrives again with different bytes.
     pub on_duplicate: DuplicatePolicy,
+    /// Durability posture (`strict` default, or `relaxed` for higher ingest throughput).
+    pub durability: StorageDurability,
     /// Blob storage backend provider.
     pub backend: StorageBackend,
     /// Object store settings used when `backend` is `s3`, `gcs`, `azure`, or `memory`.
@@ -199,6 +214,7 @@ impl Default for StorageConfig {
             root: PathBuf::from("storage"),
             max_instance_bytes: 2_147_483_648,
             on_duplicate: DuplicatePolicy::Keep,
+            durability: StorageDurability::Strict,
             backend: StorageBackend::default(),
             object_store: ObjectStoreConfig::default(),
             cache: TieredCacheConfig::default(),

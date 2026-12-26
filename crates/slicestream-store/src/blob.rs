@@ -12,7 +12,11 @@ use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
 use tokio::fs::File;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncWriteExt, BufWriter};
+
+/// Write buffer size for streaming async spooling (`TempBlob`), batching small
+/// network chunks into fewer `spawn_blocking` filesystem writes.
+const ASYNC_BUF_BYTES: usize = 256 * 1024;
 
 /// Chunk size used by [`FsBlobStore::spool_sync`].
 const SYNC_CHUNK: usize = 64 * 1024;
@@ -104,11 +108,12 @@ pub enum SpoolError {
 /// An in-progress spool file. Removed on drop unless finished.
 #[derive(Debug)]
 pub struct TempBlob {
-    file: Option<File>,
+    file: Option<BufWriter<File>>,
     path: PathBuf,
     hasher: Sha256,
     len: u64,
     limit: u64,
+    strict_sync: bool,
     finished: bool,
 }
 
@@ -133,11 +138,14 @@ impl TempBlob {
         self.len == 0
     }
 
-    /// Flush, fsync and hand over as a [`SpooledBlob`].
+    /// Flush, fsync (when strict durability is enabled) and hand over as a [`SpooledBlob`].
     pub async fn finish(mut self) -> Result<SpooledBlob, SpoolError> {
-        let mut file = self.file.take().expect("file present until finish");
-        file.flush().await?;
-        file.sync_all().await?;
+        let mut writer = self.file.take().expect("file present until finish");
+        writer.flush().await?;
+        let file = writer.into_inner();
+        if self.strict_sync {
+            file.sync_all().await?;
+        }
         drop(file);
         self.finished = true;
         let hash = BlobHash(self.hasher.clone().finalize().into());
@@ -196,14 +204,20 @@ impl Drop for SpooledBlob {
 #[derive(Clone, Debug)]
 pub struct FsBlobStore {
     root: Arc<PathBuf>,
+    strict_sync: bool,
 }
 
 impl FsBlobStore {
     pub fn open(root: &Path) -> io::Result<Self> {
+        Self::open_with_sync(root, true)
+    }
+
+    pub fn open_with_sync(root: &Path, strict_sync: bool) -> io::Result<Self> {
         fs::create_dir_all(root.join("tmp"))?;
         fs::create_dir_all(root.join("objects"))?;
         Ok(Self {
             root: Arc::new(root.to_path_buf()),
+            strict_sync,
         })
     }
 
@@ -215,11 +229,15 @@ impl FsBlobStore {
             .create_new(true)
             .open(&path)?;
         Ok(TempBlob {
-            file: Some(File::from_std(file)),
+            file: Some(BufWriter::with_capacity(
+                ASYNC_BUF_BYTES,
+                File::from_std(file),
+            )),
             path,
             hasher: Sha256::new(),
             len: 0,
             limit,
+            strict_sync: self.strict_sync,
             finished: false,
         })
     }
@@ -268,14 +286,17 @@ impl FsBlobStore {
             guard.len = new_len;
         }
         file.flush()?;
-        file.sync_all()?;
+        if self.strict_sync {
+            file.sync_all()?;
+        }
         drop(file);
         guard.hash = BlobHash(hasher.finalize().into());
         Ok(guard)
     }
 
     /// Atomically move a spooled blob into `objects/` as `kind` and fsync the
-    /// directory. Blocking: call from `spawn_blocking` in async code.
+    /// directory (when strict durability is enabled). Blocking: call from
+    /// `spawn_blocking` in async code.
     pub fn commit(&self, mut spooled: SpooledBlob, kind: BlobKind) -> io::Result<BlobHash> {
         let hash = spooled.hash;
         let target = self.path_of(&hash, kind);
@@ -284,13 +305,17 @@ impl FsBlobStore {
             // Another committer may have renamed but not yet fsynced; make the
             // entry durable before we report success. Dropping `spooled`
             // removes our temp file.
-            sync_ancestors(parent)?;
+            if self.strict_sync {
+                sync_ancestors(parent)?;
+            }
             return Ok(hash);
         }
         fs::create_dir_all(parent)?;
         fs::rename(&spooled.path, &target)?;
         spooled.committed = true;
-        sync_ancestors(parent)?;
+        if self.strict_sync {
+            sync_ancestors(parent)?;
+        }
         Ok(hash)
     }
 

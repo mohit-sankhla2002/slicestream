@@ -26,6 +26,7 @@ use super::frames::{
 };
 use super::{accept_ranges, find, find_instance_data, plain};
 use crate::AppState;
+use crate::frame_cache::{FrameKey, FrameVariant};
 
 const THUMBNAIL_DIM: u32 = 128;
 
@@ -418,11 +419,66 @@ impl std::fmt::Display for RenderError {
     }
 }
 
+fn norm_f64_bits(v: f64) -> u64 {
+    if v == 0.0 {
+        0.0f64.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
+
+fn rendered_cache_key(reader: &FrameReader, number: u32, opts: &RenderOptions) -> Option<FrameKey> {
+    if opts.palette.is_some() || opts.planar_configuration != 0 {
+        return None;
+    }
+    if matches!(reader.source, super::frames::Source::Parse) {
+        return None;
+    }
+    let frame = number.checked_sub(1)?;
+    let format = match opts.format {
+        RenderedFormat::Jpeg => 0u8,
+        RenderedFormat::Png => 1u8,
+    };
+    let window = opts
+        .window
+        .map(|w| (norm_f64_bits(w.center), norm_f64_bits(w.width)));
+    let viewport = opts.viewport.map(|vp| {
+        let crop = vp.crop.map(|(x, y, w, h)| {
+            (
+                norm_f64_bits(x),
+                norm_f64_bits(y),
+                norm_f64_bits(w),
+                norm_f64_bits(h),
+            )
+        });
+        (vp.vw, vp.vh, opts.preserve_aspect, crop)
+    });
+    Some(FrameKey::new(
+        reader.blob.0,
+        frame,
+        FrameVariant::Rendered {
+            format,
+            quality: opts.quality,
+            window,
+            viewport,
+        },
+    ))
+}
+
 async fn render_one(
     reader: &Arc<FrameReader>,
     number: u32,
     opts: RenderOptions,
 ) -> Result<Bytes, RenderError> {
+    let cached = reader
+        .cache
+        .as_ref()
+        .and_then(|c| Some((c, rendered_cache_key(reader, number, &opts)?)));
+    if let Some((c, key)) = &cached
+        && let Some(hit) = c.cache.get(key)
+    {
+        return Ok(hit);
+    }
     let raw = reader.read(number).await.map_err(RenderError::Read)?;
     let info_cloned = reader.info.clone();
     let rendered =
@@ -443,7 +499,11 @@ async fn render_one(
         .await
         .map_err(|e| RenderError::Read(ReadError::Frame(join_failed(e))))?
         .map_err(RenderError::Codec)?;
-    Ok(Bytes::from(rendered))
+    let bytes = Bytes::from(rendered);
+    if let Some((c, key)) = cached {
+        c.cache.insert(key, Some(&c.sop), bytes.clone());
+    }
+    Ok(bytes)
 }
 
 fn codec_error(e: CodecError) -> Response {

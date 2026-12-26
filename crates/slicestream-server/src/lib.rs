@@ -733,6 +733,7 @@ async fn handle_pg_event(
             }
             catalog.invalidate_series(&series_uid).await;
             frame_cache.invalidate_instance(&sop_uid);
+            ingestor.bump_content_version();
             ingestor.broadcast_remote_change(series_uid);
         }
         PgClusterEvent::StudyStable {

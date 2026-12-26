@@ -27,7 +27,8 @@ pub use blob::{BlobHash, BlobKind, FsBlobStore, SpoolError, SpooledBlob, TempBlo
 pub use blob_store::{BlobStore, LocalBlob};
 pub use cache::{CacheStats, TieredCache};
 pub use config::{
-    IndexBackend, IndexConfig, ObjectStoreConfig, StorageBackend, StorageConfig, TieredCacheConfig,
+    IndexBackend, IndexConfig, ObjectStoreConfig, StorageBackend, StorageConfig, StorageDurability,
+    TieredCacheConfig,
 };
 pub use derived::{CopyFrame, CopyFrames, CopyState};
 pub use frames::FrameTable;

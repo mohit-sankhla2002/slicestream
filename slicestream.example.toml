@@ -2,6 +2,7 @@
 root = "storage"                 # tmp/, objects/, index.sqlite, LOCK live here
 max_instance_bytes = 2147483648  # 2 GiB
 on_duplicate = "keep"            # keep | overwrite
+durability = "strict"            # strict (per-blob fsync + SQLite FULL) | relaxed (SQLite WAL NORMAL)
 backend = "filesystem"           # filesystem | s3 | gcs | azure | memory
 
 # Object storage settings used when [storage] backend is s3, gcs, azure, or memory.

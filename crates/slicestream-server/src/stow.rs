@@ -111,6 +111,15 @@ pub(crate) fn remote_addr(ext: &Extensions) -> Option<SocketAddr> {
     ext.get::<ConnectInfo<SocketAddr>>().map(|c| c.0)
 }
 
+/// Maximum number of STOW-RS parts finishing spooling, scanning, and committing
+/// concurrently within one multipart request.
+const STOW_PIPELINE_CONCURRENCY: usize = 8;
+
+enum PendingPart {
+    Immediate(PartResult),
+    Inflight(tokio::task::JoinHandle<PartResult>),
+}
+
 /// Shared STOW-RS implementation. `study`, if given, must match every part's
 /// Study Instance UID (mismatches fail with 0xC409).
 pub async fn stow_inner(
@@ -131,16 +140,58 @@ pub async fn stow_inner(
         Constraints::new().size_limit(SizeLimit::new().whole_stream(state.http.max_request_bytes));
     let mut multipart = Multipart::with_constraints(body.into_data_stream(), boundary, constraints);
 
-    let mut results = Vec::new();
+    let sem = Arc::new(tokio::sync::Semaphore::new(STOW_PIPELINE_CONCURRENCY));
+    let mut pending: Vec<PendingPart> = Vec::new();
     loop {
         let field = match multipart.next_field().await {
             Ok(Some(f)) => f,
             Ok(None) => break,
-            Err(e) => return multipart_error(e),
+            Err(e) => {
+                // Drain in-flight parts cleanly before reporting the framing error.
+                for item in pending {
+                    if let PendingPart::Inflight(h) = item {
+                        let _ = h.await;
+                    }
+                }
+                return multipart_error(e);
+            }
         };
-        match ingest_part(state, field, study.as_deref(), remote).await {
-            Ok(r) => results.push(r),
-            Err(e) => return multipart_error(e),
+        match spool_part(state, field).await {
+            Ok(Ok(temp)) => {
+                let permit = Arc::clone(&sem)
+                    .acquire_owned()
+                    .await
+                    .expect("semaphore not closed");
+                let ingestor = Arc::clone(&state.ingestor);
+                let study_owned = study.clone();
+                pending.push(PendingPart::Inflight(tokio::spawn(async move {
+                    let _permit = permit;
+                    finish_and_ingest(ingestor, temp, study_owned, remote).await
+                })));
+            }
+            Ok(Err(failed)) => pending.push(PendingPart::Immediate(failed)),
+            Err(e) => {
+                for item in pending {
+                    if let PendingPart::Inflight(h) = item {
+                        let _ = h.await;
+                    }
+                }
+                return multipart_error(e);
+            }
+        }
+    }
+
+    let mut results = Vec::with_capacity(pending.len());
+    for item in pending {
+        match item {
+            PendingPart::Immediate(r) => results.push(r),
+            PendingPart::Inflight(h) => match h.await {
+                Ok(r) => results.push(r),
+                Err(e) => {
+                    tracing::error!(error = %e, "STOW-RS ingest task panicked");
+                    results.push(PartResult::failed(REASON_OUT_OF_RESOURCES));
+                }
+            },
         }
     }
 
@@ -160,20 +211,18 @@ pub async fn stow_inner(
         .into_response()
 }
 
-/// Spool one part and ingest it. `Err` only for multipart framing / transport
-/// errors, which abort the whole request.
-async fn ingest_part(
+/// Stream one multipart field into a [`TempBlob`]. `Err` only for multipart
+/// framing / transport errors, which abort the whole request.
+async fn spool_part(
     state: &AppState,
     mut field: Field<'_>,
-    study: Option<&str>,
-    remote: Option<SocketAddr>,
-) -> Result<PartResult, multer::Error> {
+) -> Result<Result<TempBlob, PartResult>, multer::Error> {
     let is_dicom = field
         .content_type()
         .is_some_and(|m| m.essence_str() == APPLICATION_DICOM);
     if !is_dicom {
         // Dropping the field lets multer skip the rest of its data.
-        return Ok(PartResult::failed(REASON_CANNOT_UNDERSTAND));
+        return Ok(Err(PartResult::failed(REASON_CANNOT_UNDERSTAND)));
     }
 
     let mut temp: Option<TempBlob> = match state.ingestor.create_temp() {
@@ -197,30 +246,39 @@ async fn ingest_part(
             temp = None;
         }
     }
-    let Some(temp) = temp else {
-        return Ok(PartResult::failed(reason));
-    };
+    match temp {
+        Some(t) => Ok(Ok(t)),
+        None => Ok(Err(PartResult::failed(reason))),
+    }
+}
+
+/// Flush/fsync `temp` and ingest it into storage.
+async fn finish_and_ingest(
+    ingestor: Arc<slicestream_store::Ingestor>,
+    temp: TempBlob,
+    study: Option<String>,
+    remote: Option<SocketAddr>,
+) -> PartResult {
     let spooled = match temp.finish().await {
         Ok(s) => s,
         Err(e) => {
             let e = IngestError::from(e);
             tracing::error!(error = %e, "spool finish failed");
-            return Ok(PartResult::from_error(&e));
+            return PartResult::from_error(&e);
         }
     };
     let expect = Expectations {
-        study_instance_uid: study.map(str::to_owned),
+        study_instance_uid: study,
         ..Expectations::default()
     };
-    match state
-        .ingestor
+    match ingestor
         .ingest(spooled, IngestSource::Http { remote }, expect)
         .await
     {
-        Ok(stored) => Ok(PartResult::Stored(stored)),
+        Ok(stored) => PartResult::Stored(stored),
         Err(e) => {
             log_ingest_error(&e.error);
-            Ok(PartResult::from_failure(&e))
+            PartResult::from_failure(&e)
         }
     }
 }

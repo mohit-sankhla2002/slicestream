@@ -41,6 +41,8 @@ pub struct ProdState {
     pub audit: crate::audit::AuditLog,
     /// In-memory LRU cache of frame bytes (`[frame_cache]`).
     pub frame_cache: crate::frame_cache::FrameCache,
+    /// Sharded in-memory cache of WADO-RS instance metadata + frame tables.
+    pub instance_cache: crate::frame_cache::InstanceLookupCache,
     /// Prometheus registry and `/metrics` switch (`[metrics]`).
     pub prometheus: crate::prometheus::Prometheus,
     /// Verified frame compression policy and telemetry (`[compression]`).
@@ -58,6 +60,7 @@ impl ProdState {
             ),
             audit: crate::audit::AuditLog::new(&config.audit, &config.storage.root),
             frame_cache: crate::frame_cache::FrameCache::new(&config.frame_cache),
+            instance_cache: crate::frame_cache::InstanceLookupCache::new(),
             prometheus: crate::prometheus::Prometheus::from_config(&config.metrics),
             compression: crate::compression::CompressionPolicy::new(&config.compression),
         })

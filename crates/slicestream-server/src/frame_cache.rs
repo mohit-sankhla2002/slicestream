@@ -20,14 +20,21 @@
 //! mutex.
 
 use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use axum::body::Bytes;
 use serde::{Deserialize, Serialize};
 use slicestream_core::{Frame, Series};
-use slicestream_store::Ingestor;
+use slicestream_store::{Ingestor, InstanceRef, StoredData};
 use tokio::sync::broadcast::error::RecvError;
+
+/// Number of hash-partitioned LRU shards used when `max_bytes >= SHARD_MIN_BYTES`.
+const NUM_SHARDS: usize = 16;
+/// Minimum total budget required to shard the cache (keeps small unit-test
+/// budgets on a single exact global LRU).
+const SHARD_MIN_BYTES: u64 = 1 << 20;
 
 /// Bookkeeping bytes charged per entry on top of the value length.
 pub const ENTRY_OVERHEAD: u64 = 160;
@@ -69,6 +76,16 @@ pub enum FrameVariant {
     Transcoded {
         transfer_syntax: &'static str,
         swapped: bool,
+    },
+    /// Rendered JPEG/PNG image produced by `/rendered` or `/thumbnail`.
+    Rendered {
+        /// `0` = JPEG, `1` = PNG.
+        format: u8,
+        quality: u8,
+        /// Optional explicit VOI window `(center.to_bits(), width.to_bits())`.
+        window: Option<(u64, u64)>,
+        /// Optional viewport `(vw, vh, preserve_aspect, crop_bits)`.
+        viewport: Option<(u32, u32, bool, Option<(u64, u64, u64, u64)>)>,
     },
 }
 
@@ -231,9 +248,15 @@ impl Lru {
 
     /// Insert or replace; returns how many entries were evicted, or `None`
     /// when the value is too large to cache.
-    fn insert(&mut self, key: FrameKey, owner: Option<&str>, value: Bytes) -> Option<u64> {
+    fn insert(
+        &mut self,
+        key: FrameKey,
+        owner: Option<&str>,
+        value: Bytes,
+        max_entry_bytes: u64,
+    ) -> Option<u64> {
         let cost = value.len() as u64 + ENTRY_OVERHEAD;
-        if cost > self.max_bytes / 8 {
+        if cost > max_entry_bytes {
             return None;
         }
         if let Some(&slot) = self.map.get(&key) {
@@ -302,8 +325,9 @@ impl Lru {
 }
 
 struct Inner {
-    lru: Mutex<Lru>,
+    shards: Box<[Mutex<Lru>]>,
     max_bytes: u64,
+    max_entry_bytes: u64,
     hits: AtomicU64,
     misses: AtomicU64,
     evictions: AtomicU64,
@@ -311,10 +335,21 @@ struct Inner {
 }
 
 impl Inner {
-    fn lock(&self) -> MutexGuard<'_, Lru> {
+    fn shard_for(&self, key: &FrameKey) -> &Mutex<Lru> {
+        if self.shards.len() == 1 {
+            return &self.shards[0];
+        }
+        // Mix blob bytes + frame index for fast, well-distributed sharding.
+        let mut h = DefaultHasher::new();
+        key.blob.hash(&mut h);
+        key.frame.hash(&mut h);
+        &self.shards[(h.finish() as usize) % self.shards.len()]
+    }
+
+    fn lock_shard<'a>(&self, shard: &'a Mutex<Lru>) -> MutexGuard<'a, Lru> {
         // A panic while holding the lock cannot leave the list torn in a
         // way that matters more than losing the cache; keep serving.
-        self.lru.lock().unwrap_or_else(|e| e.into_inner())
+        shard.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -349,10 +384,25 @@ impl FrameCache {
         if max_bytes == 0 {
             return FrameCache::disabled();
         }
+        let n_shards = if max_bytes >= SHARD_MIN_BYTES {
+            NUM_SHARDS
+        } else {
+            1
+        };
+        let per_shard = max_bytes / n_shards as u64;
+        let rem = max_bytes % n_shards as u64;
+        let shards: Box<[Mutex<Lru>]> = (0..n_shards)
+            .map(|i| {
+                let budget = per_shard + u64::from((i as u64) < rem);
+                Mutex::new(Lru::new(budget))
+            })
+            .collect();
+        let max_entry_bytes = (max_bytes / 8).min(per_shard);
         FrameCache {
             inner: Some(Arc::new(Inner {
-                lru: Mutex::new(Lru::new(max_bytes)),
+                shards,
                 max_bytes,
+                max_entry_bytes,
                 hits: AtomicU64::new(0),
                 misses: AtomicU64::new(0),
                 evictions: AtomicU64::new(0),
@@ -373,7 +423,7 @@ impl FrameCache {
     /// The cached bytes for `key`, marking them most recently used.
     pub fn get(&self, key: &FrameKey) -> Option<Bytes> {
         let inner = self.inner.as_ref()?;
-        let found = inner.lock().get(key);
+        let found = inner.lock_shard(inner.shard_for(key)).get(key);
         let counter = if found.is_some() {
             &inner.hits
         } else {
@@ -391,7 +441,10 @@ impl FrameCache {
         let Some(inner) = &self.inner else {
             return false;
         };
-        let res = inner.lock().insert(key, owner, value);
+        let shard = inner.shard_for(&key);
+        let res = inner
+            .lock_shard(shard)
+            .insert(key, owner, value, inner.max_entry_bytes);
         match res {
             Some(evicted) => {
                 inner.inserts.fetch_add(1, Ordering::Relaxed);
@@ -407,7 +460,11 @@ impl FrameCache {
     /// Drop every entry recorded under `sop_uid`; returns how many.
     pub fn invalidate_instance(&self, sop_uid: &str) -> usize {
         match &self.inner {
-            Some(inner) => inner.lock().invalidate_owner(sop_uid),
+            Some(inner) => inner
+                .shards
+                .iter()
+                .map(|s| inner.lock_shard(s).invalidate_owner(sop_uid))
+                .sum(),
             None => 0,
         }
     }
@@ -415,7 +472,9 @@ impl FrameCache {
     /// Drop every entry (counters are kept).
     pub fn clear(&self) {
         if let Some(inner) = &self.inner {
-            inner.lock().clear();
+            for s in inner.shards.iter() {
+                inner.lock_shard(s).clear();
+            }
         }
     }
 
@@ -424,10 +483,13 @@ impl FrameCache {
         let Some(inner) = &self.inner else {
             return FrameCacheStats::default();
         };
-        let (entries, bytes) = {
-            let lru = inner.lock();
-            (lru.map.len() as u64, lru.bytes)
-        };
+        let mut entries = 0u64;
+        let mut bytes = 0u64;
+        for s in inner.shards.iter() {
+            let lru = inner.lock_shard(s);
+            entries += lru.map.len() as u64;
+            bytes += lru.bytes;
+        }
         FrameCacheStats {
             entries,
             bytes,
@@ -465,6 +527,105 @@ impl FrameCache {
                 }
             }
         });
+    }
+}
+
+/// Bounded, sharded in-memory cache of `(study, series, sop) -> (InstanceRef, Option<StoredData>)`
+/// used by hot WADO-RS frame/rendered/bulk lookups to avoid per-request database
+/// round-trips. Entries are stamped with [`Ingestor::content_version`] so any
+/// overwrite, background scan completion, or cross-replica PostgreSQL event
+/// automatically invalidates stale entries without a race window.
+#[derive(Clone)]
+pub struct InstanceLookupCache {
+    shards: Arc<[Mutex<InstanceShard>]>,
+}
+
+const INSTANCE_CACHE_SHARDS: usize = 16;
+const INSTANCE_CACHE_PER_SHARD_CAP: usize = 256;
+
+#[derive(Default)]
+struct InstanceShard {
+    version: u64,
+    entries: HashMap<u64, InstanceEntry>,
+}
+
+struct InstanceEntry {
+    study: String,
+    series: String,
+    sop: String,
+    value: Arc<(InstanceRef, Option<StoredData>)>,
+}
+
+impl Default for InstanceLookupCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl InstanceLookupCache {
+    pub fn new() -> Self {
+        let shards = (0..INSTANCE_CACHE_SHARDS)
+            .map(|_| Mutex::new(InstanceShard::default()))
+            .collect();
+        Self { shards }
+    }
+
+    fn key_hash(study: &str, series: &str, sop: &str) -> u64 {
+        let mut h = DefaultHasher::new();
+        study.hash(&mut h);
+        0xffu8.hash(&mut h);
+        series.hash(&mut h);
+        0xffu8.hash(&mut h);
+        sop.hash(&mut h);
+        h.finish()
+    }
+
+    pub fn get(
+        &self,
+        study: &str,
+        series: &str,
+        sop: &str,
+        version: u64,
+    ) -> Option<Arc<(InstanceRef, Option<StoredData>)>> {
+        let hash = Self::key_hash(study, series, sop);
+        let shard = self.shards[(hash as usize) % self.shards.len()]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if shard.version != version {
+            return None;
+        }
+        shard.entries.get(&hash).and_then(|e| {
+            (e.study == study && e.series == series && e.sop == sop).then(|| Arc::clone(&e.value))
+        })
+    }
+
+    pub fn insert(
+        &self,
+        study: String,
+        series: String,
+        sop: String,
+        version: u64,
+        value: (InstanceRef, Option<StoredData>),
+    ) {
+        let hash = Self::key_hash(&study, &series, &sop);
+        let mut shard = self.shards[(hash as usize) % self.shards.len()]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if shard.version != version {
+            shard.entries.clear();
+            shard.version = version;
+        } else if shard.entries.len() >= INSTANCE_CACHE_PER_SHARD_CAP {
+            shard.entries.clear();
+        }
+        shard.entries.insert(
+            hash,
+            InstanceEntry {
+                study,
+                series,
+                sop,
+                value: Arc::new(value),
+            },
+        );
     }
 }
 
@@ -796,22 +957,24 @@ mod tests {
         assert!(s.bytes <= max, "{s:?}");
         assert_eq!(s.hits + s.misses, 16 * 2000);
         assert!(s.hits > 0 && s.evictions > 0, "{s:?}");
-        // The list, map and owner index agree.
+        // The list, map and owner index agree across all shards.
         let inner = c.inner.as_ref().unwrap();
-        let lru = inner.lock();
-        let mut walked = 0;
-        let mut bytes = 0;
-        let mut slot = lru.head;
-        while slot != NIL {
-            let n = lru.node(slot);
-            assert_eq!(lru.map.get(&n.key), Some(&slot));
-            bytes += n.cost();
-            walked += 1;
-            slot = n.next;
+        for shard in inner.shards.iter() {
+            let lru = inner.lock_shard(shard);
+            let mut walked = 0;
+            let mut bytes = 0;
+            let mut slot = lru.head;
+            while slot != NIL {
+                let n = lru.node(slot);
+                assert_eq!(lru.map.get(&n.key), Some(&slot));
+                bytes += n.cost();
+                walked += 1;
+                slot = n.next;
+            }
+            assert_eq!(walked, lru.map.len());
+            assert_eq!(bytes, lru.bytes);
+            let owned: usize = lru.owners.values().map(HashSet::len).sum();
+            assert_eq!(owned, walked);
         }
-        assert_eq!(walked, lru.map.len());
-        assert_eq!(bytes, lru.bytes);
-        let owned: usize = lru.owners.values().map(HashSet::len).sum();
-        assert_eq!(owned, walked);
     }
 }

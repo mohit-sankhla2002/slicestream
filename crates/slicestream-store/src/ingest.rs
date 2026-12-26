@@ -384,6 +384,9 @@ pub(crate) struct Shared {
     remote_changes: broadcast::Sender<String>,
     replica_id: String,
     stats: crate::stats::Stats,
+    /// Monotonic counter bumped whenever an existing instance's blob or scan
+    /// data changes (overwrite, background scan, or remote PG invalidation).
+    content_version: std::sync::atomic::AtomicU64,
     /// Serializes commit → upsert → cleanup per SOP Instance UID (striped).
     /// Identical bytes imply the same SOP Instance UID, so every operation
     /// that can create, reference or delete a given blob is serialized here;
@@ -530,6 +533,8 @@ impl Shared {
                 (existing, true, false)
             }
             UpsertOutcome::Replaced { previous } => {
+                self.content_version
+                    .fetch_add(1, std::sync::atomic::Ordering::Release);
                 if previous != new_blob {
                     self.discard_unreferenced(previous, BlobKind::Dicom).await;
                 }
@@ -621,6 +626,8 @@ impl Shared {
             Ok(Ok(scan)) => match self.index.write_scan(id, &blob, &scan).await {
                 Ok(written) => {
                     if written {
+                        self.content_version
+                            .fetch_add(1, std::sync::atomic::Ordering::Release);
                         // No receivers is fine.
                         let _ = self.events.send(StoredEvent {
                             series_instance_uid: scan.header.series_instance_uid,
@@ -817,6 +824,7 @@ impl Ingestor {
             remote_changes,
             replica_id,
             stats: Default::default(),
+            content_version: std::sync::atomic::AtomicU64::new(0),
             locks,
             copy_queue: Default::default(),
             copy_inflight: Default::default(),
@@ -1018,6 +1026,22 @@ impl Ingestor {
     /// Snapshot of the ingest counters and 60 s latency percentiles.
     pub fn stats(&self) -> crate::stats::IngestStats {
         self.shared.stats.snapshot()
+    }
+
+    /// Monotonic generation bumped when an existing instance is replaced or
+    /// its background scan completes.
+    pub fn content_version(&self) -> u64 {
+        self.shared
+            .content_version
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Record an external content mutation (e.g. a cross-replica PostgreSQL
+    /// `LISTEN/NOTIFY` event) so read-through instance metadata caches refresh.
+    pub fn bump_content_version(&self) {
+        self.shared
+            .content_version
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 
     async fn ingest_inner(

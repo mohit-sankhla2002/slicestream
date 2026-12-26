@@ -492,38 +492,198 @@ fn apply_viewport(
     Ok((out_w, out_h, out))
 }
 
+/// Direct 8-bit or 16-bit native monochrome windowing via a precomputed LUT,
+/// avoiding the intermediate `Vec<i32>` allocation and per-pixel `f64` math.
+/// Returns `Ok(Some((w, h, pixels)))` when the fast path applies, or `Ok(None)`
+/// to fall back to the general decoder.
+fn try_render_native_monochrome_lut(
+    frame_bytes: &[u8],
+    info: &FrameInfo,
+    window_override: Option<WindowOverride>,
+) -> Result<Option<(u32, u32, Vec<u8>)>, CodecError> {
+    if info.samples_per_pixel != 1 || info.photometric_interpretation.trim() == "PALETTE COLOR" {
+        return Ok(None);
+    }
+    let big_endian = match info.transfer_syntax.as_str() {
+        "1.2.840.10008.1.2" | "1.2.840.10008.1.2.1" => false,
+        "1.2.840.10008.1.2.2" => true,
+        _ => return Ok(None),
+    };
+    if !matches!(info.bits_allocated, 8 | 16) {
+        return Ok(None);
+    }
+    if info.rows == 0 || info.columns == 0 {
+        return Err(CodecError::BadFrame("empty frame".into()));
+    }
+    let pixel_count = u64::from(info.rows) * u64::from(info.columns);
+    if pixel_count > MAX_PIXELS {
+        return Err(CodecError::BadFrame(format!(
+            "{} x {} exceeds {MAX_PIXELS} pixels",
+            info.columns, info.rows
+        )));
+    }
+    let bps = usize::from(info.bits_allocated / 8);
+    let expected = pixel_count as usize * bps;
+    if frame_bytes.len() != expected {
+        return Err(CodecError::BadFrame(format!(
+            "expected {expected} pixel bytes, got {}",
+            frame_bytes.len()
+        )));
+    }
+
+    let bits = if info.bits_stored > 0 && info.bits_stored <= info.bits_allocated {
+        info.bits_stored
+    } else {
+        info.bits_allocated
+    };
+    let signed = info.pixel_representation == 1;
+    let mask = ((1u32 << bits) - 1) as usize;
+    let sign_bit = 1usize << (bits - 1);
+    let sign_sub = 1i32 << bits;
+
+    let slope = if info.rescale_slope.is_finite() {
+        info.rescale_slope
+    } else {
+        1.0
+    };
+    let intercept = if info.rescale_intercept.is_finite() {
+        info.rescale_intercept
+    } else {
+        0.0
+    };
+    let explicit = window_override
+        .filter(|w| w.center.is_finite() && w.width.is_finite() && w.width > 0.0)
+        .map(|w| (w.center, w.width))
+        .or_else(|| match (info.window_center, info.window_width) {
+            (Some(c), Some(w)) if c.is_finite() && w.is_finite() && w > 0.0 => Some((c, w)),
+            _ => None,
+        });
+    let invert = info.photometric_interpretation == "MONOCHROME1";
+
+    let decode_idx = |idx: usize| -> i32 {
+        if signed && (idx & sign_bit) != 0 {
+            idx as i32 - sign_sub
+        } else {
+            idx as i32
+        }
+    };
+
+    // Determine (low, span) in rescaled space, matching `apply_grayscale_lut`.
+    let (low, span) = if let Some((center, width)) = explicit {
+        (center - width * 0.5, width)
+    } else {
+        let (min_s, max_s) = if bps == 1 {
+            let mut mn = i32::MAX;
+            let mut mx = i32::MIN;
+            for &b in frame_bytes {
+                let s = decode_idx(usize::from(b) & mask);
+                if s < mn {
+                    mn = s;
+                }
+                if s > mx {
+                    mx = s;
+                }
+            }
+            (mn, mx)
+        } else {
+            let mut mn = i32::MAX;
+            let mut mx = i32::MIN;
+            for chunk in frame_bytes.chunks_exact(2) {
+                let word = if big_endian {
+                    u16::from_be_bytes([chunk[0], chunk[1]])
+                } else {
+                    u16::from_le_bytes([chunk[0], chunk[1]])
+                };
+                let s = decode_idx(usize::from(word) & mask);
+                if s < mn {
+                    mn = s;
+                }
+                if s > mx {
+                    mx = s;
+                }
+            }
+            (mn, mx)
+        };
+        let a = f64::from(min_s) * slope + intercept;
+        let b = f64::from(max_s) * slope + intercept;
+        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+        (lo, hi - lo)
+    };
+
+    let (width, height) = (u32::from(info.columns), u32::from(info.rows));
+    if !span.is_finite() || span <= f64::EPSILON {
+        let val = if invert { 255u8 } else { 0u8 };
+        return Ok(Some((width, height, vec![val; pixel_count as usize])));
+    }
+
+    let lut_len = 1usize << bits;
+    let mut lut = vec![0u8; lut_len];
+    for (idx, slot) in lut.iter_mut().enumerate() {
+        let rescaled = f64::from(decode_idx(idx)) * slope + intercept;
+        let mapped = (((rescaled - low) * 255.0) / span)
+            .round()
+            .clamp(0.0, 255.0) as u8;
+        *slot = if invert { 255 - mapped } else { mapped };
+    }
+
+    let mut out = Vec::with_capacity(pixel_count as usize);
+    if bps == 1 {
+        for &b in frame_bytes {
+            out.push(lut[usize::from(b) & mask]);
+        }
+    } else if big_endian {
+        for chunk in frame_bytes.chunks_exact(2) {
+            let word = u16::from_be_bytes([chunk[0], chunk[1]]);
+            out.push(lut[usize::from(word) & mask]);
+        }
+    } else {
+        for chunk in frame_bytes.chunks_exact(2) {
+            let word = u16::from_le_bytes([chunk[0], chunk[1]]);
+            out.push(lut[usize::from(word) & mask]);
+        }
+    }
+
+    Ok(Some((width, height, out)))
+}
+
 /// Render a DICOM frame (native, RLE, JPEG, JPEG-LS, or HTJ2K) to PNG or JPEG.
 pub fn render_frame(
     frame_bytes: &[u8],
     info: &FrameInfo,
     opts: &RenderOptions,
 ) -> Result<Vec<u8>, CodecError> {
-    let planar = opts.planar_configuration == 1;
-    let decoded = decode_frame_pixels(frame_bytes, info, planar)?;
-    let (src_w, src_h, is_rgb, pixels_8bit) = match decoded {
-        DecodedPixels::Gray {
-            width,
-            height,
-            samples,
-        } => {
-            if info.photometric_interpretation.trim() == "PALETTE COLOR" {
-                let lut = opts.palette.as_ref().ok_or_else(|| {
-                    CodecError::BadFrame(
-                        "PALETTE COLOR frame requires RenderOptions::palette".into(),
-                    )
-                })?;
-                let rgb = palette_to_rgb8(&samples, lut);
-                (width, height, true, rgb)
-            } else {
-                let windowed = apply_grayscale_lut(&samples, info, opts.window);
-                (width, height, false, windowed)
+    let (src_w, src_h, is_rgb, pixels_8bit) = if let Some((w, h, windowed)) =
+        try_render_native_monochrome_lut(frame_bytes, info, opts.window)?
+    {
+        (w, h, false, windowed)
+    } else {
+        let planar = opts.planar_configuration == 1;
+        let decoded = decode_frame_pixels(frame_bytes, info, planar)?;
+        match decoded {
+            DecodedPixels::Gray {
+                width,
+                height,
+                samples,
+            } => {
+                if info.photometric_interpretation.trim() == "PALETTE COLOR" {
+                    let lut = opts.palette.as_ref().ok_or_else(|| {
+                        CodecError::BadFrame(
+                            "PALETTE COLOR frame requires RenderOptions::palette".into(),
+                        )
+                    })?;
+                    let rgb = palette_to_rgb8(&samples, lut);
+                    (width, height, true, rgb)
+                } else {
+                    let windowed = apply_grayscale_lut(&samples, info, opts.window);
+                    (width, height, false, windowed)
+                }
             }
+            DecodedPixels::Rgb {
+                width,
+                height,
+                pixels,
+            } => (width, height, true, pixels),
         }
-        DecodedPixels::Rgb {
-            width,
-            height,
-            pixels,
-        } => (width, height, true, pixels),
     };
 
     let channels = if is_rgb { 3 } else { 1 };
@@ -597,7 +757,7 @@ mod tests {
             let mut hasher = Hasher::new();
             hasher.update(ctype);
             hasher.update(data);
-            assert_eq!(crc, hasher.finalize(), "CRC mismatch for {:?}", ctype);
+            assert_eq!(crc, hasher.finalize(), "CRC mismatch for {ctype:?}");
 
             match ctype {
                 b"IHDR" => {
