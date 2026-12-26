@@ -584,6 +584,9 @@ pub fn classify(method: &Method, path: &str) -> Option<Classified> {
         ["api", "studies", study] if read => {
             Some(Classified::new(InstancesAccessed, Read).uids(Some(study), None, None))
         }
+        ["api", "studies", study, "anonymize"] | ["api", "studies", study, "modify"] if post => {
+            Some(Classified::new(InstancesTransferred, Create).uids(Some(study), None, None))
+        }
         ["ws", "series", series, ..] if read => {
             Some(Classified::new(InstancesAccessed, Read).uids(None, Some(series), None))
         }

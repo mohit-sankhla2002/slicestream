@@ -289,6 +289,15 @@ pub fn is_stream_route(path: &str) -> bool {
     matches!(segs.as_slice(), ["api", "series", uid, "stream"] if !uid.is_empty())
 }
 
+/// Whether `path` is `/api/studies/{study}/anonymize` or `/api/studies/{study}/modify`.
+fn is_study_transform_route(path: &str) -> bool {
+    let segs: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    matches!(
+        segs.as_slice(),
+        ["api", "studies", study, "anonymize" | "modify"] if !study.is_empty()
+    )
+}
+
 /// The route policy: what `method` on `path` requires.
 pub fn required_access(
     method: &Method,
@@ -319,7 +328,8 @@ pub fn required_access(
         }
         let ingest = under(path, "/dicom-web/studies")
             || path == "/api/instances"
-            || path == "/api/archives";
+            || path == "/api/archives"
+            || is_study_transform_route(path);
         if method == Method::POST && ingest {
             return Access::Role(Role::Writer);
         }
@@ -1349,6 +1359,9 @@ roles = ["reader", "writer"]
             (&p, "/dicom-web/studies/1.2.3", true, true, Role(Writer)),
             (&p, "/api/instances", true, true, Role(Writer)),
             (&p, "/api/archives", true, true, Role(Writer)),
+            (&p, "/api/studies/1.2.3/anonymize", true, true, Role(Writer)),
+            (&p, "/api/studies/1.2.3/modify", true, true, Role(Writer)),
+            (&p, "/api/studies//anonymize", true, true, Role(Admin)),
             (&p, "/api/series", true, true, Role(Admin)),
             (
                 &Method::DELETE,

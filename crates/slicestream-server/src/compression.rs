@@ -5,7 +5,7 @@
 //! [`slicestream_codec::compress_frame_verified`], and records atomic frame
 //! and byte counters for Prometheus exposition.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -15,6 +15,12 @@ use slicestream_codec::{
     compress_frame_verified,
 };
 use slicestream_core::FrameInfo;
+use slicestream_store::{BlobHash, BlobKind, Ingestor, InstanceRef, Scope};
+use tokio::sync::broadcast::error::RecvError;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+
+const EXPLICIT_BIG_ENDIAN: &str = "1.2.840.10008.1.2.2";
 
 /// All profile names accepted by `[compression] default_profile` and
 /// `[compression.modality_profiles]`.
@@ -274,6 +280,284 @@ impl CompressionPolicy {
     }
 }
 
+/// Subscribe to ingestor events synchronously and spawn the background
+/// verified-compression worker when `[compression] enabled = true`.
+///
+/// On startup the worker scans all existing eligible uncompressed instances,
+/// then processes newly ingested instances as [`slicestream_store::StoredEvent`]s
+/// arrive. Every eligible native frame is run through
+/// [`CompressionPolicy::compress_frame`] so round-trip verification runs and
+/// the Prometheus compression counters stay up to date.
+pub fn spawn_worker(
+    ingestor: Arc<Ingestor>,
+    policy: CompressionPolicy,
+    shutdown: CancellationToken,
+) -> JoinHandle<()> {
+    // Subscribe synchronously before spawning so events emitted immediately
+    // after startup are never missed.
+    let mut events = ingestor.subscribe();
+
+    tokio::spawn(async move {
+        if !policy.is_enabled() {
+            return;
+        }
+        let mut processed: HashSet<(String, BlobHash)> = HashSet::new();
+        scan_existing(&ingestor, &policy, &mut processed, &shutdown).await;
+
+        while !shutdown.is_cancelled() {
+            tokio::select! {
+                _ = shutdown.cancelled() => break,
+                res = events.recv() => match res {
+                    Ok(ev) => {
+                        process_stored_event(
+                            &ingestor,
+                            &policy,
+                            &ev.series_instance_uid,
+                            &ev.sop_instance_uid,
+                            &mut processed,
+                            &shutdown,
+                        )
+                        .await;
+                    }
+                    Err(RecvError::Lagged(n)) => {
+                        tracing::warn!(
+                            missed = n,
+                            "compression worker lagged; rescanning existing instances"
+                        );
+                        scan_existing(&ingestor, &policy, &mut processed, &shutdown).await;
+                    }
+                    Err(RecvError::Closed) => break,
+                },
+            }
+        }
+        tracing::info!(
+            instances = processed.len(),
+            "compression worker stopped for shutdown"
+        );
+    })
+}
+
+async fn scan_existing(
+    ingestor: &Ingestor,
+    policy: &CompressionPolicy,
+    processed: &mut HashSet<(String, BlobHash)>,
+    shutdown: &CancellationToken,
+) {
+    let series_rows = match ingestor.index().list_series().await {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::warn!(error = %e, "compression worker: list_series failed");
+            return;
+        }
+    };
+    for series in series_rows {
+        if shutdown.is_cancelled() {
+            return;
+        }
+        let scope = Scope::Series(
+            series.study_instance_uid.clone(),
+            series.series_instance_uid.clone(),
+        );
+        let instances = match ingestor.index().find_instances(&scope).await {
+            Ok(list) => list,
+            Err(e) => {
+                tracing::warn!(
+                    series = %series.series_instance_uid,
+                    error = %e,
+                    "compression worker: find_instances failed"
+                );
+                continue;
+            }
+        };
+        for inst in instances {
+            if shutdown.is_cancelled() {
+                return;
+            }
+            compress_instance(
+                ingestor,
+                policy,
+                &inst,
+                series.modality.as_deref(),
+                processed,
+                shutdown,
+            )
+            .await;
+        }
+    }
+}
+
+async fn process_stored_event(
+    ingestor: &Ingestor,
+    policy: &CompressionPolicy,
+    series_uid: &str,
+    sop_uid: &str,
+    processed: &mut HashSet<(String, BlobHash)>,
+    shutdown: &CancellationToken,
+) {
+    let series_rows = match ingestor.index().list_series().await {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::warn!(error = %e, "compression worker: list_series failed");
+            return;
+        }
+    };
+    let Some(series) = series_rows
+        .into_iter()
+        .find(|r| r.series_instance_uid == series_uid)
+    else {
+        return;
+    };
+    let scope = Scope::Instance(
+        series.study_instance_uid,
+        series.series_instance_uid,
+        sop_uid.to_owned(),
+    );
+    let instances = match ingestor.index().find_instances(&scope).await {
+        Ok(list) => list,
+        Err(e) => {
+            tracing::warn!(
+                sop = %sop_uid,
+                error = %e,
+                "compression worker: find_instances failed"
+            );
+            return;
+        }
+    };
+    for inst in instances {
+        if shutdown.is_cancelled() {
+            return;
+        }
+        compress_instance(
+            ingestor,
+            policy,
+            &inst,
+            series.modality.as_deref(),
+            processed,
+            shutdown,
+        )
+        .await;
+    }
+}
+
+async fn compress_instance(
+    ingestor: &Ingestor,
+    policy: &CompressionPolicy,
+    inst: &InstanceRef,
+    modality: Option<&str>,
+    processed: &mut HashSet<(String, BlobHash)>,
+    shutdown: &CancellationToken,
+) {
+    let Some(info) = inst.frame_info.as_ref() else {
+        return;
+    };
+    if info.is_encapsulated() || inst.number_of_frames == 0 {
+        return;
+    }
+    if !processed.insert((inst.sop_uid.clone(), inst.blob)) {
+        return;
+    }
+
+    // Use pre-scanned frame offsets when valid and little-endian; otherwise
+    // fall back to reading from a local copy via `read_frame_bytes`.
+    let frame_table = if info.transfer_syntax != EXPLICIT_BIG_ENDIAN {
+        ingestor
+            .index()
+            .stored_data(inst.id)
+            .await
+            .ok()
+            .flatten()
+            .filter(|d| d.offsets_valid)
+            .and_then(|d| d.frames)
+    } else {
+        None
+    };
+
+    for frame in 0..inst.number_of_frames {
+        if shutdown.is_cancelled() {
+            return;
+        }
+        let raw = match read_native_frame(ingestor, inst, info, frame, frame_table.as_ref()).await {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                tracing::warn!(
+                    sop = %inst.sop_uid,
+                    frame,
+                    error = %e,
+                    "compression worker: failed to read frame"
+                );
+                continue;
+            }
+        };
+
+        let policy_clone = policy.clone();
+        let info_clone = info.clone();
+        let modality_owned = modality.map(str::to_owned);
+        let sop_uid = inst.sop_uid.clone();
+        match tokio::task::spawn_blocking(move || {
+            policy_clone.compress_frame(&info_clone, &raw, modality_owned.as_deref())
+        })
+        .await
+        {
+            Ok(Ok(report)) => {
+                tracing::debug!(
+                    sop = %sop_uid,
+                    frame,
+                    transfer_syntax = report.transfer_syntax,
+                    raw_bytes = report.raw_bytes,
+                    compressed_bytes = report.compressed_bytes,
+                    "verified frame compression complete"
+                );
+            }
+            Ok(Err(e)) => {
+                tracing::warn!(
+                    sop = %sop_uid,
+                    frame,
+                    error = %e,
+                    "verified frame compression failed"
+                );
+            }
+            Err(e) => {
+                tracing::error!(
+                    sop = %sop_uid,
+                    frame,
+                    error = %e,
+                    "compression worker task panicked"
+                );
+            }
+        }
+    }
+}
+
+async fn read_native_frame(
+    ingestor: &Ingestor,
+    inst: &InstanceRef,
+    info: &FrameInfo,
+    frame: u32,
+    frame_table: Option<&slicestream_store::FrameTable>,
+) -> Result<axum::body::Bytes, String> {
+    if let Some(loc) = frame_table.and_then(|t| t.location(frame)) {
+        return ingestor
+            .blobs()
+            .read_frame_at(&inst.blob, BlobKind::Dicom, &loc)
+            .await
+            .map_err(|e| e.to_string());
+    }
+    let local = ingestor
+        .blobs()
+        .local_file(&inst.blob, BlobKind::Dicom)
+        .await
+        .map_err(|e| e.to_string())?;
+    let info_clone = info.clone();
+    tokio::task::spawn_blocking(move || {
+        let res = slicestream_core::frame::read_frame_bytes(local.path(), frame, &info_clone);
+        drop(local);
+        res
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -451,6 +735,118 @@ US = "j2k_lossy"
         assert_eq!(
             st.compressed_bytes,
             (r_default.compressed_bytes + r_ct.compressed_bytes + r_us.compressed_bytes) as u64
+        );
+    }
+
+    #[tokio::test]
+    async fn worker_compresses_startup_and_newly_ingested_instances_and_updates_prometheus() {
+        use crate::config::{DicomwebConfig, Htj2kConfig, HttpConfig};
+        use crate::prod::ProdState;
+        use crate::prometheus::{MetricsConfig, Prometheus, render};
+        use crate::{AppState, SeriesCatalog, metrics, phantom};
+        use slicestream_core::SchedulerConfig;
+        use slicestream_store::{Ingestor, StorageConfig};
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        phantom::write_phantom(&src, 3, 32).unwrap();
+
+        let ingestor = Ingestor::open(StorageConfig {
+            root: dir.path().join("store"),
+            ..StorageConfig::default()
+        })
+        .await
+        .unwrap();
+
+        // Seed 1 instance BEFORE spawning the worker (startup scan path).
+        ingestor
+            .import_file(&src.join("IM00001.dcm"))
+            .await
+            .unwrap();
+
+        let mut comp_cfg = CompressionConfig {
+            enabled: true,
+            default_profile: "htj2k_lossless".into(),
+            ..CompressionConfig::default()
+        };
+        comp_cfg
+            .modality_profiles
+            .insert("CT".into(), "jpegls_lossless".into());
+        comp_cfg.validate().unwrap();
+
+        let policy = CompressionPolicy::new(&comp_cfg);
+        let shutdown = CancellationToken::new();
+        let handle = spawn_worker(Arc::clone(&ingestor), policy.clone(), shutdown.clone());
+
+        // Ingest 2 more instances AFTER spawning the worker (live subscribe path).
+        ingestor
+            .import_file(&src.join("IM00002.dcm"))
+            .await
+            .unwrap();
+        ingestor
+            .import_file(&src.join("IM00003.dcm"))
+            .await
+            .unwrap();
+
+        // Wait until all 3 frames have been compressed & verified.
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while policy.stats().frames_compressed < 3 {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("compression worker should compress all 3 frames");
+
+        shutdown.cancel();
+        handle.await.unwrap();
+
+        let stats = policy.stats();
+        assert_eq!(stats.frames_compressed, 3);
+        assert_eq!(stats.frames_failed, 0);
+        assert_eq!(stats.raw_bytes, 3 * 32 * 32 * 2);
+        assert!(stats.compressed_bytes > 0);
+
+        // Verify Prometheus exposition renders all four compression metrics.
+        let prod = Arc::new(ProdState {
+            prometheus: Prometheus::from_config(&MetricsConfig::default()),
+            compression: policy,
+            ..ProdState::default()
+        });
+        let state = AppState {
+            catalog: SeriesCatalog::new(Arc::clone(&ingestor)),
+            ingestor,
+            scheduler: SchedulerConfig::default(),
+            http: HttpConfig::default(),
+            dicomweb: DicomwebConfig::default(),
+            htj2k: Htj2kConfig::default(),
+            metrics: None,
+            gauges: Arc::new(metrics::Gauges::default()),
+            archives: None,
+            prod,
+        };
+        let expo = render(&state).await;
+        assert!(
+            expo.contains("slicestream_compression_frames_total 3\n"),
+            "missing frames_total:\n{expo}"
+        );
+        assert!(
+            expo.contains("slicestream_compression_errors_total 0\n"),
+            "missing errors_total:\n{expo}"
+        );
+        assert!(
+            expo.contains(&format!(
+                "slicestream_compression_raw_bytes_total {}\n",
+                stats.raw_bytes
+            )),
+            "missing raw_bytes_total:\n{expo}"
+        );
+        assert!(
+            expo.contains(&format!(
+                "slicestream_compression_compressed_bytes_total {}\n",
+                stats.compressed_bytes
+            )),
+            "missing compressed_bytes_total:\n{expo}"
         );
     }
 }
