@@ -1113,10 +1113,26 @@ compatibility (see [`PROTOCOL.md`](PROTOCOL.md)).
 ### Container and Helm deployment
 
 A multi-stage distroless non-root `Dockerfile` (UID/GID `65532`) lives at the
-repository root, and a Kubernetes Helm chart (`>= 1.25`, single-replica
-`StatefulSet` matching the single-writer `<root>/LOCK` model, optional
-`Ingress`, DIMSE `LoadBalancer`/`NodePort`, and Prometheus `ServiceMonitor`)
-lives in `deploy/helm/slicestream/`. See [`deploy/README.md`](../deploy/README.md).
+repository root, and a Kubernetes Helm chart (`>= 1.25`) lives in
+`deploy/helm/slicestream/`. The chart supports two deployment modes alongside
+optional `Ingress`, DIMSE `LoadBalancer`/`NodePort`, `NetworkPolicy`,
+`PodDisruptionBudget`, and Prometheus `ServiceMonitor`:
+
+- **Single-replica `StatefulSet` (`workload.kind: statefulset`, default):**
+  matches the single-writer `<root>/LOCK` model for SQLite and local filesystem
+  storage, backed by a `PersistentVolumeClaim` at `/data` (chart validation
+  rejects `replicaCount > 1` or HPA with SQLite or local filesystem blobs).
+- **Stateless `Deployment` + HPA (`workload.kind: deployment`, M8):** pairs a
+  shared PostgreSQL metadata index (`config.storage.index.backend: postgres`,
+  with credentials injected via `SLICESTREAM_DATABASE_URL` from
+  `database.existingSecret`) and remote object storage (`s3`, `gcs`, or
+  `azure`) across multiple active-active replicas. Each pod mounts an ephemeral
+  `emptyDir` at `/data` for local spooling and tiered disk cache, and
+  `HorizontalPodAutoscaler` (`autoscaling.enabled: true`) scales the
+  `Deployment` automatically.
+
+See [`deploy/README.md`](../deploy/README.md) for installation examples and
+chart values.
 
 ## Interoperability testing
 

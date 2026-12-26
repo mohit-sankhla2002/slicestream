@@ -14,9 +14,9 @@ function toUint8Array(data) {
   return null;
 }
 
-async function instantiateWasm(source) {
+async function instantiateWasm(source, fetchInit) {
   if (typeof source === "string" || source instanceof URL) {
-    const response = await fetch(source);
+    const response = await fetch(source, fetchInit);
     if (!response.ok) {
       throw new Error(`failed to fetch HTJ2K WASM (${response.status} ${response.statusText})`);
     }
@@ -42,8 +42,8 @@ async function instantiateWasm(source) {
  * @param {string | URL | ArrayBuffer | ArrayBufferView} [source="./lib/htj2k_decoder.wasm"]
  * @returns {Promise<{ decodeRgba: (codestreamBytes: Uint8Array | ArrayBuffer | ArrayBufferView, skipRes?: number, info?: object) => { width: number, height: number, rgba: Uint8ClampedArray } }>}
  */
-export async function loadHtj2kDecoder(source = "./lib/htj2k_decoder.wasm") {
-  const { instance } = await instantiateWasm(source);
+export async function loadHtj2kDecoder(source = "./lib/htj2k_decoder.wasm", fetchInit = undefined) {
+  const { instance } = await instantiateWasm(source, fetchInit);
   const {
     memory,
     wasm_alloc,

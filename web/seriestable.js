@@ -1,5 +1,6 @@
 // Stored series table: polls /api/console/series every 5 s and after each
 // stored upload (at most once per second). Clicking a row selects it.
+import { authHeaders, getConsoleToken } from "./lib/auth.js";
 import { DASH, formatBytes } from "./lib/format.js";
 import { formatStudyDate, seriesLabel } from "./lib/viewer-core.js";
 import { createThrottle } from "./lib/throttle.js";
@@ -10,7 +11,7 @@ const SERIES_LIMIT = 500; // server caps /api/console/series at this many
 
 const $ = (id) => document.getElementById(id);
 
-export function startSeriesTable({ onSelect }) {
+export function startSeriesTable({ onSelect, getToken = getConsoleToken }) {
   const el = {
     note: $("s-note"),
     empty: $("s-empty"),
@@ -93,7 +94,8 @@ export function startSeriesTable({ onSelect }) {
     }
     inFlight = true;
     try {
-      const res = await fetch("/api/console/series", { cache: "no-store" });
+      const headers = authHeaders(getToken());
+      const res = await fetch("/api/console/series", { headers, cache: "no-store" });
       if (res.status === 404) {
         // `[http] metrics_enabled = false`: the console endpoints are off.
         disabled = true;
@@ -147,7 +149,16 @@ export function startSeriesTable({ onSelect }) {
     }
   });
 
-  addEventListener("slicestream:stored", () => throttle.call());
+  const onRefresh = () => throttle.call();
+  addEventListener("slicestream:stored", onRefresh);
+  addEventListener("slicestream:token", onRefresh);
   pollTimer = setInterval(() => throttle.call(), POLL_MS);
   throttle.call();
+
+  return () => {
+    disabled = true;
+    clearInterval(pollTimer);
+    removeEventListener("slicestream:stored", onRefresh);
+    removeEventListener("slicestream:token", onRefresh);
+  };
 }

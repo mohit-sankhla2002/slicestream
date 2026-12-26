@@ -2,14 +2,22 @@
 
 **A fast, memory-safe DICOM server in Rust that streams slices to the browser in the order the user scrolls through them.**
 
-> Status: early (v0.1, M5 complete). The streaming core, progressive HTJ2K
-> codec pipeline, browser WASM decoder, and language/viewer integrations work end
-> to end, with a browser test console. Instances can be stored over STOW-RS, a
-> single-file upload, or DIMSE C-STORE (on local disk or S3/GCS/Azure object
-> storage with a local LRU cache), read back over DICOMweb (QIDO-RS and WADO-RS,
-> including `/rendered`, `/thumbnail`, and on-demand frame transcoding) or DIMSE
-> Query/Retrieve (C-FIND, C-MOVE, C-GET), and integrated via the OpenAPI 3.1.0
-> spec (`/openapi.json`), `@slicestream/cornerstone-loader` (`useSlicestream`),
+> Status: pre-1.0 (`v0.1`, M1–M8 + Track 1 performance & M12 plugins). The
+> streaming core, progressive HTJ2K and extended M7 codec pipeline (Deflated
+> Explicit VR LE, JPEG Lossless `.57`/`.70`, JPEG 2000 Part 1 `.90`/`.91`,
+> verified `[compression]` policy), browser WASM decoder, production controls
+> (OIDC/JWT + RBAC `[auth]`, IHE ATNA `[audit]`, Prometheus `/metrics`,
+> in-memory `[frame_cache]`, distroless `Dockerfile` & Helm chart), PostgreSQL
+> multi-writer horizontal scaling (`[storage.index] backend = "postgres"` +
+> stateless `Deployment` + HPA), Track 1 storage durability & streaming
+> performance architecture, extensible HTTP/sidecar plugins (`[[plugins]]`),
+> and language/viewer integrations work end to end, with a browser test
+> console. Instances can be stored over STOW-RS, a single-file upload, or DIMSE
+> C-STORE (on local disk or S3/GCS/Azure object storage with a local LRU
+> cache), read back over DICOMweb (QIDO-RS and WADO-RS, including `/rendered`,
+> `/thumbnail`, and on-demand frame transcoding) or DIMSE Query/Retrieve
+> (C-FIND, C-MOVE, C-GET), and integrated via the OpenAPI 3.1.0 spec
+> (`/openapi.json`), `@slicestream/cornerstone-loader` (`useSlicestream`),
 > TypeScript/Go/Python clients, C ABI (`slicestream-ffi`), and HMAC-SHA256
 > webhooks (`[webhooks]`), so [OHIF](#use-with-ohif) and standard
 > PACS/modalities work with no plugin. Study stability tracking
@@ -53,9 +61,11 @@ custom protocol only helps if clients can adopt it in a few lines of code.
 
 Trade-offs: the Rust medical-imaging ecosystem is younger than DCMTK or pydicom.
 HTJ2K runs in pure Rust via vendored `openjph-core` (on both server and WASM,
-with no C/C++ toolchain required), alongside pure-Rust JPEG-LS (Lossless and
-Near-Lossless), RLE Lossless, and JPEG Baseline, while some codecs such as
-JPEG 2000 Part 1 and JPEG XL remain unimplemented.
+with no C/C++ toolchain required), alongside pure-Rust JPEG 2000 Part 1
+(Lossless `.90` and Irreversible `.91`), JPEG Lossless Process 14 / SV1
+(`.57` / `.70`), Deflated Explicit VR Little Endian (`.99`), JPEG-LS (Lossless
+and Near-Lossless), RLE Lossless, and JPEG Baseline; JPEG XL remains passthrough
+only (stored and served as-is without transcoding).
 
 ## What works today
 
@@ -66,24 +76,29 @@ JPEG 2000 Part 1 and JPEG XL remain unimplemented.
   `PrefetchScheduler` and the wire protocol.
 - `slicestream-store`: crash-safe ingest into content-addressed blobs (local
   filesystem or `object_store` for S3, GCS, Azure and in-memory, with a bounded
-  LRU local disk cache) plus a SQLite index, de-duplication, startup recovery,
-  and study stability tracking (`stable_at`). At ingest it records where each
-  frame and each large value sits in the file, and stores the instance's DICOM
-  JSON.
+  LRU local disk cache) plus either an embedded SQLite index (single-writer,
+  with configurable `[storage] durability = "strict" | "relaxed"`) or a shared
+  PostgreSQL multi-writer index (`[storage.index] backend = "postgres"`,
+  lock-free horizontal scaling with `FOR UPDATE SKIP LOCKED` and
+  `LISTEN/NOTIFY` cross-replica cache invalidation), de-duplication, startup
+  recovery, and study stability tracking (`stable_at`). At ingest it records
+  where each frame and each large value sits in the file, and stores the
+  instance's DICOM JSON.
 - `slicestream-dicomweb`: QIDO-RS query parsing, `/rendered` and `/thumbnail`
   query parsing (`window`, `viewport`, `quality`), `Accept` negotiation
   (including `image/jpeg`, `image/png`, and on-demand frame transcoding),
   the `multipart/related` writer, `Range` parsing and URL helpers.
 - `slicestream-codec`: lossless and lossy HTJ2K (`openjph-core`, with
   sample-by-sample verification of lossless RPCL copies and native
-  skipped-resolution IDWT decoding), JPEG-LS Lossless
+  skipped-resolution IDWT decoding), JPEG 2000 Part 1 Lossless (`.90`) and
+  Irreversible (`.91`), JPEG Lossless Process 14 (`.57`) and SV1 (`.70`),
+  Deflated Explicit VR Little Endian (`.99`), JPEG-LS Lossless
   (`1.2.840.10008.1.2.4.80`) and Near-Lossless (`1.2.840.10008.1.2.4.81`,
   `8-bit`/`16-bit` gray and `8-bit` RGB), DICOM RLE Lossless, JPEG Baseline,
-  on-demand frame transcoding (`Explicit VR Little Endian`, `RLE Lossless`,
-  `JPEG Baseline`, `JPEG-LS Lossless`, `JPEG-LS Near-Lossless`,
-  `HTJ2K Lossless RPCL`, `HTJ2K Lossy`), and `/rendered` / `/thumbnail`
-  rasterization (`PNG` and `JPEG` with Modality/VOI windowing and viewport
-  scaling/cropping).
+  on-demand frame transcoding across all supported syntaxes, verified
+  compression policies with round-trip integrity and PSNR guardrails
+  (`[compression]`), and `/rendered` / `/thumbnail` rasterization (`PNG` and
+  `JPEG` with Modality/VOI windowing and viewport scaling/cropping).
 - `slicestream-wasm`: standalone `wasm32` HTJ2K decoder and DICOM grayscale
   windowing kernel (`openjph-core`), compiled to `web/lib/htj2k_decoder.wasm`
   for progressive in-browser rendering.
@@ -95,16 +110,21 @@ JPEG 2000 Part 1 and JPEG XL remain unimplemented.
 - `slicestream-server`: an axum server with a JSON API, an OpenAPI 3.1.0 spec
   (`GET /openapi.json`), single-frame HTTP fetch, study stability endpoints
   (`GET /api/studies`, `GET /api/studies/{uid}`, and the `GET /api/events/studies`
-  SSE stream), outbound HMAC-SHA256 webhooks (`[webhooks]`), and a WebSocket
-  stream that changes its send order on every scroll event. It also accepts
-  STOW-RS uploads, serves the DICOMweb read routes (QIDO-RS search; WADO-RS
-  instances, metadata, frames with on-demand transcoding, bulk data, `/rendered`,
-  and `/thumbnail`), and runs the DIMSE SCP. The series list comes from the
-  storage index, so new instances are streamable at once.
+  SSE stream), outbound HMAC-SHA256 webhooks (`[webhooks]`), extensible
+  HTTP/sidecar plugins (`[[plugins]]`, `GET /api/plugins`,
+  `ANY /api/plugins/{name}/{*path}`), production controls (`[auth]` OIDC/JWT +
+  RBAC, `[audit]` IHE ATNA XML/JSONL, `[metrics]` Prometheus `/metrics`,
+  content-addressed `[frame_cache]` and sharded `InstanceLookupCache`), and a
+  WebSocket stream (with opt-in `?flow=credit` pacing and `?progressive=htj2k`)
+  that changes its send order on every scroll event. It also accepts STOW-RS
+  uploads, serves the DICOMweb read routes (QIDO-RS search; WADO-RS instances,
+  metadata, frames with on-demand transcoding, bulk data, `/rendered`, and
+  `/thumbnail`), and runs the DIMSE SCP. The series list comes from the storage
+  index, so new instances are streamable at once.
 - `slicestream-ffi`: C ABI library (`cdylib`, `staticlib`, `rlib`) and
-  `include/slicestream.h` header for opening DICOM series directories, reading
-  frame payloads, rendering JPEG/PNG images with windowing, and transcoding
-  frames in-process.
+  `include/slicestream.h` header (including M7 transfer syntax UID constants)
+  for opening DICOM series directories, reading frame payloads, rendering
+  JPEG/PNG images with windowing, and transcoding frames in-process.
 - `packages/cornerstone` (`@slicestream/cornerstone-loader`): zero-dependency
   Cornerstone3D `slicestream:` image loader, WebSocket `StreamPool`, LRU frame
   cache, progressive HTJ2K chunk reassembly, `bindStackNewImage`, and
@@ -195,8 +215,13 @@ Every setting has a default. To change them, copy
 | GET | `/api/metrics` | Latest process, storage, ingest and connection numbers. Off with `metrics_enabled = false`, which also turns off the console's metrics and series panels. |
 | GET | `/api/metrics/history` | The last 300 one-second samples, oldest first |
 | GET | `/api/console/series` | Every series with study and patient details, for the test console |
+| GET | `/api/plugins` | Loaded plugins, their active hooks, and execution counters (URLs/secrets omitted) |
+| ANY | `/api/plugins/{name}/{*path}` | Forward authenticated HTTP requests to a registered plugin's `http` hook |
+| GET | `/healthz` | Liveness probe (`200 {"status":"ok"}`) |
+| GET | `/readyz` | Readiness probe checking index connectivity (`200` or `503`) |
+| GET | `/metrics` | Prometheus text exposition metrics (`[metrics] prometheus_enabled = true`) |
 | GET | `/openapi.json` | OpenAPI 3.1.0 specification (static copy at `docs/openapi.json`) |
-| GET (WS) | `/api/series/{uid}/stream` | Scroll-aware frame stream. See [docs/PROTOCOL.md](docs/PROTOCOL.md). |
+| GET (WS) | `/api/series/{uid}/stream` | Scroll-aware frame stream (`?progressive=htj2k` or `?flow=credit`; accepts `?access_token=` when `[auth]` is enabled). See [docs/PROTOCOL.md](docs/PROTOCOL.md). |
 | GET | `/dicom-web/studies` | QIDO-RS: search for studies |
 | GET | `/dicom-web/series` | QIDO-RS: search for series of all studies |
 | GET | `/dicom-web/instances` | QIDO-RS: search for instances of all studies |
@@ -209,7 +234,7 @@ Every setting has a default. To change them, copy
 | GET | `/dicom-web/studies/{study}/metadata` | WADO-RS: DICOM JSON of every instance of the study |
 | GET | `/dicom-web/studies/{study}/series/{series}/metadata` | WADO-RS: DICOM JSON of every instance of the series |
 | GET | `/dicom-web/studies/{study}/series/{series}/instances/{instance}/metadata` | WADO-RS: DICOM JSON of one instance |
-| GET | `/dicom-web/studies/{study}/series/{series}/instances/{instance}/frames/{list}` | WADO-RS: frames (e.g. `frames/1,3`), as stored, from HTJ2K copy, or transcoded on demand (`Explicit VR LE`, `RLE`, `JPEG Baseline`, `JPEG-LS Lossless/Near-Lossless`, `HTJ2K Lossless/Lossy`) |
+| GET | `/dicom-web/studies/{study}/series/{series}/instances/{instance}/frames/{list}` | WADO-RS: frames (e.g. `frames/1,3`), as stored, from HTJ2K copy, or transcoded on demand (`Explicit VR LE`, `Deflated Explicit VR LE` source, `RLE`, `JPEG Baseline`, `JPEG Lossless .57/.70`, `JPEG-LS .80/.81`, `JPEG 2000 Part 1 .90/.91`, `HTJ2K .202/.203`) |
 | GET | `/dicom-web/studies/{study}/series/{series}/instances/{instance}/bulk/{path}` | WADO-RS: one bulk data value (the `BulkDataURI`s in the metadata) |
 | GET | `/dicom-web/studies/{study}/rendered` | WADO-RS: rendered representative image (`image/jpeg` or `image/png`) |
 | GET | `/dicom-web/studies/{study}/series/{series}/rendered` | WADO-RS: rendered representative image of the series |
@@ -241,21 +266,28 @@ curl -H 'Accept: image/jphc; transfer-syntax=1.2.840.10008.1.2.4.203' \
 
 The `/dicom-web` GET routes follow PS3.18. Media types, matching keys,
 status codes and every deviation are listed in
-[docs/CONFORMANCE.md](docs/CONFORMANCE.md#dicomweb-read). They have **no
-authentication** yet (that is M6): anyone who can reach the HTTP port can read
-patient data. Keep `[http] addr` on loopback (the default) or put the server
-behind a proxy that authenticates. `[dicomweb] enabled = false` turns them
-off (STOW-RS stays). `[dicomweb] max_results` (default 1000) is the QIDO-RS
-`limit` default and maximum. Retrieve URLs and `BulkDataURI`s start with
-`[http] public_url` when it is set (for example `https://example.org/pacs`
-behind a reverse proxy), otherwise with `http://<Host header>`.
+[docs/CONFORMANCE.md](docs/CONFORMANCE.md#dicomweb-read). By default
+(`[auth] enabled = false`) they have no authentication: anyone who can reach
+the HTTP port can read patient data. Enable `[auth]` (OIDC/JWT + RBAC), keep
+`[http] addr` on loopback (the default), or put the server behind a reverse
+proxy that authenticates. `[dicomweb] enabled = false` turns them off (STOW-RS
+stays). `[dicomweb] max_results` (default 1000) is the QIDO-RS `limit` default
+and maximum. Retrieve URLs and `BulkDataURI`s start with `[http] public_url`
+when it is set (for example `https://example.org/pacs` behind a reverse proxy),
+otherwise with `http://<Host header>`.
 
-If `[http] stow_token` is set, the four POST endpoints need
-`Authorization: Bearer <token>`. They never have CORS headers, so web pages on
-other origins cannot upload. The read endpoints send CORS headers only for the
-origins in `[http] cors_allowed_origins` (empty by default: no CORS), and the
-WebSocket stream refuses other cross-origin pages with 403. The test console is
-same-origin and needs neither.
+When `[auth] enabled = true`, Bearer authentication (OIDC/JWT `RS256`/`ES256`
+via JWKS, `HS256` shared secret, or `[[auth.static_tokens]]`) replaces legacy
+`[http] stow_token` and enforces `reader`, `writer`, and `admin` roles across
+every non-public route (the WebSocket stream route accepts `?access_token=` for
+browser clients). When `[auth]` is disabled, setting `[http] stow_token`
+protects the four ingest POST endpoints with `Authorization: Bearer <token>`.
+Ingest endpoints never have CORS headers, so web pages on other origins cannot
+upload. The read endpoints send CORS headers only for the origins in
+`[http] cors_allowed_origins` (empty by default: no CORS), and the WebSocket
+stream refuses other cross-origin pages with 403. The test console is
+same-origin and attaches any token saved in its bearer-token box to upload,
+metrics, series, and WebSocket requests.
 
 Every request must carry an allowed `Host` header, or it gets 421 Misdirected
 Request. This blocks DNS rebinding. By default the allowed hosts are
@@ -300,6 +332,66 @@ check_interval_secs = 5
 
 See [docs/CONFORMANCE.md](docs/CONFORMANCE.md#object-storage-and-tiered-cache)
 for key layout, multipart streaming, cache behavior, and stability rules.
+
+### Production controls, scaling, and performance (M6, M7, M8, Track 1)
+
+- **Authentication & RBAC (`[auth]`):** OIDC/JWT (`RS256`, `ES256`, `HS256`)
+  and static bearer tokens (`[[auth.static_tokens]]`) with `reader`, `writer`,
+  and `admin` roles; disabled by default (`enabled = false`).
+- **Audit logging (`[audit]`):** non-blocking IHE ATNA XML (`RFC 3881` /
+  `PS3.15`) or JSONL audit trail to `file`, `stdout`, `syslog_udp`, or
+  `syslog_tcp`.
+- **Prometheus & Helm (`[metrics]`, `Dockerfile`, `deploy/helm/slicestream`):**
+  route-templated HTTP latency/counters, cache, ingest, compression, and
+  webhook metrics at `GET /metrics`; non-root distroless Docker image (~97 MB)
+  and Helm chart supporting both single-replica `StatefulSet` and multi-replica
+  stateless `Deployment` + `HorizontalPodAutoscaler` modes (see
+  [`deploy/README.md`](deploy/README.md)).
+- **Extended codecs & verified compression (M7, `[compression]`):** pure-Rust
+  Deflated Explicit VR LE (`.99`), JPEG Lossless Process 14 / SV1 (`.57`/`.70`),
+  and JPEG 2000 Part 1 Lossless / Irreversible (`.90`/`.91`) alongside HTJ2K,
+  JPEG-LS, RLE, and JPEG Baseline, with optional per-modality verified
+  compression policies (round-trip bit-exact checks and adaptive PSNR
+  guardrails).
+- **PostgreSQL multi-writer scaling (M8, `[storage.index]`):** set
+  `[storage.index] backend = "postgres"` (with `SLICESTREAM_DATABASE_URL` or
+  `url`) paired with `s3`, `gcs`, or `azure` object storage to run multiple
+  active-active replicas without `<root>/LOCK`, using `FOR UPDATE SKIP LOCKED`
+  for background workers and PostgreSQL `LISTEN/NOTIFY` (`slicestream_events`)
+  for cross-replica cache invalidation and SSE fan-out.
+- **Storage durability & performance architecture (Track 1):** configurable
+  `[storage] durability = "strict"` (per-blob `fsync` + SQLite `SYNCHRONOUS =
+  FULL`, default) or `"relaxed"` (SQLite WAL `SYNCHRONOUS = NORMAL` for higher
+  ingest throughput where OS crash durability suffices), content-addressed
+  in-memory `[frame_cache]` (256 MiB default), sharded `InstanceLookupCache`
+  for lock-free WADO-RS metadata/frame-table hits, `TCP_NODELAY` +
+  `TCP_NOTSENT_LOWAT` socket tuning, and opt-in `?flow=credit` WebSocket
+  pacing.
+
+### Extensible plugins (`[[plugins]]`)
+
+Register out-of-process HTTP/sidecar plugins (in any language, keeping the
+distroless server image lean) or in-process Rust `Plugin` trait
+implementations:
+
+```toml
+[[plugins]]
+name = "ai-triage"
+kind = "http"
+url = "http://127.0.0.1:9100"
+hooks = ["instance.stored", "study.stable", "route.decide", "http"]
+secret = "plgsec_..."
+timeout_secs = 5
+fail_open = true
+```
+
+Configured hooks send HMAC-SHA256-signed (`X-Slicestream-Signature`) JSON
+callbacks to `{url}/hooks/{instance-stored,study-stable,route-decide}`, and
+`ANY /api/plugins/{name}/{*path}` proxies authenticated requests (under
+`[auth]`, stripping raw `Authorization` headers and attaching
+`X-Slicestream-Subject` / `X-Slicestream-Roles`) to `{url}/http/{path}`.
+`GET /api/plugins` lists loaded plugins, active hooks, and execution counters
+without exposing URLs or secrets.
 
 ## Integrations
 
@@ -364,8 +456,9 @@ relative form `slicestream:<uid>/<index>`.
 - `slicestream_render_frame` — decode and rasterize a slice to JPEG or PNG with
   optional VOI windowing and `max_dim` scaling.
 - `slicestream_transcode_frame` — transcode a slice to Explicit VR LE, RLE
-  Lossless, JPEG Baseline, JPEG-LS Lossless/Near-Lossless, or HTJ2K
-  Lossless/Lossy.
+  Lossless, JPEG Baseline, JPEG Lossless (`.57`/`.70`), JPEG-LS
+  Lossless/Near-Lossless (`.80`/`.81`), JPEG 2000 Part 1 Lossless/Lossy
+  (`.90`/`.91`), or HTJ2K Lossless/Lossy (`.202`/`.203`).
 
 ### Outbound webhooks
 
@@ -435,8 +528,9 @@ The study list, its filters (patient name, MRN, accession, date range,
 modality, description), thumbnails and scrolling work. This was checked with
 the `ohif/app:v3.13.14` Docker image, also with
 `omitQuotationForMultipartRequest: false` and with
-`singlepart: 'bulkdata,video'`. Remember that the read routes have no
-authentication yet; see [SECURITY.md](SECURITY.md).
+`singlepart: 'bulkdata,video'`. Remember that `[auth]` is disabled by default;
+enable `[auth]` or bind to loopback / authenticate at a reverse proxy (see
+[SECURITY.md](SECURITY.md)).
 
 ![OHIF showing the synthetic phantom from slicestream](docs/images/ohif.png)
 
@@ -594,14 +688,15 @@ Set `enabled = false` to turn the SCP off.
 
 ```
 crates/slicestream-core     transport-agnostic library (index, frames, scheduler, protocol)
-crates/slicestream-store    ingest pipeline, blob store, SQLite index and instance scan
+crates/slicestream-store    ingest pipeline, blob store, SQLite/PostgreSQL index and instance scan
 crates/slicestream-dicomweb QIDO-RS/WADO-RS query parsing, Accept negotiation, multipart writer
 crates/slicestream-archive  archive walking (ZIP/7z/RAR/tar/gzip), NIfTI header parsing
-crates/slicestream-codec    HTJ2K (lossless/lossy, openjph-core), JPEG-LS (.80/.81), RLE, JPEG Baseline, transcoding, PNG/JPEG rendering
+crates/slicestream-codec    HTJ2K (openjph-core), J2K Part 1 (.90/.91), JPEG Lossless (.57/.70), Deflated (.99), JPEG-LS (.80/.81), RLE, JPEG Baseline, transcoding, PNG/JPEG rendering
 crates/slicestream-wasm     in-browser WASM HTJ2K decoder and grayscale windowing (openjph-core)
 crates/slicestream-dimse    DIMSE C-ECHO / C-STORE / C-FIND / C-MOVE / C-GET SCP
 crates/slicestream-ffi      C ABI bindings and include/slicestream.h header
-crates/slicestream-server   reference HTTP + WebSocket server (axum/tokio)
+crates/slicestream-server   reference HTTP + WebSocket server (axum/tokio), auth/audit/metrics, plugins
+deploy/                     distroless deployment docs and Kubernetes Helm chart (StatefulSet & Deployment+HPA)
 packages/cornerstone        @slicestream/cornerstone-loader (WS image loader + React hook)
 clients/typescript          @slicestream/client (zero-dependency TypeScript/ESM client)
 clients/go                  Go stdlib HTTP & DICOMweb client

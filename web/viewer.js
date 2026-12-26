@@ -2,6 +2,7 @@
 // (docs/PROTOCOL.md) and draws native grayscale or progressive HTJ2K frames
 // on a canvas. Scroll with the wheel, arrow keys or the scrub bar; every slice
 // change sends a cursor message so the server streams what is needed next.
+import { authHeaders, getConsoleToken } from "./lib/auth.js";
 import { creditFromSearch, needsAck, streamQuery } from "./lib/flow.js";
 import { loadHtj2kDecoder } from "./lib/htj2k-wasm.js";
 import {
@@ -30,7 +31,9 @@ let htj2kPromise = null;
 function getHtj2kDecoder() {
   if (htj2kDecoder) return Promise.resolve(htj2kDecoder);
   if (!htj2kPromise) {
-    htj2kPromise = loadHtj2kDecoder("./lib/htj2k_decoder.wasm")
+    const headers = authHeaders(getConsoleToken());
+    const init = Object.keys(headers).length ? { headers } : undefined;
+    htj2kPromise = loadHtj2kDecoder("./lib/htj2k_decoder.wasm", init)
       .then((dec) => {
         htj2kDecoder = dec;
         return dec;
@@ -129,7 +132,11 @@ async function startStream(mine) {
 }
 
 function openSocket(mine, progressive) {
-  const query = streamQuery({ progressive, credit: creditFromSearch(location.search) });
+  const query = streamQuery({
+    progressive,
+    credit: creditFromSearch(location.search),
+    token: getConsoleToken(),
+  });
   const ws = new WebSocket(
     `${location.origin.replace(/^http/, "ws")}/api/series/${encodeURIComponent(mine.uid)}/stream${query}`,
   );

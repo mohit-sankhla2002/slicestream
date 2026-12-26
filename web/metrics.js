@@ -1,4 +1,5 @@
 // Metrics panel: polls the server and renders KPIs, charts, storage and facts.
+import { authHeaders, getConsoleToken } from "./lib/auth.js";
 import { DASH, formatBytes, formatNumber, formatRate } from "./lib/format.js";
 import { createStaleTracker } from "./lib/stale.js";
 import { SampleRing, areaPath, linePath, niceMax } from "./lib/series.js";
@@ -9,8 +10,9 @@ const H = 70;
 const MB = 1024 * 1024;
 const WINDOW = 300;
 
-async function getJson(url) {
-  const res = await fetch(url, { cache: "no-store", signal: AbortSignal.timeout(3000) });
+async function getJson(url, getToken = getConsoleToken) {
+  const headers = authHeaders(getToken());
+  const res = await fetch(url, { headers, cache: "no-store", signal: AbortSignal.timeout(3000) });
   if (!res.ok) {
     const err = new Error(`${url}: HTTP ${res.status}`);
     err.status = res.status;
@@ -23,7 +25,7 @@ async function getJson(url) {
 // onHistory(samples) gets the history array; onSample(snapshot) every poll;
 // onStatus("live" | "stale" | "offline" | "off") on each poll result; "off" (HTTP 404:
 // metrics disabled) is final and stops polling.
-export function startMetrics({ onSample, onStatus, onHistory }) {
+export function startMetrics({ onSample, onStatus, onHistory, getToken = getConsoleToken }) {
   let stopped = false;
   let timer = 0;
   const staleness = createStaleTracker(3);
@@ -31,7 +33,7 @@ export function startMetrics({ onSample, onStatus, onHistory }) {
   async function poll() {
     let snap = null;
     try {
-      snap = await getJson("/api/metrics");
+      snap = await getJson("/api/metrics", getToken);
     } catch (err) {
       // 404: `[http] metrics_enabled = false`; stop for good.
       if (err.status === 404) {
@@ -56,7 +58,7 @@ export function startMetrics({ onSample, onStatus, onHistory }) {
   (async () => {
     let hist = null;
     try {
-      hist = await getJson("/api/metrics/history");
+      hist = await getJson("/api/metrics/history", getToken);
     } catch {
       // No history (server starting or metrics off): live polling still fills the charts.
     }

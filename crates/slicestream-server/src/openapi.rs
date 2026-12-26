@@ -382,6 +382,52 @@ fn build_rest_paths() -> Value {
                 }
             }
         },
+        "/api/plugins": {
+            "get": {
+                "tags": ["Plugins"],
+                "summary": "List loaded plugins, active hooks, and execution counters.",
+                "security": [{}, { "bearerAuth": [] }],
+                "responses": {
+                    "200": json_ok(
+                        "Loaded plugin summaries (internal URLs and secrets omitted).",
+                        json!({ "type": "array", "items": { "$ref": "#/components/schemas/PluginSummary" } })
+                    ),
+                    "401": { "description": "Missing or invalid Bearer token when [auth] is enabled." }
+                }
+            }
+        },
+        "/api/plugins/{name}/{path}": {
+            "parameters": [
+                path_param("name", "Registered plugin name."),
+                path_param("path", "Subpath forwarded to the plugin's HTTP handler.")
+            ],
+            "get": {
+                "tags": ["Plugins"],
+                "summary": "Forward a GET request to a registered plugin's HTTP hook.",
+                "security": [{}, { "bearerAuth": [] }],
+                "responses": {
+                    "200": { "description": "Response returned by the plugin." },
+                    "401": { "description": "Missing or invalid Bearer token when [auth] is enabled." },
+                    "404": { "description": "Plugin not found or does not expose the http hook." },
+                    "502": { "description": "Plugin upstream error." },
+                    "504": { "description": "Plugin request timed out." }
+                }
+            },
+            "post": {
+                "tags": ["Plugins"],
+                "summary": "Forward a POST request to a registered plugin's HTTP hook.",
+                "security": [{}, { "bearerAuth": [] }],
+                "responses": {
+                    "200": { "description": "Response returned by the plugin." },
+                    "401": { "description": "Missing or invalid Bearer token when [auth] is enabled." },
+                    "403": { "description": "Admin role required for mutating plugin requests when [auth] is enabled." },
+                    "404": { "description": "Plugin not found or does not expose the http hook." },
+                    "413": { "description": "Request body exceeds plugin forwarding limit." },
+                    "502": { "description": "Plugin upstream error." },
+                    "504": { "description": "Plugin request timed out." }
+                }
+            }
+        },
         "/healthz": {
             "get": {
                 "tags": ["Health"],
@@ -817,6 +863,48 @@ fn build_schemas() -> Value {
                 "connections": { "type": "object" }
             }
         },
+        "PluginStatsSnapshot": {
+            "type": "object",
+            "required": [
+                "instance_stored_ok",
+                "instance_stored_err",
+                "study_stable_ok",
+                "study_stable_err",
+                "route_decide_ok",
+                "route_decide_err",
+                "http_requests",
+                "http_errors",
+                "events_dropped"
+            ],
+            "properties": {
+                "instance_stored_ok": { "type": "integer", "minimum": 0 },
+                "instance_stored_err": { "type": "integer", "minimum": 0 },
+                "study_stable_ok": { "type": "integer", "minimum": 0 },
+                "study_stable_err": { "type": "integer", "minimum": 0 },
+                "route_decide_ok": { "type": "integer", "minimum": 0 },
+                "route_decide_err": { "type": "integer", "minimum": 0 },
+                "http_requests": { "type": "integer", "minimum": 0 },
+                "http_errors": { "type": "integer", "minimum": 0 },
+                "events_dropped": { "type": "integer", "minimum": 0 }
+            }
+        },
+        "PluginSummary": {
+            "type": "object",
+            "required": ["name", "kind", "hooks", "fail_open", "stats"],
+            "properties": {
+                "name": { "type": "string" },
+                "kind": { "type": "string" },
+                "hooks": {
+                    "type": "array",
+                    "items": {
+                        "type": "string",
+                        "enum": ["instance.stored", "study.stable", "route.decide", "http"]
+                    }
+                },
+                "fail_open": { "type": "boolean" },
+                "stats": { "$ref": "#/components/schemas/PluginStatsSnapshot" }
+            }
+        },
         "ErrorResponse": {
             "type": "object",
             "required": ["error", "status"],
@@ -856,6 +944,8 @@ mod tests {
             "/api/metrics",
             "/api/metrics/history",
             "/api/console/series",
+            "/api/plugins",
+            "/api/plugins/{name}/{path}",
             "/healthz",
             "/readyz",
             "/metrics",
@@ -902,6 +992,8 @@ mod tests {
             "StudyStableEvent",
             "StoredEvent",
             "WebhookEnvelope",
+            "PluginSummary",
+            "PluginStatsSnapshot",
         ] {
             assert!(schemas.contains_key(schema), "missing schema {schema}");
         }

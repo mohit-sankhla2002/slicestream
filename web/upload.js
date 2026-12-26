@@ -4,6 +4,7 @@
 // /api/instances, archives and NIfTI to /api/archives (archive-upload.js).
 import { uploadArchive } from "./archive-upload.js";
 import { SNIFF_LEN, sniff } from "./lib/archive-core.js";
+import { readSavedToken, writeSavedToken } from "./lib/auth.js";
 import { DASH, formatBytes, formatDuration, formatRate } from "./lib/format.js";
 import {
   HTTP_HINT,
@@ -17,7 +18,6 @@ import {
 
 const IN_FLIGHT = 4;
 const MAX_ROWS = 500;
-const TOKEN_KEY = "slicestream.uploadToken";
 const MODE_KEY = "slicestream.uploadMode";
 const DROP_TITLE = "Drop DICOM, archives or a folder";
 
@@ -171,7 +171,7 @@ export function createUploadPanel() {
   };
 
   let mode = store.get(MODE_KEY) === "single" ? "single" : "stow";
-  el.token.value = store.get(TOKEN_KEY) ?? "";
+  el.token.value = readSavedToken();
 
   // Current batch. A new generation after Clear makes stale workers stop.
   let gen = 0;
@@ -412,7 +412,10 @@ export function createUploadPanel() {
   for (const b of el.seg) b.addEventListener("click", () => setMode(b.dataset.mode));
   setMode(mode);
 
-  el.token.addEventListener("input", () => store.set(TOKEN_KEY, el.token.value.trim()));
+  el.token.addEventListener("input", () => {
+    writeSavedToken(el.token.value);
+    window.dispatchEvent(new CustomEvent("slicestream:token"));
+  });
   $("u-token-form").addEventListener("submit", (e) => e.preventDefault());
 
   const pickFiles = () => el.files.click();

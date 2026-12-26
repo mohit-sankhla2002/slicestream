@@ -969,7 +969,54 @@ mod tests {
             );
             assert!(!read_last_error_str().is_empty());
 
+            // Transcode to M7 transfer syntaxes (JPEG Lossless P14/SV1, J2K Lossless/Lossy).
+            for ts in [
+                c"1.2.840.10008.1.2.4.57",
+                c"1.2.840.10008.1.2.4.70",
+                c"1.2.840.10008.1.2.4.90",
+                c"1.2.840.10008.1.2.4.91",
+            ] {
+                let mut out_ptr: *mut u8 = ptr::null_mut();
+                let mut out_len: usize = 0;
+                assert_eq!(
+                    slicestream_transcode_frame(
+                        series,
+                        0,
+                        ts.as_ptr(),
+                        90,
+                        &mut out_ptr,
+                        &mut out_len
+                    ),
+                    SLICESTREAM_OK,
+                    "transcode to {:?} failed: {}",
+                    ts,
+                    read_last_error_str()
+                );
+                assert!(out_len > 0);
+                slicestream_bytes_free(out_ptr, out_len);
+            }
+
             slicestream_series_free(series);
+        }
+    }
+
+    #[test]
+    fn header_defines_all_m7_transfer_syntax_constants() {
+        let header = include_str!("../include/slicestream.h");
+        for (macro_name, uid) in [
+            (
+                "SLICESTREAM_TS_DEFLATED_EXPLICIT_VR_LE",
+                "1.2.840.10008.1.2.1.99",
+            ),
+            ("SLICESTREAM_TS_JPEG_LOSSLESS_P14", "1.2.840.10008.1.2.4.57"),
+            ("SLICESTREAM_TS_JPEG_LOSSLESS_SV1", "1.2.840.10008.1.2.4.70"),
+            ("SLICESTREAM_TS_J2K_LOSSLESS", "1.2.840.10008.1.2.4.90"),
+            ("SLICESTREAM_TS_J2K_LOSSY", "1.2.840.10008.1.2.4.91"),
+        ] {
+            assert!(
+                header.contains(macro_name) && header.contains(uid),
+                "slicestream.h missing {macro_name} ({uid})"
+            );
         }
     }
 }

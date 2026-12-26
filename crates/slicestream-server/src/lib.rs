@@ -13,7 +13,7 @@ use axum::extract::DefaultBodyLimit;
 use axum::handler::HandlerWithoutStateExt;
 use axum::http::{HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
-use axum::routing::{get, post};
+use axum::routing::{any, get, post};
 use axum::serve::ListenerExt;
 use slicestream_core::SchedulerConfig;
 use slicestream_dimse::StoreScp;
@@ -35,6 +35,7 @@ pub mod hosts;
 pub mod linking;
 pub mod metrics;
 pub mod openapi;
+pub mod plugins;
 pub mod prod;
 mod progressive;
 pub mod prometheus;
@@ -132,6 +133,15 @@ pub fn app(state: Arc<AppState>) -> Router {
             .layer(DefaultBodyLimit::disable());
     }
 
+    // Plugin listing and HTTP forwarding routes: authenticated under `[auth]`, no CORS.
+    let plugins = Router::new()
+        .route("/api/plugins", get(plugins::list_plugins))
+        .route("/api/plugins/{name}", any(plugins::forward_plugin_root))
+        .route(
+            "/api/plugins/{name}/{*path}",
+            any(plugins::forward_plugin_http),
+        );
+
     // Every route, including static files, checks Host against DNS rebinding.
     let allowed = Arc::new(hosts::HostAllowList::from_config(&state.http));
     let gauges = Arc::clone(&state.gauges);
@@ -151,6 +161,7 @@ pub fn app(state: Arc<AppState>) -> Router {
         .merge(health)
         .merge(console)
         .merge(archives)
+        .merge(plugins)
         // Static files answer GET/HEAD only; any other method on a path no
         // route claims is 404, so an unmounted API route reads as absent.
         .fallback_service(
@@ -325,6 +336,9 @@ pub async fn start(config: Config, shutdown: CancellationToken) -> anyhow::Resul
             prod.prometheus.webhook_stats(),
         )
     });
+    let plugin_worker = prod
+        .plugins
+        .spawn_event_worker(Arc::clone(&ingestor), shutdown.clone());
     if config.dicomweb.enabled && !config.auth.enabled && !http_addr.ip().is_loopback() {
         tracing::warn!(
             "DICOMweb read routes are unauthenticated: anyone who can reach {http_addr} can read patient data (see SECURITY.md)"
@@ -448,7 +462,7 @@ pub async fn start(config: Config, shutdown: CancellationToken) -> anyhow::Resul
             let _ = h.await;
         }
         let workers = async {
-            let (backfill, copier, stability, webhooks, pg_listener) = tokio::join!(
+            let (backfill, copier, stability, webhooks, plugin_worker, pg_listener) = tokio::join!(
                 backfill,
                 async {
                     match copier {
@@ -469,13 +483,26 @@ pub async fn start(config: Config, shutdown: CancellationToken) -> anyhow::Resul
                     }
                 },
                 async {
+                    match plugin_worker {
+                        Some(p) => p.await.map(Some),
+                        None => Ok(None),
+                    }
+                },
+                async {
                     match pg_listener {
                         Some(p) => p.await.map(Some),
                         None => Ok(None),
                     }
                 },
             );
-            drop((backfill, copier, stability, webhooks, pg_listener));
+            drop((
+                backfill,
+                copier,
+                stability,
+                webhooks,
+                plugin_worker,
+                pg_listener,
+            ));
         };
         if tokio::time::timeout(HTTP_SHUTDOWN_GRACE, workers)
             .await

@@ -201,7 +201,6 @@ static secrets in `secretConfig` so the chart renders into a `Secret`:
 config:
   auth:
     enabled: true
-    mode: oidc
     issuer: https://idp.example.org/realms/pacs
     audience: slicestream
     jwks_cache_secs: 300

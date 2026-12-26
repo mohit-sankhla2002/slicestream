@@ -131,7 +131,6 @@ config:
   # --- refuses to start on unknown sections).
   # auth:
   #   enabled: true
-  #   mode: oidc                     # off | bearer | oidc
   #   issuer: https://idp.example.org/realms/pacs
   #   audience: slicestream
   #   jwks_cache_secs: 300

@@ -248,6 +248,94 @@
         ],
         "type": "object"
       },
+      "PluginStatsSnapshot": {
+        "properties": {
+          "events_dropped": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "http_errors": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "http_requests": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "instance_stored_err": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "instance_stored_ok": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "route_decide_err": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "route_decide_ok": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "study_stable_err": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "study_stable_ok": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "instance_stored_ok",
+          "instance_stored_err",
+          "study_stable_ok",
+          "study_stable_err",
+          "route_decide_ok",
+          "route_decide_err",
+          "http_requests",
+          "http_errors",
+          "events_dropped"
+        ],
+        "type": "object"
+      },
+      "PluginSummary": {
+        "properties": {
+          "fail_open": {
+            "type": "boolean"
+          },
+          "hooks": {
+            "items": {
+              "enum": [
+                "instance.stored",
+                "study.stable",
+                "route.decide",
+                "http"
+              ],
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "stats": {
+            "$ref": "#/components/schemas/PluginStatsSnapshot"
+          }
+        },
+        "required": [
+          "name",
+          "kind",
+          "hooks",
+          "fail_open",
+          "stats"
+        ],
+        "type": "object"
+      },
       "SeriesSummary": {
         "properties": {
           "description": {
@@ -685,6 +773,124 @@
         "summary": "Ring buffer of up to 300 recent metrics samples, oldest first.",
         "tags": [
           "Console"
+        ]
+      }
+    },
+    "/api/plugins": {
+      "get": {
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/PluginSummary"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Loaded plugin summaries (internal URLs and secrets omitted)."
+          },
+          "401": {
+            "description": "Missing or invalid Bearer token when [auth] is enabled."
+          }
+        },
+        "security": [
+          {},
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "List loaded plugins, active hooks, and execution counters.",
+        "tags": [
+          "Plugins"
+        ]
+      }
+    },
+    "/api/plugins/{name}/{path}": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Response returned by the plugin."
+          },
+          "401": {
+            "description": "Missing or invalid Bearer token when [auth] is enabled."
+          },
+          "404": {
+            "description": "Plugin not found or does not expose the http hook."
+          },
+          "502": {
+            "description": "Plugin upstream error."
+          },
+          "504": {
+            "description": "Plugin request timed out."
+          }
+        },
+        "security": [
+          {},
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Forward a GET request to a registered plugin's HTTP hook.",
+        "tags": [
+          "Plugins"
+        ]
+      },
+      "parameters": [
+        {
+          "description": "Registered plugin name.",
+          "in": "path",
+          "name": "name",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "description": "Subpath forwarded to the plugin's HTTP handler.",
+          "in": "path",
+          "name": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "post": {
+        "responses": {
+          "200": {
+            "description": "Response returned by the plugin."
+          },
+          "401": {
+            "description": "Missing or invalid Bearer token when [auth] is enabled."
+          },
+          "403": {
+            "description": "Admin role required for mutating plugin requests when [auth] is enabled."
+          },
+          "404": {
+            "description": "Plugin not found or does not expose the http hook."
+          },
+          "413": {
+            "description": "Request body exceeds plugin forwarding limit."
+          },
+          "502": {
+            "description": "Plugin upstream error."
+          },
+          "504": {
+            "description": "Plugin request timed out."
+          }
+        },
+        "security": [
+          {},
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Forward a POST request to a registered plugin's HTTP hook.",
+        "tags": [
+          "Plugins"
         ]
       }
     },

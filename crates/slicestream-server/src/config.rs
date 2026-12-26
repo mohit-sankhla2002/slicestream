@@ -41,6 +41,9 @@ pub struct Config {
     /// `[compression]`: verified frame compression policy and telemetry.
     #[serde(default)]
     pub compression: crate::compression::CompressionConfig,
+    /// `[[plugins]]`: extensible out-of-process HTTP/sidecar plugins.
+    #[serde(default)]
+    pub plugins: Vec<crate::plugins::PluginConfig>,
 }
 
 impl Config {
@@ -72,6 +75,7 @@ impl Config {
         self.compression
             .validate()
             .map_err(|m| anyhow::anyhow!("{m}"))?;
+        crate::plugins::validate_plugins(&self.plugins)?;
         if let Some(url) = &self.http.public_url
             && !has_http_host(url)
         {
