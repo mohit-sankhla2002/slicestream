@@ -231,6 +231,33 @@ fn build_rest_paths() -> Value {
                 json!([path_param("uid", "SeriesInstanceUID")])
             )
         },
+        "/api/series/{uid}/archive": {
+            "get": {
+                "tags": ["Series & Streaming"],
+                "summary": "Stream all DICOM instances of a series as a ZIP archive.",
+                "security": [{}, { "bearerAuth": [] }],
+                "parameters": [
+                    path_param("uid", "SeriesInstanceUID"),
+                    query_param(
+                        "compression",
+                        json!({ "type": "string", "enum": ["deflate", "store"] }),
+                        "ZIP compression method (default: deflate)."
+                    )
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Streaming PKZIP / ZIP64 archive of all series DICOM instances.",
+                        "content": {
+                            "application/zip": {
+                                "schema": { "type": "string", "format": "binary" }
+                            }
+                        }
+                    },
+                    "400": { "description": "Invalid compression query parameter." },
+                    "404": { "description": "Series not found." }
+                }
+            }
+        },
         "/api/series/{uid}/frames/{index}": {
             "get": {
                 "tags": ["Series & Streaming"],
@@ -311,6 +338,33 @@ fn build_rest_paths() -> Value {
                 "Delete a study and all of its series and instances, enqueuing affected blobs for GC.",
                 json!([path_param("uid", "StudyInstanceUID")])
             )
+        },
+        "/api/studies/{uid}/archive": {
+            "get": {
+                "tags": ["Studies"],
+                "summary": "Stream all DICOM instances of a study as a ZIP archive.",
+                "security": [{}, { "bearerAuth": [] }],
+                "parameters": [
+                    path_param("uid", "StudyInstanceUID"),
+                    query_param(
+                        "compression",
+                        json!({ "type": "string", "enum": ["deflate", "store"] }),
+                        "ZIP compression method (default: deflate)."
+                    )
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Streaming PKZIP / ZIP64 archive of all study DICOM instances.",
+                        "content": {
+                            "application/zip": {
+                                "schema": { "type": "string", "format": "binary" }
+                            }
+                        }
+                    },
+                    "400": { "description": "Invalid compression query parameter." },
+                    "404": { "description": "Study not found." }
+                }
+            }
         },
         "/api/studies/{study}/anonymize": {
             "post": {

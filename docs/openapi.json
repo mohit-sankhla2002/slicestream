@@ -1615,6 +1615,63 @@
         ]
       }
     },
+    "/api/series/{uid}/archive": {
+      "get": {
+        "parameters": [
+          {
+            "description": "SeriesInstanceUID",
+            "in": "path",
+            "name": "uid",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "ZIP compression method (default: deflate).",
+            "in": "query",
+            "name": "compression",
+            "required": false,
+            "schema": {
+              "enum": [
+                "deflate",
+                "store"
+              ],
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/zip": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Streaming PKZIP / ZIP64 archive of all series DICOM instances."
+          },
+          "400": {
+            "description": "Invalid compression query parameter."
+          },
+          "404": {
+            "description": "Series not found."
+          }
+        },
+        "security": [
+          {},
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Stream all DICOM instances of a series as a ZIP archive.",
+        "tags": [
+          "Series & Streaming"
+        ]
+      }
+    },
     "/api/series/{uid}/frames/{index}": {
       "get": {
         "parameters": [
@@ -1999,6 +2056,63 @@
           }
         },
         "summary": "Get stability status and aggregates for one study.",
+        "tags": [
+          "Studies"
+        ]
+      }
+    },
+    "/api/studies/{uid}/archive": {
+      "get": {
+        "parameters": [
+          {
+            "description": "StudyInstanceUID",
+            "in": "path",
+            "name": "uid",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "ZIP compression method (default: deflate).",
+            "in": "query",
+            "name": "compression",
+            "required": false,
+            "schema": {
+              "enum": [
+                "deflate",
+                "store"
+              ],
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/zip": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Streaming PKZIP / ZIP64 archive of all study DICOM instances."
+          },
+          "400": {
+            "description": "Invalid compression query parameter."
+          },
+          "404": {
+            "description": "Study not found."
+          }
+        },
+        "security": [
+          {},
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Stream all DICOM instances of a study as a ZIP archive.",
         "tags": [
           "Studies"
         ]

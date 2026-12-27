@@ -23,6 +23,7 @@ use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::services::ServeDir;
 
 pub mod anonymize;
+pub mod archive_download;
 pub mod archive_ingest;
 pub mod archive_jobs;
 pub mod audit;
@@ -129,10 +130,18 @@ pub fn app(state: Arc<AppState>) -> Router {
     let mut read = Router::new()
         .route("/api/series", get(routes::list_series))
         .route("/api/series/{uid}", get(routes::get_series))
+        .route(
+            "/api/series/{uid}/archive",
+            get(archive_download::download_series_archive),
+        )
         .route("/api/series/{uid}/frames/{index}", get(routes::get_frame))
         .route("/api/series/{uid}/stream", get(stream::stream_series))
         .route("/api/studies", get(routes::list_studies))
         .route("/api/studies/{uid}", get(routes::get_study))
+        .route(
+            "/api/studies/{uid}/archive",
+            get(archive_download::download_study_archive),
+        )
         .route("/api/events/studies", get(routes::study_events))
         .route("/openapi.json", get(openapi::get_openapi));
     if state.dicomweb.enabled {

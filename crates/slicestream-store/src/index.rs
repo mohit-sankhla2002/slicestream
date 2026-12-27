@@ -1689,6 +1689,48 @@ impl Index {
         }
     }
 
+    /// Instances belonging to `series_uid` (without requiring `study_uid`), in
+    /// slice position, instance number, and internal id order.
+    pub async fn find_series_instances(
+        &self,
+        series_uid: &str,
+    ) -> Result<Vec<InstanceRef>, sqlx::Error> {
+        match &self.pool {
+            DbPool::Sqlite(pool) => {
+                let rows = sqlx::query(
+                    "SELECT i.id, st.study_instance_uid, s.series_instance_uid, i.sop_instance_uid,
+                            i.sop_class_uid, i.blob_sha256, i.transfer_syntax, i.number_of_frames,
+                            i.frame_info, i.scan_version
+                     FROM instances i
+                     JOIN series s ON s.id = i.series_fk
+                     JOIN studies st ON st.id = s.study_fk
+                     WHERE s.series_instance_uid = ?1
+                     ORDER BY i.slice_position, i.instance_number, i.id",
+                )
+                .bind(series_uid)
+                .fetch_all(pool)
+                .await?;
+                rows.iter().map(|r| decode_instance_ref!(r)).collect()
+            }
+            DbPool::Postgres(pool) => {
+                let rows = sqlx::query(
+                    "SELECT i.id, st.study_instance_uid, s.series_instance_uid, i.sop_instance_uid,
+                            i.sop_class_uid, i.blob_sha256, i.transfer_syntax, i.number_of_frames,
+                            i.frame_info, i.scan_version
+                     FROM instances i
+                     JOIN series s ON s.id = i.series_fk
+                     JOIN studies st ON st.id = s.study_fk
+                     WHERE s.series_instance_uid = $1
+                     ORDER BY i.slice_position NULLS FIRST, i.instance_number NULLS FIRST, i.id",
+                )
+                .bind(series_uid)
+                .fetch_all(pool)
+                .await?;
+                rows.iter().map(|r| decode_instance_ref!(r)).collect()
+            }
+        }
+    }
+
     /// One instance addressed by `(study, series, sop)` together with its
     /// scanned `StoredData` (`None` if unscanned) in a single SQL round-trip.
     /// Returns `Ok(None)` when no matching instance exists.

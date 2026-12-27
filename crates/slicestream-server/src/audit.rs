@@ -585,6 +585,9 @@ pub fn classify(method: &Method, path: &str) -> Option<Classified> {
             let action = if delete { Delete } else { Read };
             Some(Classified::new(InstancesAccessed, action).uids(Some(study), None, None))
         }
+        ["api", "studies", study, "archive"] if read => {
+            Some(Classified::new(InstancesAccessed, Read).uids(Some(study), None, None))
+        }
         ["api", "instances", instance] if delete => {
             Some(Classified::new(InstancesAccessed, Delete).uids(None, None, Some(instance)))
         }
