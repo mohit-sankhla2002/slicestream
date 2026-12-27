@@ -45,6 +45,9 @@ pub struct Config {
     /// `[[plugins]]`: extensible out-of-process HTTP/sidecar plugins.
     #[serde(default)]
     pub plugins: Vec<crate::plugins::PluginConfig>,
+    /// `[routing]`: event-driven auto-routing rules (DIMSE peer and DICOMweb STOW-RS).
+    #[serde(default)]
+    pub routing: crate::routing::RoutingConfig,
 }
 
 impl Config {
@@ -77,6 +80,9 @@ impl Config {
             .validate()
             .map_err(|m| anyhow::anyhow!("{m}"))?;
         crate::plugins::validate_plugins(&self.plugins)?;
+        self.routing
+            .validate(&self.dimse)
+            .map_err(|m| anyhow::anyhow!("{m}"))?;
         if let Some(url) = &self.http.public_url
             && !has_http_host(url)
         {

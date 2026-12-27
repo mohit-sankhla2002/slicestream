@@ -61,10 +61,20 @@ query_retrieve_enabled = true    # enable C-FIND, C-MOVE, and C-GET SCP
 max_find_results = 1000          # maximum matches per C-FIND request (at least 1)
 connect_timeout_secs = 30        # outbound TCP/association timeout for C-MOVE
 
-# Known C-MOVE destinations (each entry maps a MoveDestination AE title to host:port).
+# Known C-MOVE / outbound SCU destinations (each entry maps a MoveDestination AE title to host:port).
 # [[dimse.move_destinations]]
 # ae_title = "WORKSTATION1"
 # addr = "127.0.0.1:11113"
+# tls = false                    # set true to connect over DICOM-over-TLS
+
+# Pure-Rust DICOM-over-TLS (TLS 1.2/1.3) for incoming SCP connections (and
+# optional CA / client identity for outbound TLS SCU connections).
+# [dimse.tls]
+# enabled = false
+# cert_path = "/etc/slicestream/tls/server.crt"
+# key_path = "/etc/slicestream/tls/server.key"
+# ca_cert_path = "/etc/slicestream/tls/ca.crt"
+# require_client_cert = false    # true enables mutual TLS (mTLS)
 
 # Archive and NIfTI uploads: POST /api/archives (ZIP, 7z, RAR, tar, tar.gz,
 # .nii/.nii.gz or a single DICOM file), progress at GET /api/archives/{job}.
@@ -213,3 +223,25 @@ gc_grace_secs = 60                 # grace period before deleting tombstoned blo
 #
 # [plugins.headers]
 # X-Plugin-Token = "optional-static-header"
+
+# Event-driven auto-routing engine: forwards matching instances or stable
+# studies to configured DIMSE peers ([[dimse.move_destinations]]) or remote
+# DICOMweb STOW-RS endpoints with persistent retry tracking in `routing_jobs`.
+[routing]
+enabled = false
+
+# [[routing.rules]]
+# name = "ct-to-archive"
+# on = "instance.stored"         # instance.stored | study.stable
+# modality = "CT"                # optional modality filter (supports * / ?)
+# calling_ae = "CT01"            # optional Calling AE Title filter (supports * / ?)
+# study_description = "Chest"    # optional Study Description substring or * / ? filter
+# peer = "WORKSTATION1"          # DIMSE AE title in [[dimse.move_destinations]]
+# max_retries = 3
+#
+# [[routing.rules]]
+# name = "stable-to-cloud-stow"
+# on = "study.stable"
+# stow_url = "https://pacs.example.org/dicom-web/studies"
+# stow_token = "..."             # optional Bearer token for STOW-RS
+# max_retries = 3

@@ -49,6 +49,8 @@ pub struct ProdState {
     pub compression: crate::compression::CompressionPolicy,
     /// Extensible plugin hook registry (`[[plugins]]`).
     pub plugins: crate::plugins::PluginRegistry,
+    /// DIMSE configuration (`[dimse]`), used by outbound SCU endpoints (`/api/peers/*`).
+    pub dimse: slicestream_dimse::ScpConfig,
 }
 
 impl ProdState {
@@ -66,6 +68,7 @@ impl ProdState {
             prometheus: crate::prometheus::Prometheus::from_config(&config.metrics),
             compression: crate::compression::CompressionPolicy::new(&config.compression),
             plugins: crate::plugins::PluginRegistry::from_config(&config.plugins),
+            dimse: config.dimse.clone(),
         })
     }
 }

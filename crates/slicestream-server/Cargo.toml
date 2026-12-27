@@ -26,6 +26,7 @@ dicom-object = "0.10.1"
 slicestream-store = { path = "../slicestream-store", version = "0.1.0" }
 anyhow = "1.0.104"
 axum = { version = "0.8.9", features = ["ws"] }
+chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
 futures-util = "0.3.34"
 mime = "0.3.18"
 multer = "3.1.0"
