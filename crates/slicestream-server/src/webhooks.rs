@@ -11,7 +11,7 @@ use hmac::{Hmac, Mac};
 use reqwest::header::{CONTENT_TYPE, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
-use slicestream_store::{Ingestor, StoredEvent, StudyStableEvent};
+use slicestream_store::{DeleteScope, DeletedEvent, Ingestor, StoredEvent, StudyStableEvent};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -25,6 +25,12 @@ type HmacSha256 = Hmac<Sha256>;
 pub const EVENT_INSTANCE_STORED: &str = "instance.stored";
 /// Webhook event name emitted when a study transitions to stable.
 pub const EVENT_STUDY_STABLE: &str = "study.stable";
+/// Webhook event name emitted when a study is deleted.
+pub const EVENT_STUDY_DELETED: &str = "study.deleted";
+/// Webhook event name emitted when a series is deleted.
+pub const EVENT_SERIES_DELETED: &str = "series.deleted";
+/// Webhook event name emitted when an instance is deleted.
+pub const EVENT_INSTANCE_DELETED: &str = "instance.deleted";
 
 /// Per-endpoint bounded queue capacity so slow endpoints never stall fast ones
 /// or the ingest pipeline.
@@ -117,6 +123,7 @@ pub fn spawn_dispatcher_with_stats(
     // Subscribe only to locally detected stability transitions (not remote
     // PostgreSQL LISTEN/NOTIFY echoes) so webhooks fire once per cluster.
     let mut stable_rx = ingestor.subscribe_local_stable();
+    let mut deleted_rx = ingestor.subscribe_deleted();
 
     tokio::spawn(async move {
         let proxy_client = reqwest::Client::builder()
@@ -149,7 +156,8 @@ pub fn spawn_dispatcher_with_stats(
 
         let mut stored_open = true;
         let mut stable_open = true;
-        while stored_open || stable_open {
+        let mut deleted_open = true;
+        while stored_open || stable_open || deleted_open {
             let delivery = tokio::select! {
                 _ = shutdown.cancelled() => break,
                 res = stored_rx.recv(), if stored_open => match res {
@@ -171,6 +179,17 @@ pub fn spawn_dispatcher_with_stats(
                     }
                     Err(RecvError::Closed) => {
                         stable_open = false;
+                        continue;
+                    }
+                },
+                res = deleted_rx.recv(), if deleted_open => match res {
+                    Ok(ev) => build_deleted_delivery(&ev),
+                    Err(RecvError::Lagged(n)) => {
+                        tracing::warn!(missed = n, event = "deleted", "webhook dispatcher lagged");
+                        continue;
+                    }
+                    Err(RecvError::Closed) => {
+                        deleted_open = false;
                         continue;
                     }
                 },
@@ -221,6 +240,21 @@ fn build_stable_delivery(ev: &StudyStableEvent) -> Option<WebhookDelivery> {
         Ok(data) => build_delivery(EVENT_STUDY_STABLE, data),
         Err(e) => {
             tracing::error!(event = EVENT_STUDY_STABLE, error = %e, "failed to serialize webhook payload");
+            None
+        }
+    }
+}
+
+fn build_deleted_delivery(ev: &DeletedEvent) -> Option<WebhookDelivery> {
+    let event = match ev.scope {
+        DeleteScope::Study => EVENT_STUDY_DELETED,
+        DeleteScope::Series => EVENT_SERIES_DELETED,
+        DeleteScope::Instance => EVENT_INSTANCE_DELETED,
+    };
+    match serde_json::to_value(ev) {
+        Ok(data) => build_delivery(event, data),
+        Err(e) => {
+            tracing::error!(event, error = %e, "failed to serialize webhook payload");
             None
         }
     }
@@ -437,6 +471,29 @@ mod tests {
         assert_eq!(env.data["patient_id"], "P1");
         assert_eq!(env.data["series_count"], 2);
         assert_eq!(env.data["instance_count"], 10);
+
+        for (scope, expected_event) in [
+            (DeleteScope::Study, EVENT_STUDY_DELETED),
+            (DeleteScope::Series, EVENT_SERIES_DELETED),
+            (DeleteScope::Instance, EVENT_INSTANCE_DELETED),
+        ] {
+            let deleted = build_deleted_delivery(&DeletedEvent {
+                scope,
+                study_uid: Some("1.2.3".into()),
+                series_uid: Some("1.2.3.4".into()),
+                sop_uid: Some("1.2.3.4.5".into()),
+                deleted_instances: 1,
+                deleted_series: 1,
+                deleted_studies: 1,
+                study_uids: vec!["1.2.3".into()],
+                series_uids: vec!["1.2.3.4".into()],
+                sop_uids: vec!["1.2.3.4.5".into()],
+            })
+            .expect("deleted delivery builds");
+            let env: WebhookEnvelope = serde_json::from_slice(&deleted.body).unwrap();
+            assert_eq!(env.event, expected_event);
+            assert_eq!(env.data["deleted_instances"], 1);
+        }
     }
 
     #[tokio::test]

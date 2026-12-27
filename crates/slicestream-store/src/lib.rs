@@ -5,6 +5,7 @@ mod blob;
 mod blob_store;
 mod cache;
 mod config;
+mod deletion;
 mod derived;
 mod frames;
 mod header;
@@ -29,6 +30,9 @@ pub use cache::{CacheStats, TieredCache};
 pub use config::{
     IndexBackend, IndexConfig, ObjectStoreConfig, StorageBackend, StorageConfig, StorageDurability,
     TieredCacheConfig,
+};
+pub use deletion::{
+    DeleteResult, DeleteScope, DeletedEvent, GcReport, ReclaimableBlob, RetentionCandidate,
 };
 pub use derived::{CopyFrame, CopyFrames, CopyState};
 pub use frames::FrameTable;

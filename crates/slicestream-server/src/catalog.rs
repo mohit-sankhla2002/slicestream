@@ -136,9 +136,14 @@ impl SeriesCatalog {
     }
 
     /// Drop the cached entry for `series_uid` (e.g. after a cross-replica
-    /// PostgreSQL `LISTEN/NOTIFY` notification).
+    /// PostgreSQL `LISTEN/NOTIFY` notification or deletion).
     pub async fn invalidate_series(&self, series_uid: &str) {
         self.invalidate(Some(series_uid)).await;
+    }
+
+    /// Drop every cached series entry.
+    pub async fn invalidate_all(&self) {
+        self.invalidate(None).await;
     }
 
     async fn invalidate(&self, series_uid: Option<&str>) {
@@ -152,23 +157,48 @@ impl SeriesCatalog {
         }
     }
 
-    /// Drop cache entries as instances are stored. On a lagged receiver the
-    /// whole cache is cleared. The task ends when the catalog is dropped or
-    /// the ingestor closes its event channel.
+    /// Drop cache entries as instances are stored or deleted. On a lagged
+    /// receiver the whole cache is cleared. The task ends when the catalog is
+    /// dropped or the ingestor closes its event channels.
     pub fn spawn_invalidator(self: &Arc<Self>) {
         let mut events = self.ingestor.subscribe();
+        let mut deleted = self.ingestor.subscribe_deleted();
         let weak: Weak<Self> = Arc::downgrade(self);
         tokio::spawn(async move {
-            loop {
-                let event = events.recv().await;
-                let Some(catalog) = weak.upgrade() else { break };
-                match event {
-                    Ok(e) => catalog.invalidate(Some(&e.series_instance_uid)).await,
-                    Err(RecvError::Lagged(n)) => {
-                        tracing::warn!(missed = n, "catalog invalidator lagged; clearing cache");
-                        catalog.invalidate(None).await;
+            let mut stored_open = true;
+            let mut deleted_open = true;
+            while stored_open || deleted_open {
+                tokio::select! {
+                    event = events.recv(), if stored_open => {
+                        let Some(catalog) = weak.upgrade() else { break };
+                        match event {
+                            Ok(e) => catalog.invalidate(Some(&e.series_instance_uid)).await,
+                            Err(RecvError::Lagged(n)) => {
+                                tracing::warn!(missed = n, "catalog invalidator lagged; clearing cache");
+                                catalog.invalidate(None).await;
+                            }
+                            Err(RecvError::Closed) => stored_open = false,
+                        }
                     }
-                    Err(RecvError::Closed) => break,
+                    event = deleted.recv(), if deleted_open => {
+                        let Some(catalog) = weak.upgrade() else { break };
+                        match event {
+                            Ok(e) => {
+                                if e.series_uids.is_empty() {
+                                    catalog.invalidate(None).await;
+                                } else {
+                                    for uid in &e.series_uids {
+                                        catalog.invalidate(Some(uid)).await;
+                                    }
+                                }
+                            }
+                            Err(RecvError::Lagged(n)) => {
+                                tracing::warn!(missed = n, "catalog delete invalidator lagged; clearing cache");
+                                catalog.invalidate(None).await;
+                            }
+                            Err(RecvError::Closed) => deleted_open = false,
+                        }
+                    }
                 }
             }
         });

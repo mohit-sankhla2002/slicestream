@@ -581,8 +581,12 @@ pub fn classify(method: &Method, path: &str) -> Option<Classified> {
             let action = if delete { Delete } else { Read };
             Some(Classified::new(InstancesAccessed, action).uids(None, Some(series), None))
         }
-        ["api", "studies", study] if read => {
-            Some(Classified::new(InstancesAccessed, Read).uids(Some(study), None, None))
+        ["api", "studies", study] if read || delete => {
+            let action = if delete { Delete } else { Read };
+            Some(Classified::new(InstancesAccessed, action).uids(Some(study), None, None))
+        }
+        ["api", "instances", instance] if delete => {
+            Some(Classified::new(InstancesAccessed, Delete).uids(None, None, Some(instance)))
         }
         ["ws", "series", series, ..] if read => {
             Some(Classified::new(InstancesAccessed, Read).uids(None, Some(series), None))
@@ -713,6 +717,19 @@ pub fn http_events(info: &HttpAuditInfo<'_>, source_id: &str) -> Vec<AuditEvent>
             } else {
                 Vec::new()
             },
+        });
+    }
+    if class.study.is_none()
+        && class.series.is_none()
+        && let Some(instance) = &class.instance
+    {
+        objects.push(ParticipantObject {
+            id: instance.clone(),
+            type_code: 2,
+            type_role: 3,
+            id_type: codes::STUDY_INSTANCE_UID,
+            query: None,
+            instances: vec![instance.clone()],
         });
     }
     events.push(AuditEvent {
@@ -2267,5 +2284,45 @@ mod tests {
         assert_eq!(move_json["participants"][0]["user_id"], "ROUTER_AE");
         assert_eq!(move_json["participants"][2]["user_id"], "ARCHIVE_AE");
         assert_eq!(move_json["objects"][0]["id"], "1.2.840.300");
+    }
+
+    #[test]
+    fn http_delete_routes_emit_atna_delete_action() {
+        for (path, expected_id) in [
+            ("/api/studies/1.2.3", "1.2.3"),
+            ("/api/series/1.2.3.4", "1.2.3.4"),
+            ("/api/instances/1.2.3.4.5", "1.2.3.4.5"),
+            ("/dicom-web/studies/1.2.3", "1.2.3"),
+            ("/dicom-web/studies/1.2.3/series/1.2.3.4", "1.2.3"),
+            (
+                "/dicom-web/studies/1.2.3/series/1.2.3.4/instances/1.2.3.4.5",
+                "1.2.3",
+            ),
+        ] {
+            let class = classify(&Method::DELETE, path)
+                .unwrap_or_else(|| panic!("expected DELETE {path} to be classified"));
+            assert_eq!(class.action, EventAction::Delete, "{path}");
+            assert_eq!(class.class, RequestClass::InstancesAccessed, "{path}");
+
+            let events = http_events(
+                &HttpAuditInfo {
+                    method: &Method::DELETE,
+                    path,
+                    query: None,
+                    client: None,
+                    status: 200,
+                    principal: None,
+                    auth_failure: None,
+                },
+                "PACS",
+            );
+            assert_eq!(events.len(), 1, "{path}");
+            let xml = events[0].to_xml("PACS");
+            assert!(xml.contains("EventActionCode=\"D\""), "{path}: {xml}");
+            assert!(
+                xml.contains(&format!("ParticipantObjectID=\"{expected_id}\"")),
+                "{path}: {xml}"
+            );
+        }
     }
 }

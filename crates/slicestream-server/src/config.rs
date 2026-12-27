@@ -26,6 +26,7 @@ pub struct Config {
     pub htj2k: Htj2kConfig,
     pub stability: StabilityConfig,
     pub webhooks: WebhooksConfig,
+    pub retention: RetentionConfig,
     /// `[metrics]`: Prometheus `GET /metrics` exposition.
     #[serde(default)]
     pub metrics: crate::prometheus::MetricsConfig,
@@ -89,6 +90,15 @@ impl Config {
         if self.stability.check_interval_secs == 0 {
             bail!("[stability] check_interval_secs must be at least 1");
         }
+        if self.retention.check_interval_secs == 0 {
+            bail!("[retention] check_interval_secs must be at least 1");
+        }
+        if self.retention.max_study_age_days == Some(0) {
+            bail!("[retention] max_study_age_days must be at least 1");
+        }
+        if self.retention.max_storage_bytes == Some(0) {
+            bail!("[retention] max_storage_bytes must be at least 1");
+        }
         for (idx, ep) in self.webhooks.endpoints.iter().enumerate() {
             if !has_http_host(&ep.url) {
                 bail!(
@@ -103,9 +113,17 @@ impl Config {
                 bail!("[webhooks.endpoints[{idx}]] events must not be empty");
             }
             for ev in &ep.events {
-                if !matches!(ev.as_str(), "instance.stored" | "study.stable" | "*") {
+                if !matches!(
+                    ev.as_str(),
+                    "instance.stored"
+                        | "study.stable"
+                        | "study.deleted"
+                        | "series.deleted"
+                        | "instance.deleted"
+                        | "*"
+                ) {
                     bail!(
-                        "[webhooks.endpoints[{idx}]] unknown webhook event {ev:?}; expected \"instance.stored\", \"study.stable\", or \"*\""
+                        "[webhooks.endpoints[{idx}]] unknown webhook event {ev:?}; expected \"instance.stored\", \"study.stable\", \"study.deleted\", \"series.deleted\", \"instance.deleted\", or \"*\""
                     );
                 }
             }
@@ -345,6 +363,38 @@ impl Default for StabilityConfig {
             enabled: true,
             stable_age_secs: 60,
             check_interval_secs: 5,
+        }
+    }
+}
+
+/// Automated study retention & blob garbage collection (`[retention]`). Every
+/// field has a default, so `[retention]` may be empty.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RetentionConfig {
+    /// Enable automated TTL / LRU study eviction. (Tombstone blob GC for
+    /// deleted objects still runs even when automated eviction is disabled.)
+    pub enabled: bool,
+    /// Evict studies not updated in more than this many days (at least 1 when set).
+    pub max_study_age_days: Option<u64>,
+    /// High-watermark for total indexed DICOM storage bytes; oldest studies are
+    /// evicted when exceeded (at least 1 when set).
+    pub max_storage_bytes: Option<u64>,
+    /// Seconds between retention and garbage-collection sweeps (at least 1).
+    pub check_interval_secs: u64,
+    /// Grace period in seconds before a deleted blob tombstone is reclaimed from
+    /// the blob store (protects concurrent ingests and deduplication).
+    pub gc_grace_secs: u64,
+}
+
+impl Default for RetentionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_study_age_days: None,
+            max_storage_bytes: None,
+            check_interval_secs: 300,
+            gc_grace_secs: 60,
         }
     }
 }
@@ -642,10 +692,22 @@ X-Api-Key = "token-123"
         let mut c = Config::default();
         c.webhooks.endpoints.push(WebhookEndpoint {
             url: "http://127.0.0.1:8080/hook".into(),
-            events: vec!["study.deleted".into()],
+            events: vec!["study.unknown".into()],
             ..Default::default()
         });
         assert!(c.validate().is_err());
+
+        let mut c = Config::default();
+        c.webhooks.endpoints.push(WebhookEndpoint {
+            url: "http://127.0.0.1:8080/hook".into(),
+            events: vec![
+                "study.deleted".into(),
+                "series.deleted".into(),
+                "instance.deleted".into(),
+            ],
+            ..Default::default()
+        });
+        assert!(c.validate().is_ok());
 
         let mut c = Config::default();
         let mut headers = BTreeMap::new();
@@ -666,5 +728,63 @@ X-Api-Key = "token-123"
             ..Default::default()
         });
         assert!(c.validate().is_err());
+    }
+}
+
+#[cfg(test)]
+mod retention_tests {
+    use super::*;
+
+    #[test]
+    fn retention_defaults_and_toml() {
+        let c: Config = toml::from_str("[retention]\n").unwrap();
+        assert!(!c.retention.enabled);
+        assert_eq!(c.retention.max_study_age_days, None);
+        assert_eq!(c.retention.max_storage_bytes, None);
+        assert_eq!(c.retention.check_interval_secs, 300);
+        assert_eq!(c.retention.gc_grace_secs, 60);
+        assert_eq!(c.retention, Config::default().retention);
+        assert!(c.validate().is_ok());
+
+        let custom: Config = toml::from_str(
+            r#"
+[retention]
+enabled = true
+max_study_age_days = 30
+max_storage_bytes = 1073741824
+check_interval_secs = 60
+gc_grace_secs = 15
+"#,
+        )
+        .unwrap();
+        assert!(custom.retention.enabled);
+        assert_eq!(custom.retention.max_study_age_days, Some(30));
+        assert_eq!(custom.retention.max_storage_bytes, Some(1_073_741_824));
+        assert_eq!(custom.retention.check_interval_secs, 60);
+        assert_eq!(custom.retention.gc_grace_secs, 15);
+        assert!(custom.validate().is_ok());
+    }
+
+    #[test]
+    fn retention_rejects_unknown_fields_and_invalid_values() {
+        let err = toml::from_str::<Config>("[retention]\nbogus = 1\n").unwrap_err();
+        assert!(err.to_string().contains("unknown field"), "{err}");
+
+        let mut c = Config::default();
+        c.retention.check_interval_secs = 0;
+        assert!(c.validate().is_err());
+
+        let mut c = Config::default();
+        c.retention.max_study_age_days = Some(0);
+        assert!(c.validate().is_err());
+
+        let mut c = Config::default();
+        c.retention.max_storage_bytes = Some(0);
+        assert!(c.validate().is_err());
+
+        // gc_grace_secs = 0 is valid.
+        let mut c = Config::default();
+        c.retention.gc_grace_secs = 0;
+        assert!(c.validate().is_ok());
     }
 }

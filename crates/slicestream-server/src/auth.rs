@@ -1933,6 +1933,88 @@ roles = ["reader", "writer"]
     }
 
     #[tokio::test]
+    async fn delete_routes_require_admin() {
+        let paths = [
+            "/api/studies/1.2.3",
+            "/api/series/1.2.3.4",
+            "/api/instances/1.2.3.4.5",
+            "/dicom-web/studies/1.2.3",
+            "/dicom-web/studies/1.2.3/series/1.2.3.4",
+            "/dicom-web/studies/1.2.3/series/1.2.3.4/instances/1.2.3.4.5",
+        ];
+        for path in paths {
+            assert_eq!(
+                required_access(&Method::DELETE, path, true, true),
+                Access::Role(Role::Admin),
+                "{path}"
+            );
+        }
+
+        let app = Router::new()
+            .route(
+                "/api/studies/{uid}",
+                axum::routing::delete(|| async { "ok" }),
+            )
+            .route(
+                "/api/series/{uid}",
+                axum::routing::delete(|| async { "ok" }),
+            )
+            .route(
+                "/api/instances/{sop}",
+                axum::routing::delete(|| async { "ok" }),
+            )
+            .route(
+                "/dicom-web/studies/{study}",
+                axum::routing::delete(|| async { "ok" }),
+            )
+            .route(
+                "/dicom-web/studies/{study}/series/{series}",
+                axum::routing::delete(|| async { "ok" }),
+            )
+            .route(
+                "/dicom-web/studies/{study}/series/{series}/instances/{instance}",
+                axum::routing::delete(|| async { "ok" }),
+            )
+            .layer(axum::middleware::from_fn({
+                let auth = AuthState::from_config(&config());
+                move |req, next| auth_middleware(auth.clone(), req, next)
+            }));
+
+        let reader = hs256(&hs_header(), &claims(&["reader"]), SECRET);
+        let writer = hs256(&hs_header(), &claims(&["writer"]), SECRET);
+        let admin = hs256(&hs_header(), &claims(&["admin"]), SECRET);
+
+        for path in paths {
+            assert_eq!(
+                call(&app, Method::DELETE, path, None).await.status(),
+                StatusCode::UNAUTHORIZED,
+                "unauth {path}"
+            );
+            assert_eq!(
+                call(&app, Method::DELETE, path, Some(&reader))
+                    .await
+                    .status(),
+                StatusCode::FORBIDDEN,
+                "reader {path}"
+            );
+            assert_eq!(
+                call(&app, Method::DELETE, path, Some(&writer))
+                    .await
+                    .status(),
+                StatusCode::FORBIDDEN,
+                "writer {path}"
+            );
+            assert_eq!(
+                call(&app, Method::DELETE, path, Some(&admin))
+                    .await
+                    .status(),
+                StatusCode::OK,
+                "admin {path}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn middleware_honors_health_and_prometheus_auth_flags() {
         let make_app = |auth: AuthState| {
             Router::new()

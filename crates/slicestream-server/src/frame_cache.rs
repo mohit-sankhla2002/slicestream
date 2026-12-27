@@ -501,29 +501,51 @@ impl FrameCache {
         }
     }
 
-    /// Release the entries of each instance as it is stored again. Keys
-    /// are content-addressed, so this only frees memory early; correctness
-    /// never depends on it. On a lagged receiver the whole cache is
-    /// cleared. The task ends when the cache or the ingestor's event
-    /// channel goes away. Needs a Tokio runtime.
+    /// Release the entries of each instance as it is stored again or deleted.
+    /// Keys are content-addressed, so this only frees memory early; correctness
+    /// never depends on it. On a lagged receiver the whole cache is cleared.
+    /// The task ends when the cache or the ingestor's event channels go away.
+    /// Needs a Tokio runtime.
     pub fn spawn_invalidator(&self, ingestor: &Ingestor) {
         let Some(inner) = &self.inner else { return };
         let weak: Weak<Inner> = Arc::downgrade(inner);
         let mut events = ingestor.subscribe();
+        let mut deleted = ingestor.subscribe_deleted();
         tokio::spawn(async move {
-            loop {
-                let event = events.recv().await;
-                let Some(inner) = weak.upgrade() else { break };
-                let cache = FrameCache { inner: Some(inner) };
-                match event {
-                    Ok(e) => {
-                        cache.invalidate_instance(&e.sop_instance_uid);
+            let mut stored_open = true;
+            let mut deleted_open = true;
+            while stored_open || deleted_open {
+                tokio::select! {
+                    event = events.recv(), if stored_open => {
+                        let Some(inner) = weak.upgrade() else { break };
+                        let cache = FrameCache { inner: Some(inner) };
+                        match event {
+                            Ok(e) => {
+                                cache.invalidate_instance(&e.sop_instance_uid);
+                            }
+                            Err(RecvError::Lagged(n)) => {
+                                tracing::warn!(missed = n, "frame cache invalidator lagged; clearing");
+                                cache.clear();
+                            }
+                            Err(RecvError::Closed) => stored_open = false,
+                        }
                     }
-                    Err(RecvError::Lagged(n)) => {
-                        tracing::warn!(missed = n, "frame cache invalidator lagged; clearing");
-                        cache.clear();
+                    event = deleted.recv(), if deleted_open => {
+                        let Some(inner) = weak.upgrade() else { break };
+                        let cache = FrameCache { inner: Some(inner) };
+                        match event {
+                            Ok(e) => {
+                                for sop in &e.sop_uids {
+                                    cache.invalidate_instance(sop);
+                                }
+                            }
+                            Err(RecvError::Lagged(n)) => {
+                                tracing::warn!(missed = n, "frame cache delete invalidator lagged; clearing");
+                                cache.clear();
+                            }
+                            Err(RecvError::Closed) => deleted_open = false,
+                        }
                     }
-                    Err(RecvError::Closed) => break,
                 }
             }
         });

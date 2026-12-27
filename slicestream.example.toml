@@ -105,20 +105,31 @@ enabled = true
 stable_age_secs = 60             # quiet window before a study is marked stable
 check_interval_secs = 5          # how often unstable studies are checked
 
-# Outbound webhooks: signed JSON POST deliveries for instance.stored and
-# study.stable events. Each endpoint has a bounded queue and exponential backoff.
+# Outbound webhooks: signed JSON POST deliveries for instance.stored,
+# study.stable, study.deleted, series.deleted, and instance.deleted events.
+# Each endpoint has a bounded queue and exponential backoff.
 [webhooks]
 enabled = false
 
 # [[webhooks.endpoints]]
 # url = "https://hooks.example.org/dicom"
-# events = ["instance.stored", "study.stable"]  # or ["*"] for all events
+# events = ["instance.stored", "study.stable"]  # or study.deleted, series.deleted, instance.deleted, or ["*"]
 # secret = "whsec_..."             # optional HMAC-SHA256 secret (X-Slicestream-Signature)
 # timeout_secs = 10                # per-attempt HTTP timeout in seconds (at least 1)
 # max_retries = 3                  # retries after the initial failed attempt
 #
 # [webhooks.endpoints.headers]
 # X-Api-Key = "token-123"
+
+# Automated study retention policies and safe tombstone blob garbage collection.
+# Tombstone GC runs periodically even when enabled = false so manual DELETE
+# requests reclaim unreferenced blobs safely after gc_grace_secs.
+[retention]
+enabled = false
+# max_study_age_days = 90          # evict studies not updated in more than N days
+# max_storage_bytes = 107374182400 # LRU high-watermark in bytes (e.g. 100 GiB)
+check_interval_secs = 300          # seconds between retention/GC sweeps (at least 1)
+gc_grace_secs = 60                 # grace period before deleting tombstoned blobs
 
 # Prometheus scrape endpoint: GET /metrics in the text exposition format
 # (text/plain; version=0.0.4). HTTP metrics are labelled by route template,

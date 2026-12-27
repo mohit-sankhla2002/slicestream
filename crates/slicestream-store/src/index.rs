@@ -283,11 +283,11 @@ pub struct Index {
     pub(crate) pool: DbPool,
 }
 
-fn decode_err(msg: String) -> sqlx::Error {
+pub(crate) fn decode_err(msg: String) -> sqlx::Error {
     sqlx::Error::Decode(msg.into())
 }
 
-fn parse_hash(s: &str) -> Result<BlobHash, sqlx::Error> {
+pub(crate) fn parse_hash(s: &str) -> Result<BlobHash, sqlx::Error> {
     BlobHash::from_hex(s).ok_or_else(|| decode_err(format!("invalid blob_sha256 {s:?}")))
 }
 
@@ -295,7 +295,7 @@ fn to_i64(v: u64, what: &str) -> Result<i64, sqlx::Error> {
     i64::try_from(v).map_err(|_| sqlx::Error::Encode(format!("{what} exceeds i64").into()))
 }
 
-fn to_u64(v: i64, what: &str) -> Result<u64, sqlx::Error> {
+pub(crate) fn to_u64(v: i64, what: &str) -> Result<u64, sqlx::Error> {
     u64::try_from(v).map_err(|_| decode_err(format!("invalid {what} {v}")))
 }
 
@@ -1064,14 +1064,17 @@ impl Index {
         rows.iter().map(|s| parse_hash(s)).collect()
     }
 
-    /// Whether any `instances` or `nifti_volumes` row references `hash`.
+    /// Whether any `instances`, `nifti_volumes`, or ready `derived_htj2k` row
+    /// references `hash`.
     pub async fn blob_in_use(&self, hash: &BlobHash) -> Result<bool, sqlx::Error> {
         let hex = hash.to_hex();
         match &self.pool {
             DbPool::Sqlite(pool) => {
                 sqlx::query_scalar(
                     "SELECT EXISTS(SELECT 1 FROM instances WHERE blob_sha256 = ?1)
-                         OR EXISTS(SELECT 1 FROM nifti_volumes WHERE blob_sha256 = ?1)",
+                         OR EXISTS(SELECT 1 FROM nifti_volumes WHERE blob_sha256 = ?1)
+                         OR EXISTS(SELECT 1 FROM derived_htj2k
+                                    WHERE state = 'ready' AND blob_sha256 = ?1)",
                 )
                 .bind(hex)
                 .fetch_one(pool)
@@ -1080,7 +1083,9 @@ impl Index {
             DbPool::Postgres(pool) => {
                 sqlx::query_scalar(
                     "SELECT EXISTS(SELECT 1 FROM instances WHERE blob_sha256 = $1)
-                         OR EXISTS(SELECT 1 FROM nifti_volumes WHERE blob_sha256 = $1)",
+                         OR EXISTS(SELECT 1 FROM nifti_volumes WHERE blob_sha256 = $1)
+                         OR EXISTS(SELECT 1 FROM derived_htj2k
+                                    WHERE state = 'ready' AND blob_sha256 = $1)",
                 )
                 .bind(hex)
                 .fetch_one(pool)

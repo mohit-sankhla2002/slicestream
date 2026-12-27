@@ -171,6 +171,21 @@ fn stow_post(summary: &str, params: Value) -> Value {
     })
 }
 
+fn delete_op(tag: &str, summary: &str, params: Value) -> Value {
+    json!({
+        "tags": [tag],
+        "summary": summary,
+        "security": [{}, { "bearerAuth": [] }],
+        "parameters": params,
+        "responses": {
+            "200": json_ok("Resource deleted and blobs enqueued for garbage collection.", json!({ "$ref": "#/components/schemas/DeleteResult" })),
+            "401": { "description": "Missing or invalid Bearer token." },
+            "403": { "description": "Admin role required." },
+            "404": { "description": "Target resource not found." }
+        }
+    })
+}
+
 fn build_paths() -> Value {
     let study_p = path_param("study", "StudyInstanceUID");
     let series_p = path_param("series", "SeriesInstanceUID");
@@ -209,7 +224,12 @@ fn build_rest_paths() -> Value {
                     "200": json_ok("Series summary.", json!({ "$ref": "#/components/schemas/SeriesSummary" })),
                     "404": { "description": "Series not found." }
                 }
-            }
+            },
+            "delete": delete_op(
+                "Series & Streaming",
+                "Delete a series and all of its instances, pruning an empty parent study and enqueuing affected blobs for GC.",
+                json!([path_param("uid", "SeriesInstanceUID")])
+            )
         },
         "/api/series/{uid}/frames/{index}": {
             "get": {
@@ -285,7 +305,12 @@ fn build_rest_paths() -> Value {
                     "200": json_ok("Study status row.", json!({ "$ref": "#/components/schemas/StudyStatusRow" })),
                     "404": { "description": "Study not found." }
                 }
-            }
+            },
+            "delete": delete_op(
+                "Studies",
+                "Delete a study and all of its series and instances, enqueuing affected blobs for GC.",
+                json!([path_param("uid", "StudyInstanceUID")])
+            )
         },
         "/api/events/studies": {
             "get": {
@@ -320,6 +345,13 @@ fn build_rest_paths() -> Value {
                     "415": { "description": "Content-Type must be application/dicom." }
                 }
             }
+        },
+        "/api/instances/{sop}": {
+            "delete": delete_op(
+                "Studies",
+                "Delete a single instance, pruning empty parent series/study rows and enqueuing affected blobs for GC.",
+                json!([path_param("sop", "SOPInstanceUID")])
+            )
         },
         "/api/archives": {
             "post": {
@@ -557,7 +589,12 @@ fn build_dicomweb_paths(study_p: Value, series_p: Value, inst_p: Value) -> Value
                     "404": { "description": "Study not found." }
                 }
             },
-            "post": stow_post("STOW-RS store instances into a specific study.", json!([study_p.clone()]))
+            "post": stow_post("STOW-RS store instances into a specific study.", json!([study_p.clone()])),
+            "delete": delete_op(
+                "DICOMweb",
+                "Delete a study and all of its series and instances.",
+                json!([study_p.clone()])
+            )
         },
         "/dicom-web/studies/{study}/series/{series}": {
             "get": {
@@ -571,7 +608,12 @@ fn build_dicomweb_paths(study_p: Value, series_p: Value, inst_p: Value) -> Value
                     },
                     "404": { "description": "Series not found." }
                 }
-            }
+            },
+            "delete": delete_op(
+                "DICOMweb",
+                "Delete a series belonging to a study, pruning the study if empty.",
+                json!([study_p.clone(), series_p.clone()])
+            )
         },
         "/dicom-web/studies/{study}/series/{series}/instances/{instance}": {
             "get": {
@@ -588,7 +630,12 @@ fn build_dicomweb_paths(study_p: Value, series_p: Value, inst_p: Value) -> Value
                     },
                     "404": { "description": "Instance not found." }
                 }
-            }
+            },
+            "delete": delete_op(
+                "DICOMweb",
+                "Delete a single instance belonging to a study and series, pruning empty parent rows.",
+                json!([study_p.clone(), series_p.clone(), inst_p.clone()])
+            )
         },
         "/dicom-web/studies/{study}/series/{series}/instances/{instance}/frames/{list}": {
             "get": {
@@ -747,17 +794,62 @@ fn build_schemas() -> Value {
                 "sop_instance_uid": { "type": "string" }
             }
         },
+        "DeleteResult": {
+            "type": "object",
+            "required": [
+                "deleted_instances", "deleted_series", "deleted_studies",
+                "study_uids", "series_uids", "sop_uids", "blobs_enqueued"
+            ],
+            "properties": {
+                "deleted_instances": { "type": "integer", "minimum": 0 },
+                "deleted_series": { "type": "integer", "minimum": 0 },
+                "deleted_studies": { "type": "integer", "minimum": 0 },
+                "study_uids": { "type": "array", "items": { "type": "string" } },
+                "series_uids": { "type": "array", "items": { "type": "string" } },
+                "sop_uids": { "type": "array", "items": { "type": "string" } },
+                "blobs_enqueued": { "type": "integer", "minimum": 0 }
+            }
+        },
+        "DeletedEvent": {
+            "type": "object",
+            "required": [
+                "scope", "deleted_instances", "deleted_series", "deleted_studies",
+                "study_uids", "series_uids", "sop_uids"
+            ],
+            "properties": {
+                "scope": { "type": "string", "enum": ["study", "series", "instance"] },
+                "study_uid": { "type": ["string", "null"] },
+                "series_uid": { "type": ["string", "null"] },
+                "sop_uid": { "type": ["string", "null"] },
+                "deleted_instances": { "type": "integer", "minimum": 0 },
+                "deleted_series": { "type": "integer", "minimum": 0 },
+                "deleted_studies": { "type": "integer", "minimum": 0 },
+                "study_uids": { "type": "array", "items": { "type": "string" } },
+                "series_uids": { "type": "array", "items": { "type": "string" } },
+                "sop_uids": { "type": "array", "items": { "type": "string" } }
+            }
+        },
         "WebhookEnvelope": {
             "type": "object",
             "required": ["id", "event", "timestamp", "data"],
             "properties": {
                 "id": { "type": "string", "pattern": "^[0-9a-f]{32}$" },
-                "event": { "type": "string", "enum": ["instance.stored", "study.stable"] },
+                "event": {
+                    "type": "string",
+                    "enum": [
+                        "instance.stored",
+                        "study.stable",
+                        "study.deleted",
+                        "series.deleted",
+                        "instance.deleted"
+                    ]
+                },
                 "timestamp": { "type": "integer", "minimum": 0 },
                 "data": {
                     "oneOf": [
                         { "$ref": "#/components/schemas/StoredEvent" },
-                        { "$ref": "#/components/schemas/StudyStableEvent" }
+                        { "$ref": "#/components/schemas/StudyStableEvent" },
+                        { "$ref": "#/components/schemas/DeletedEvent" }
                     ]
                 }
             }
@@ -851,6 +943,7 @@ mod tests {
             "/api/studies/{uid}",
             "/api/events/studies",
             "/api/instances",
+            "/api/instances/{sop}",
             "/api/archives",
             "/api/archives/{job}",
             "/api/metrics",
@@ -886,11 +979,20 @@ mod tests {
             assert!(paths.contains_key(required), "missing path {required}");
         }
 
-        // STOW-RS shares /dicom-web/studies and /dicom-web/studies/{study} with GET.
+        // STOW-RS and DELETE share /dicom-web/studies/{study} with GET.
         assert!(paths["/dicom-web/studies"]["get"].is_object());
         assert!(paths["/dicom-web/studies"]["post"].is_object());
         assert!(paths["/dicom-web/studies/{study}"]["get"].is_object());
         assert!(paths["/dicom-web/studies/{study}"]["post"].is_object());
+        assert!(paths["/dicom-web/studies/{study}"]["delete"].is_object());
+        assert!(paths["/dicom-web/studies/{study}/series/{series}"]["delete"].is_object());
+        assert!(
+            paths["/dicom-web/studies/{study}/series/{series}/instances/{instance}"]["delete"]
+                .is_object()
+        );
+        assert!(paths["/api/studies/{uid}"]["delete"].is_object());
+        assert!(paths["/api/series/{uid}"]["delete"].is_object());
+        assert!(paths["/api/instances/{sop}"]["delete"].is_object());
 
         let schemas = spec["components"]["schemas"]
             .as_object()
@@ -901,6 +1003,8 @@ mod tests {
             "StudyStatusRow",
             "StudyStableEvent",
             "StoredEvent",
+            "DeleteResult",
+            "DeletedEvent",
             "WebhookEnvelope",
         ] {
             assert!(schemas.contains_key(schema), "missing schema {schema}");

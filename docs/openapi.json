@@ -60,6 +60,124 @@
         ],
         "type": "object"
       },
+      "DeleteResult": {
+        "properties": {
+          "blobs_enqueued": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "deleted_instances": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "deleted_series": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "deleted_studies": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "series_uids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "sop_uids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "study_uids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "deleted_instances",
+          "deleted_series",
+          "deleted_studies",
+          "study_uids",
+          "series_uids",
+          "sop_uids",
+          "blobs_enqueued"
+        ],
+        "type": "object"
+      },
+      "DeletedEvent": {
+        "properties": {
+          "deleted_instances": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "deleted_series": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "deleted_studies": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "scope": {
+            "enum": [
+              "study",
+              "series",
+              "instance"
+            ],
+            "type": "string"
+          },
+          "series_uid": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "series_uids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "sop_uid": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sop_uids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "study_uid": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "study_uids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "scope",
+          "deleted_instances",
+          "deleted_series",
+          "deleted_studies",
+          "study_uids",
+          "series_uids",
+          "sop_uids"
+        ],
+        "type": "object"
+      },
       "ErrorResponse": {
         "properties": {
           "error": {
@@ -412,13 +530,19 @@
               },
               {
                 "$ref": "#/components/schemas/StudyStableEvent"
+              },
+              {
+                "$ref": "#/components/schemas/DeletedEvent"
               }
             ]
           },
           "event": {
             "enum": [
               "instance.stored",
-              "study.stable"
+              "study.stable",
+              "study.deleted",
+              "series.deleted",
+              "instance.deleted"
             ],
             "type": "string"
           },
@@ -642,6 +766,52 @@
         ]
       }
     },
+    "/api/instances/{sop}": {
+      "delete": {
+        "parameters": [
+          {
+            "description": "SOPInstanceUID",
+            "in": "path",
+            "name": "sop",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeleteResult"
+                }
+              }
+            },
+            "description": "Resource deleted and blobs enqueued for garbage collection."
+          },
+          "401": {
+            "description": "Missing or invalid Bearer token."
+          },
+          "403": {
+            "description": "Admin role required."
+          },
+          "404": {
+            "description": "Target resource not found."
+          }
+        },
+        "security": [
+          {},
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Delete a single instance, pruning empty parent series/study rows and enqueuing affected blobs for GC.",
+        "tags": [
+          "Studies"
+        ]
+      }
+    },
     "/api/metrics": {
       "get": {
         "responses": {
@@ -712,6 +882,50 @@
       }
     },
     "/api/series/{uid}": {
+      "delete": {
+        "parameters": [
+          {
+            "description": "SeriesInstanceUID",
+            "in": "path",
+            "name": "uid",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeleteResult"
+                }
+              }
+            },
+            "description": "Resource deleted and blobs enqueued for garbage collection."
+          },
+          "401": {
+            "description": "Missing or invalid Bearer token."
+          },
+          "403": {
+            "description": "Admin role required."
+          },
+          "404": {
+            "description": "Target resource not found."
+          }
+        },
+        "security": [
+          {},
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Delete a series and all of its instances, pruning an empty parent study and enqueuing affected blobs for GC.",
+        "tags": [
+          "Series & Streaming"
+        ]
+      },
       "get": {
         "parameters": [
           {
@@ -911,6 +1125,50 @@
       }
     },
     "/api/studies/{uid}": {
+      "delete": {
+        "parameters": [
+          {
+            "description": "StudyInstanceUID",
+            "in": "path",
+            "name": "uid",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeleteResult"
+                }
+              }
+            },
+            "description": "Resource deleted and blobs enqueued for garbage collection."
+          },
+          "401": {
+            "description": "Missing or invalid Bearer token."
+          },
+          "403": {
+            "description": "Admin role required."
+          },
+          "404": {
+            "description": "Target resource not found."
+          }
+        },
+        "security": [
+          {},
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Delete a study and all of its series and instances, enqueuing affected blobs for GC.",
+        "tags": [
+          "Studies"
+        ]
+      },
       "get": {
         "parameters": [
           {
@@ -1208,6 +1466,50 @@
       }
     },
     "/dicom-web/studies/{study}": {
+      "delete": {
+        "parameters": [
+          {
+            "description": "StudyInstanceUID",
+            "in": "path",
+            "name": "study",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeleteResult"
+                }
+              }
+            },
+            "description": "Resource deleted and blobs enqueued for garbage collection."
+          },
+          "401": {
+            "description": "Missing or invalid Bearer token."
+          },
+          "403": {
+            "description": "Admin role required."
+          },
+          "404": {
+            "description": "Target resource not found."
+          }
+        },
+        "security": [
+          {},
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Delete a study and all of its series and instances.",
+        "tags": [
+          "DICOMweb"
+        ]
+      },
       "get": {
         "parameters": [
           {
@@ -1514,6 +1816,59 @@
       }
     },
     "/dicom-web/studies/{study}/series/{series}": {
+      "delete": {
+        "parameters": [
+          {
+            "description": "StudyInstanceUID",
+            "in": "path",
+            "name": "study",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "SeriesInstanceUID",
+            "in": "path",
+            "name": "series",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeleteResult"
+                }
+              }
+            },
+            "description": "Resource deleted and blobs enqueued for garbage collection."
+          },
+          "401": {
+            "description": "Missing or invalid Bearer token."
+          },
+          "403": {
+            "description": "Admin role required."
+          },
+          "404": {
+            "description": "Target resource not found."
+          }
+        },
+        "security": [
+          {},
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Delete a series belonging to a study, pruning the study if empty.",
+        "tags": [
+          "DICOMweb"
+        ]
+      },
       "get": {
         "parameters": [
           {
@@ -1601,6 +1956,68 @@
       }
     },
     "/dicom-web/studies/{study}/series/{series}/instances/{instance}": {
+      "delete": {
+        "parameters": [
+          {
+            "description": "StudyInstanceUID",
+            "in": "path",
+            "name": "study",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "SeriesInstanceUID",
+            "in": "path",
+            "name": "series",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "SOPInstanceUID",
+            "in": "path",
+            "name": "instance",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeleteResult"
+                }
+              }
+            },
+            "description": "Resource deleted and blobs enqueued for garbage collection."
+          },
+          "401": {
+            "description": "Missing or invalid Bearer token."
+          },
+          "403": {
+            "description": "Admin role required."
+          },
+          "404": {
+            "description": "Target resource not found."
+          }
+        },
+        "security": [
+          {},
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Delete a single instance belonging to a study and series, pruning empty parent rows.",
+        "tags": [
+          "DICOMweb"
+        ]
+      },
       "get": {
         "parameters": [
           {
