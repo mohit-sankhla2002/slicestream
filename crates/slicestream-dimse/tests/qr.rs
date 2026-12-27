@@ -1279,6 +1279,7 @@ async fn query_retrieve_disabled_rejects_qr() {
             c.move_destinations = vec![MoveDestination {
                 ae_title: "DEST_SCP".to_owned(),
                 addr: "127.0.0.1:11199".to_owned(),
+                tls: false,
             }];
         },
         |_| {},
@@ -1388,6 +1389,7 @@ async fn c_move_study_series_instance_and_multi_uid_to_second_scp() {
             c.move_destinations = vec![MoveDestination {
                 ae_title: "DEST_SCP".to_owned(),
                 addr: dest.addr.to_string(),
+                tls: false,
             }];
         },
         |_| {},
@@ -1655,6 +1657,7 @@ async fn c_move_implicit_vr_le_fallback_reencodes_explicit_vr_le() {
             c.move_destinations = vec![MoveDestination {
                 ae_title: "IMPL_DEST".to_owned(),
                 addr: dest_addr.to_string(),
+                tls: false,
             }];
         },
         |_| {},
@@ -1743,6 +1746,7 @@ async fn c_move_unknown_and_unreachable_destinations() {
             c.move_destinations = vec![MoveDestination {
                 ae_title: "DEAD_AE".to_owned(),
                 addr: dead_addr.to_string(),
+                tls: false,
             }];
         },
         |_| {},
@@ -2188,6 +2192,7 @@ async fn qr_over_in_memory_object_store() {
         c.move_destinations = vec![MoveDestination {
             ae_title: "MEM_DEST".to_owned(),
             addr: dest.addr.to_string(),
+            tls: false,
         }];
     })
     .await;
@@ -2320,6 +2325,7 @@ async fn audit_hook_receives_store_find_get_and_move_events() {
         move_destinations: vec![MoveDestination {
             ae_title: "AUDIT_DEST".to_owned(),
             addr: dest.addr.to_string(),
+            tls: false,
         }],
         ..ScpConfig::default()
     };

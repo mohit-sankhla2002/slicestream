@@ -248,6 +248,168 @@
         ],
         "type": "object"
       },
+      "PeerEchoResponse": {
+        "properties": {
+          "addr": {
+            "type": "string"
+          },
+          "aeTitle": {
+            "type": "string"
+          },
+          "latencyMs": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "status": {
+            "enum": [
+              "ok"
+            ],
+            "type": "string"
+          },
+          "tls": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "aeTitle",
+          "addr",
+          "tls",
+          "status",
+          "latencyMs"
+        ],
+        "type": "object"
+      },
+      "PeerStoreRequest": {
+        "properties": {
+          "seriesUid": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sopUid": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "studyUid": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "PeerStoreResponse": {
+        "properties": {
+          "addr": {
+            "type": "string"
+          },
+          "aeTitle": {
+            "type": "string"
+          },
+          "completed": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "failed": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "failedUids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "warning": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "aeTitle",
+          "addr",
+          "completed",
+          "failed",
+          "warning",
+          "failedUids"
+        ],
+        "type": "object"
+      },
+      "RoutingJobRow": {
+        "properties": {
+          "attempts": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "destination": {
+            "type": "string"
+          },
+          "id": {
+            "type": "integer"
+          },
+          "last_error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "max_attempts": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "next_retry_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "rule_name": {
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "pending",
+              "running",
+              "completed",
+              "failed"
+            ],
+            "type": "string"
+          },
+          "target_type": {
+            "enum": [
+              "instance",
+              "study"
+            ],
+            "type": "string"
+          },
+          "target_uid": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "rule_name",
+          "target_type",
+          "target_uid",
+          "destination",
+          "status",
+          "attempts",
+          "max_attempts",
+          "created_at",
+          "updated_at"
+        ],
+        "type": "object"
+      },
       "SeriesSummary": {
         "properties": {
           "description": {
@@ -685,6 +847,207 @@
         "summary": "Ring buffer of up to 300 recent metrics samples, oldest first.",
         "tags": [
           "Console"
+        ]
+      }
+    },
+    "/api/peers/{ae_title}/echo": {
+      "post": {
+        "parameters": [
+          {
+            "description": "Configured peer AE Title from [[dimse.move_destinations]].",
+            "in": "path",
+            "name": "ae_title",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PeerEchoResponse"
+                }
+              }
+            },
+            "description": "C-ECHO succeeded."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Peer AE Title is not configured."
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "C-ECHO failed or peer unreachable."
+          }
+        },
+        "security": [
+          {},
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Verify connectivity to a configured DIMSE peer using C-ECHO SCU.",
+        "tags": [
+          "Routing & Peers"
+        ]
+      }
+    },
+    "/api/peers/{ae_title}/store": {
+      "post": {
+        "parameters": [
+          {
+            "description": "Configured peer AE Title from [[dimse.move_destinations]].",
+            "in": "path",
+            "name": "ae_title",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PeerStoreRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PeerStoreResponse"
+                }
+              }
+            },
+            "description": "All matching instances stored on peer."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Missing studyUid, seriesUid, and sopUid."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Peer not configured or no matching instances found."
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PeerStoreResponse"
+                }
+              }
+            },
+            "description": "C-STORE failed or one or more sub-operations failed."
+          }
+        },
+        "security": [
+          {},
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Push stored DICOM instances to a configured DIMSE peer using C-STORE SCU.",
+        "tags": [
+          "Routing & Peers"
+        ]
+      }
+    },
+    "/api/routing/jobs": {
+      "get": {
+        "parameters": [
+          {
+            "description": "Filter jobs by status.",
+            "in": "query",
+            "name": "status",
+            "required": false,
+            "schema": {
+              "enum": [
+                "pending",
+                "running",
+                "completed",
+                "failed"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "description": "Page size (default 50).",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "maximum": 500,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Page offset (default 0).",
+            "in": "query",
+            "name": "offset",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/RoutingJobRow"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "List of routing job records."
+          }
+        },
+        "security": [
+          {},
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "List recent auto-routing jobs ordered newest first.",
+        "tags": [
+          "Routing & Peers"
         ]
       }
     },

@@ -47,6 +47,8 @@ pub struct ProdState {
     pub prometheus: crate::prometheus::Prometheus,
     /// Verified frame compression policy and telemetry (`[compression]`).
     pub compression: crate::compression::CompressionPolicy,
+    /// DIMSE configuration (`[dimse]`), used by outbound SCU endpoints (`/api/peers/*`).
+    pub dimse: slicestream_dimse::ScpConfig,
 }
 
 impl ProdState {
@@ -63,6 +65,7 @@ impl ProdState {
             instance_cache: crate::frame_cache::InstanceLookupCache::new(),
             prometheus: crate::prometheus::Prometheus::from_config(&config.metrics),
             compression: crate::compression::CompressionPolicy::new(&config.compression),
+            dimse: config.dimse.clone(),
         })
     }
 }

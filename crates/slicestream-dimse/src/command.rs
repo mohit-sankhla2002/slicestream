@@ -178,6 +178,34 @@ fn ae(tag: dicom_core::Tag, v: &str) -> DataElement<InMemDicomObject> {
     DataElement::new(tag, VR::AE, dicom_value!(Str, v))
 }
 
+pub fn echo_rq(message_id: u16) -> Vec<u8> {
+    serialize(InMemDicomObject::command_from_element_iter([
+        ui(tags::AFFECTED_SOP_CLASS_UID, "1.2.840.10008.1.1"),
+        us(tags::COMMAND_FIELD, 0x0030),
+        us(tags::MESSAGE_ID, message_id),
+        us(tags::COMMAND_DATA_SET_TYPE, 0x0101),
+    ]))
+}
+
+/// Parse a C-ECHO-RSP command set and return `(message_id_being_responded_to, status)`.
+pub fn parse_echo_rsp_status(bytes: &[u8]) -> Result<(u16, u16), CommandError> {
+    let obj = InMemDicomObject::read_dataset_with_ts(bytes, &IMPLICIT_VR_LITTLE_ENDIAN.erased())
+        .map_err(|e| CommandError::Parse(e.to_string()))?;
+    let command_field = u16_of(&obj, tags::COMMAND_FIELD, "CommandField")?;
+    if command_field != 0x8030 {
+        return Err(CommandError::Parse(format!(
+            "expected C-ECHO-RSP command field 0x8030, got 0x{command_field:04X}"
+        )));
+    }
+    let message_id_being_responded_to = u16_of(
+        &obj,
+        tags::MESSAGE_ID_BEING_RESPONDED_TO,
+        "MessageIDBeingRespondedTo",
+    )?;
+    let status = u16_of(&obj, tags::STATUS, "Status")?;
+    Ok((message_id_being_responded_to, status))
+}
+
 pub fn echo_rsp(message_id: u16, sop_class_uid: &str) -> Vec<u8> {
     failure_rsp(0x0030, message_id, Some(sop_class_uid), 0x0000)
 }

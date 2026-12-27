@@ -1,10 +1,11 @@
-//! DIMSE C-MOVE / C-GET retrieve identifier parsing, presentation-context
-//! selection, PDV framing, and streaming dataset reads from [`BlobStore`].
+//! DIMSE C-MOVE / C-GET / C-STORE SCU retrieve identifier parsing, presentation-context
+//! selection, compressed-to-uncompressed transcoding fallback, PDV framing, and
+//! streaming dataset reads from [`BlobStore`].
 
 use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom};
 
 use bytes::Bytes;
-use dicom_core::{DataElement, PrimitiveValue, Tag, VR};
+use dicom_core::{DataElement, DicomValue, PrimitiveValue, Tag, VR};
 use dicom_dictionary_std::{tags, uids};
 use dicom_object::{FileMetaTable, InMemDicomObject};
 use dicom_transfer_syntax_registry::{TransferSyntaxIndex, TransferSyntaxRegistry};
@@ -14,6 +15,8 @@ use dicom_ul::pdu::{
 };
 use futures_util::StreamExt;
 use futures_util::stream::BoxStream;
+use slicestream_codec::{EXPLICIT_VR_LE, transcode_frame};
+use slicestream_core::FrameInfo;
 use slicestream_store::{BlobHash, BlobKind, BlobStore, InstanceRef, RetrieveFilter};
 
 const STATUS_INVALID_SOP_CLASS: u16 = 0x0122;
@@ -35,6 +38,10 @@ pub enum TransferMode {
     Passthrough,
     /// Re-encode an uncompressed dataset to the negotiated target transfer syntax UID.
     Reencode(&'static str),
+    /// Decode compressed pixel data to uncompressed native LE via
+    /// [`slicestream_codec::transcode_frame`] and write the dataset in the
+    /// negotiated uncompressed transfer syntax UID.
+    Transcode(&'static str),
 }
 
 /// Parse a C-MOVE or C-GET SOP Class UID and identifier dataset into a [`RetrieveFilter`].
@@ -93,7 +100,9 @@ pub fn parse_retrieve_identifier(
 ///
 /// Prefers an exact transfer-syntax match (`Passthrough`). If `stored_ts` is
 /// uncompressed, falls back to Explicit VR Little Endian, then Implicit VR Little
-/// Endian (`Reencode`).
+/// Endian (`Reencode`). If `stored_ts` is a supported compressed transfer syntax
+/// (HTJ2K, JPEG-LS, JPEG 2000, JPEG, JPEG Lossless, RLE), falls back to Explicit
+/// VR Little Endian, then Implicit VR Little Endian (`Transcode`).
 pub fn select_presentation_context(
     contexts: &[PresentationContextNegotiated],
     sop_class_uid: &str,
@@ -115,19 +124,20 @@ pub fn select_presentation_context(
         return Some((pc.id, TransferMode::Passthrough));
     }
 
-    if !is_uncompressed_ts(stored_ts) {
+    let make_mode: fn(&'static str) -> TransferMode = if is_uncompressed_ts(stored_ts) {
+        TransferMode::Reencode
+    } else if is_transcodable_compressed_ts(stored_ts) {
+        TransferMode::Transcode
+    } else {
         return None;
-    }
+    };
 
     if let Some(pc) = contexts
         .iter()
         .filter(accepted)
         .find(|pc| trim_uid(&pc.transfer_syntax) == uids::EXPLICIT_VR_LITTLE_ENDIAN)
     {
-        return Some((
-            pc.id,
-            TransferMode::Reencode(uids::EXPLICIT_VR_LITTLE_ENDIAN),
-        ));
+        return Some((pc.id, make_mode(uids::EXPLICIT_VR_LITTLE_ENDIAN)));
     }
 
     if let Some(pc) = contexts
@@ -135,10 +145,7 @@ pub fn select_presentation_context(
         .filter(accepted)
         .find(|pc| trim_uid(&pc.transfer_syntax) == uids::IMPLICIT_VR_LITTLE_ENDIAN)
     {
-        return Some((
-            pc.id,
-            TransferMode::Reencode(uids::IMPLICIT_VR_LITTLE_ENDIAN),
-        ));
+        return Some((pc.id, make_mode(uids::IMPLICIT_VR_LITTLE_ENDIAN)));
     }
 
     None
@@ -282,7 +289,236 @@ pub async fn read_instance_dataset_stream(
             .map_err(io::Error::other)??;
             Ok(futures_util::stream::once(std::future::ready(Ok(Bytes::from(buf)))).boxed())
         }
+        TransferMode::Transcode(target_ts) => {
+            let local = blobs.local_file(&inst.blob, BlobKind::Dicom).await?;
+            let stored_ts = inst.transfer_syntax.clone();
+            let frame_info = inst.frame_info.clone();
+            let number_of_frames = inst.number_of_frames.max(1);
+            let buf = tokio::task::spawn_blocking(move || -> io::Result<Vec<u8>> {
+                let mut obj = dicom_object::open_file(local.path()).map_err(io::Error::other)?;
+                transcode_object_to_uncompressed(
+                    &mut obj,
+                    &stored_ts,
+                    frame_info.as_ref(),
+                    number_of_frames,
+                )?;
+                let ts = TransferSyntaxRegistry.get(target_ts).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("unknown transfer syntax {target_ts}"),
+                    )
+                })?;
+                let mut buf = Vec::new();
+                obj.write_dataset_with_ts(&mut buf, ts)
+                    .map_err(io::Error::other)?;
+                drop(local);
+                Ok(buf)
+            })
+            .await
+            .map_err(io::Error::other)??;
+            Ok(futures_util::stream::once(std::future::ready(Ok(Bytes::from(buf)))).boxed())
+        }
     }
+}
+
+/// Decode encapsulated compressed pixel data in `obj` to native little-endian
+/// pixel data in place so `obj` can be serialized in Explicit/Implicit VR LE.
+fn transcode_object_to_uncompressed(
+    obj: &mut InMemDicomObject,
+    stored_ts: &str,
+    indexed_info: Option<&FrameInfo>,
+    number_of_frames: u32,
+) -> io::Result<()> {
+    let Ok(pixel_elem) = obj.element(tags::PIXEL_DATA) else {
+        // Non-image object with no PixelData: nothing to decode.
+        return Ok(());
+    };
+
+    let frames_encoded: Vec<Vec<u8>> = match pixel_elem.value() {
+        DicomValue::PixelSequence(seq) => extract_encapsulated_frames(
+            seq.offset_table(),
+            seq.fragments(),
+            number_of_frames as usize,
+        )?,
+        DicomValue::Primitive(_) => {
+            // Already native pixel data.
+            return Ok(());
+        }
+        DicomValue::Sequence(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected DICOM sequence value in PixelData",
+            ));
+        }
+    };
+
+    let mut info = match indexed_info {
+        Some(fi) => fi.clone(),
+        None => frame_info_from_object(obj, stored_ts)?,
+    };
+    info.transfer_syntax = trim_uid(stored_ts).to_owned();
+
+    let mut native_pixels = Vec::new();
+    for (idx, frame) in frames_encoded.iter().enumerate() {
+        let decoded = transcode_frame(frame, &info, EXPLICIT_VR_LE, 100).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("transcode frame {idx} from {stored_ts} failed: {e}"),
+            )
+        })?;
+        native_pixels.extend_from_slice(&decoded);
+    }
+
+    if info.bits_allocated > 8 {
+        if native_pixels.len() % 2 != 0 {
+            native_pixels.push(0);
+        }
+        let words: Vec<u16> = native_pixels
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        obj.put(DataElement::new(
+            tags::PIXEL_DATA,
+            VR::OW,
+            PrimitiveValue::U16(words.into()),
+        ));
+    } else {
+        if native_pixels.len() % 2 != 0 {
+            native_pixels.push(0);
+        }
+        obj.put(DataElement::new(
+            tags::PIXEL_DATA,
+            VR::OB,
+            PrimitiveValue::U8(native_pixels.into()),
+        ));
+    }
+
+    // Decoded JPEG/J2K/HTJ2K RGB output is interleaved RGB.
+    if info.samples_per_pixel == 3 {
+        let pi = info.photometric_interpretation.trim();
+        if pi.starts_with("YBR_") {
+            obj.put(DataElement::new(
+                tags::PHOTOMETRIC_INTERPRETATION,
+                VR::CS,
+                PrimitiveValue::from("RGB"),
+            ));
+        }
+        obj.put(DataElement::new(
+            tags::PLANAR_CONFIGURATION,
+            VR::US,
+            PrimitiveValue::from(0u16),
+        ));
+    }
+
+    let _ = obj.remove_element(tags::EXTENDED_OFFSET_TABLE);
+    let _ = obj.remove_element(tags::EXTENDED_OFFSET_TABLE_LENGTHS);
+    Ok(())
+}
+
+fn extract_encapsulated_frames(
+    offset_table: &[u32],
+    fragments: &[Vec<u8>],
+    n_frames: usize,
+) -> io::Result<Vec<Vec<u8>>> {
+    if fragments.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "encapsulated PixelData contains no fragments",
+        ));
+    }
+    let n_frames = n_frames.max(1);
+    if n_frames == 1 {
+        let mut combined = Vec::new();
+        for frag in fragments {
+            combined.extend_from_slice(frag);
+        }
+        return Ok(vec![combined]);
+    }
+    if offset_table.len() == n_frames {
+        // Compute byte offset of each fragment item from the start of fragment 0.
+        // Each item has an 8-byte header (4-byte item tag + 4-byte length).
+        let mut frag_offsets = Vec::with_capacity(fragments.len());
+        let mut cursor = 0u64;
+        for frag in fragments {
+            frag_offsets.push(cursor);
+            cursor = cursor.saturating_add(8).saturating_add(frag.len() as u64);
+        }
+        let mut starts = Vec::with_capacity(n_frames);
+        let mut valid = true;
+        for &off in offset_table {
+            if let Ok(idx) = frag_offsets.binary_search(&u64::from(off)) {
+                starts.push(idx);
+            } else {
+                valid = false;
+                break;
+            }
+        }
+        if valid && starts.first() == Some(&0) && !starts.windows(2).any(|w| w[0] >= w[1]) {
+            let mut out = Vec::with_capacity(n_frames);
+            for (k, &start) in starts.iter().enumerate() {
+                let end = starts.get(k + 1).copied().unwrap_or(fragments.len());
+                let mut frame = Vec::new();
+                for frag in &fragments[start..end] {
+                    frame.extend_from_slice(frag);
+                }
+                out.push(frame);
+            }
+            return Ok(out);
+        }
+    }
+    if fragments.len() == n_frames {
+        return Ok(fragments.to_vec());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!(
+            "cannot map {} encapsulated fragments into {} frames without a valid offset table",
+            fragments.len(),
+            n_frames
+        ),
+    ))
+}
+
+fn frame_info_from_object(obj: &InMemDicomObject, stored_ts: &str) -> io::Result<FrameInfo> {
+    let get_u16 = |tag: Tag, name: &str| -> io::Result<u16> {
+        obj.element(tag)
+            .ok()
+            .and_then(|e| e.to_int::<u16>().ok())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("missing or invalid {name} for transcoding"),
+                )
+            })
+    };
+    let rows = get_u16(tags::ROWS, "Rows")?;
+    let columns = get_u16(tags::COLUMNS, "Columns")?;
+    let bits_allocated = get_u16(tags::BITS_ALLOCATED, "BitsAllocated")?;
+    let bits_stored = get_u16(tags::BITS_STORED, "BitsStored").unwrap_or(bits_allocated);
+    let samples_per_pixel = get_u16(tags::SAMPLES_PER_PIXEL, "SamplesPerPixel").unwrap_or(1);
+    let pixel_representation =
+        get_u16(tags::PIXEL_REPRESENTATION, "PixelRepresentation").unwrap_or(0);
+    let photometric_interpretation = obj
+        .element(tags::PHOTOMETRIC_INTERPRETATION)
+        .ok()
+        .and_then(|e| e.to_str().ok())
+        .map(|s| trim_dicom(&s).to_owned())
+        .unwrap_or_else(|| "MONOCHROME2".to_owned());
+
+    Ok(FrameInfo {
+        rows,
+        columns,
+        bits_allocated,
+        bits_stored,
+        samples_per_pixel,
+        pixel_representation,
+        photometric_interpretation,
+        transfer_syntax: trim_uid(stored_ts).to_owned(),
+        rescale_slope: 1.0,
+        rescale_intercept: 0.0,
+        window_center: None,
+        window_width: None,
+    })
 }
 
 /// Build the C-MOVE / C-GET final response dataset carrying `(0008,0058)`
@@ -307,6 +543,24 @@ fn is_uncompressed_ts(ts: &str) -> bool {
             | uids::EXPLICIT_VR_LITTLE_ENDIAN
             | uids::DEFLATED_EXPLICIT_VR_LITTLE_ENDIAN
             | "1.2.840.10008.1.2.2"
+    )
+}
+
+fn is_transcodable_compressed_ts(ts: &str) -> bool {
+    matches!(
+        ts,
+        uids::RLE_LOSSLESS
+            | "1.2.840.10008.1.2.4.50"
+            | "1.2.840.10008.1.2.4.51"
+            | "1.2.840.10008.1.2.4.57"
+            | "1.2.840.10008.1.2.4.70"
+            | "1.2.840.10008.1.2.4.80"
+            | "1.2.840.10008.1.2.4.81"
+            | "1.2.840.10008.1.2.4.90"
+            | "1.2.840.10008.1.2.4.91"
+            | "1.2.840.10008.1.2.4.201"
+            | "1.2.840.10008.1.2.4.202"
+            | "1.2.840.10008.1.2.4.203"
     )
 }
 
@@ -344,6 +598,7 @@ fn trim_dicom(s: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dicom_core::value::PixelFragmentSequence;
     use dicom_object::FileMetaTableBuilder;
     use dicom_transfer_syntax_registry::entries::{
         EXPLICIT_VR_LITTLE_ENDIAN, IMPLICIT_VR_LITTLE_ENDIAN,
@@ -460,7 +715,7 @@ mod tests {
     }
 
     #[test]
-    fn select_presentation_context_prefers_passthrough_and_uncompressed_fallback() {
+    fn select_presentation_context_prefers_passthrough_reencode_and_transcode_fallback() {
         let contexts = vec![
             PresentationContextNegotiated {
                 id: 1,
@@ -503,13 +758,30 @@ mod tests {
             select_presentation_context(&contexts, uids::CT_IMAGE_STORAGE, "1.2.840.10008.1.2.2"),
             Some((5, TransferMode::Reencode(uids::EXPLICIT_VR_LITTLE_ENDIAN)))
         );
-        // Compressed TS does not fall back to Reencode when not negotiated.
+        // Supported compressed transfer syntaxes fall back to Transcode -> Explicit VR LE.
+        for compressed in [
+            uids::RLE_LOSSLESS,
+            slicestream_codec::HTJ2K_RPCL,
+            slicestream_codec::JPEGLS_LOSSLESS,
+            slicestream_codec::J2K_LOSSLESS,
+            slicestream_codec::JPEG_BASELINE,
+        ] {
+            assert_eq!(
+                select_presentation_context(&contexts, uids::CT_IMAGE_STORAGE, compressed),
+                Some((5, TransferMode::Transcode(uids::EXPLICIT_VR_LITTLE_ENDIAN)))
+            );
+        }
+        // Unsupported compressed TS (e.g. MPEG2) still returns None.
         assert_eq!(
-            select_presentation_context(&contexts, uids::CT_IMAGE_STORAGE, uids::RLE_LOSSLESS),
+            select_presentation_context(
+                &contexts,
+                uids::CT_IMAGE_STORAGE,
+                "1.2.840.10008.1.2.4.100"
+            ),
             None
         );
 
-        // Only Implicit VR LE accepted -> falls back to Implicit VR LE.
+        // Only Implicit VR LE accepted -> falls back to Implicit VR LE for both Reencode and Transcode.
         let implicit_only = vec![contexts[1].clone()];
         assert_eq!(
             select_presentation_context(
@@ -518,6 +790,10 @@ mod tests {
                 uids::EXPLICIT_VR_LITTLE_ENDIAN
             ),
             Some((3, TransferMode::Reencode(uids::IMPLICIT_VR_LITTLE_ENDIAN)))
+        );
+        assert_eq!(
+            select_presentation_context(&implicit_only, uids::CT_IMAGE_STORAGE, uids::RLE_LOSSLESS),
+            Some((3, TransferMode::Transcode(uids::IMPLICIT_VR_LITTLE_ENDIAN)))
         );
     }
 
@@ -562,6 +838,117 @@ mod tests {
         temp.write_chunk(bytes).await.unwrap();
         let spooled = temp.finish().await.unwrap();
         blobs.commit(spooled, BlobKind::Dicom).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn read_instance_dataset_stream_transcodes_compressed_rle_and_htj2k() {
+        let dir = tempfile::tempdir().unwrap();
+        let blobs = BlobStore::open(&StorageConfig {
+            root: dir.path().join("store"),
+            ..StorageConfig::default()
+        })
+        .unwrap();
+
+        let rows = 16u16;
+        let cols = 16u16;
+        let pixels_u16: Vec<u16> = (0..usize::from(rows) * usize::from(cols))
+            .map(|i| (i * 17) as u16)
+            .collect();
+        let raw_le: Vec<u8> = pixels_u16.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let raw_info = FrameInfo {
+            rows,
+            columns: cols,
+            bits_allocated: 16,
+            bits_stored: 16,
+            samples_per_pixel: 1,
+            pixel_representation: 0,
+            photometric_interpretation: "MONOCHROME2".into(),
+            transfer_syntax: EXPLICIT_VR_LE.into(),
+            rescale_slope: 1.0,
+            rescale_intercept: 0.0,
+            window_center: None,
+            window_width: None,
+        };
+
+        for target_compressed_ts in [
+            slicestream_codec::RLE_LOSSLESS,
+            slicestream_codec::HTJ2K_RPCL,
+        ] {
+            let compressed =
+                transcode_frame(&raw_le, &raw_info, target_compressed_ts, 100).unwrap();
+            let mut obj = InMemDicomObject::from_element_iter([
+                str_elem(tags::SOP_CLASS_UID, VR::UI, uids::CT_IMAGE_STORAGE),
+                str_elem(tags::SOP_INSTANCE_UID, VR::UI, "1.2.3.4.99"),
+                DataElement::new(tags::ROWS, VR::US, PrimitiveValue::from(rows)),
+                DataElement::new(tags::COLUMNS, VR::US, PrimitiveValue::from(cols)),
+                DataElement::new(tags::BITS_ALLOCATED, VR::US, PrimitiveValue::from(16u16)),
+                DataElement::new(tags::BITS_STORED, VR::US, PrimitiveValue::from(16u16)),
+                DataElement::new(tags::HIGH_BIT, VR::US, PrimitiveValue::from(15u16)),
+                DataElement::new(tags::SAMPLES_PER_PIXEL, VR::US, PrimitiveValue::from(1u16)),
+                DataElement::new(
+                    tags::PIXEL_REPRESENTATION,
+                    VR::US,
+                    PrimitiveValue::from(0u16),
+                ),
+                str_elem(tags::PHOTOMETRIC_INTERPRETATION, VR::CS, "MONOCHROME2"),
+            ]);
+            obj.put(DataElement::new(
+                tags::PIXEL_DATA,
+                VR::OB,
+                DicomValue::PixelSequence(PixelFragmentSequence::new(vec![], vec![compressed])),
+            ));
+
+            let meta = FileMetaTableBuilder::new()
+                .media_storage_sop_class_uid(uids::CT_IMAGE_STORAGE)
+                .media_storage_sop_instance_uid("1.2.3.4.99")
+                .transfer_syntax(target_compressed_ts)
+                .build()
+                .unwrap();
+            let file_obj = obj.with_exact_meta(meta);
+            let mut part10 = Vec::new();
+            file_obj.write_all(&mut part10).unwrap();
+
+            let hash = commit_bytes(&blobs, &part10).await;
+            let inst = InstanceRef {
+                id: 1,
+                study_uid: "1.2.3".into(),
+                series_uid: "1.2.3.4".into(),
+                sop_uid: "1.2.3.4.99".into(),
+                sop_class_uid: uids::CT_IMAGE_STORAGE.into(),
+                blob: hash,
+                transfer_syntax: target_compressed_ts.into(),
+                number_of_frames: 1,
+                frame_info: Some(FrameInfo {
+                    transfer_syntax: target_compressed_ts.into(),
+                    ..raw_info.clone()
+                }),
+                scanned: true,
+            };
+
+            let mut stream = read_instance_dataset_stream(
+                &blobs,
+                &inst,
+                TransferMode::Transcode(uids::EXPLICIT_VR_LITTLE_ENDIAN),
+            )
+            .await
+            .unwrap();
+            let mut out = Vec::new();
+            while let Some(chunk) = stream.next().await {
+                out.extend_from_slice(&chunk.unwrap());
+            }
+
+            let decoded_obj = InMemDicomObject::read_dataset_with_ts(
+                &out[..],
+                &EXPLICIT_VR_LITTLE_ENDIAN.erased(),
+            )
+            .unwrap();
+            let decoded_pixels = decoded_obj
+                .element(tags::PIXEL_DATA)
+                .unwrap()
+                .to_bytes()
+                .unwrap();
+            assert_eq!(decoded_pixels.as_ref(), raw_le.as_slice());
+        }
     }
 
     #[tokio::test]

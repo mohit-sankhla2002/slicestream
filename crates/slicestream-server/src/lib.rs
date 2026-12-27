@@ -39,6 +39,7 @@ pub mod prod;
 mod progressive;
 pub mod prometheus;
 pub mod routes;
+pub mod routing;
 pub mod stow;
 pub mod stream;
 pub mod webhooks;
@@ -132,6 +133,12 @@ pub fn app(state: Arc<AppState>) -> Router {
             .layer(DefaultBodyLimit::disable());
     }
 
+    // Auto-routing jobs and on-demand DIMSE peer endpoints: no CORS.
+    let routing_ops = Router::new()
+        .route("/api/routing/jobs", get(routing::list_routing_jobs))
+        .route("/api/peers/{ae_title}/echo", post(routing::peer_echo))
+        .route("/api/peers/{ae_title}/store", post(routing::peer_store));
+
     // Every route, including static files, checks Host against DNS rebinding.
     let allowed = Arc::new(hosts::HostAllowList::from_config(&state.http));
     let gauges = Arc::clone(&state.gauges);
@@ -151,6 +158,7 @@ pub fn app(state: Arc<AppState>) -> Router {
         .merge(health)
         .merge(console)
         .merge(archives)
+        .merge(routing_ops)
         // Static files answer GET/HEAD only; any other method on a path no
         // route claims is 404, so an unmounted API route reads as absent.
         .fallback_service(
@@ -254,6 +262,7 @@ pub async fn start(config: Config, shutdown: CancellationToken) -> anyhow::Resul
         .with_context(|| format!("binding HTTP on {}", config.http.addr))?;
     let http_addr = listener.local_addr()?;
 
+    let dimse_cfg_for_routing = config.dimse.clone();
     let dimse_max = config
         .dimse
         .enabled
@@ -323,6 +332,14 @@ pub async fn start(config: Config, shutdown: CancellationToken) -> anyhow::Resul
             config.webhooks,
             shutdown.clone(),
             prod.prometheus.webhook_stats(),
+        )
+    });
+    let routing_worker = (config.routing.enabled && !config.routing.rules.is_empty()).then(|| {
+        routing::spawn_dispatcher(
+            Arc::clone(&ingestor),
+            config.routing,
+            dimse_cfg_for_routing,
+            shutdown.clone(),
         )
     });
     if config.dicomweb.enabled && !config.auth.enabled && !http_addr.ip().is_loopback() {
@@ -448,7 +465,7 @@ pub async fn start(config: Config, shutdown: CancellationToken) -> anyhow::Resul
             let _ = h.await;
         }
         let workers = async {
-            let (backfill, copier, stability, webhooks, pg_listener) = tokio::join!(
+            let (backfill, copier, stability, webhooks, routing_worker, pg_listener) = tokio::join!(
                 backfill,
                 async {
                     match copier {
@@ -469,13 +486,26 @@ pub async fn start(config: Config, shutdown: CancellationToken) -> anyhow::Resul
                     }
                 },
                 async {
+                    match routing_worker {
+                        Some(r) => r.await.map(Some),
+                        None => Ok(None),
+                    }
+                },
+                async {
                     match pg_listener {
                         Some(p) => p.await.map(Some),
                         None => Ok(None),
                     }
                 },
             );
-            drop((backfill, copier, stability, webhooks, pg_listener));
+            drop((
+                backfill,
+                copier,
+                stability,
+                webhooks,
+                routing_worker,
+                pg_listener,
+            ));
         };
         if tokio::time::timeout(HTTP_SHUTDOWN_GRACE, workers)
             .await

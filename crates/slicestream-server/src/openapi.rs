@@ -382,6 +382,59 @@ fn build_rest_paths() -> Value {
                 }
             }
         },
+        "/api/routing/jobs": {
+            "get": {
+                "tags": ["Routing & Peers"],
+                "summary": "List recent auto-routing jobs ordered newest first.",
+                "security": [{}, { "bearerAuth": [] }],
+                "parameters": [
+                    query_param("status", json!({ "type": "string", "enum": ["pending", "running", "completed", "failed"] }), "Filter jobs by status."),
+                    query_param("limit", json!({ "type": "integer", "minimum": 1, "maximum": 500 }), "Page size (default 50)."),
+                    query_param("offset", json!({ "type": "integer", "minimum": 0 }), "Page offset (default 0).")
+                ],
+                "responses": {
+                    "200": json_ok(
+                        "List of routing job records.",
+                        json!({ "type": "array", "items": { "$ref": "#/components/schemas/RoutingJobRow" } })
+                    )
+                }
+            }
+        },
+        "/api/peers/{ae_title}/echo": {
+            "post": {
+                "tags": ["Routing & Peers"],
+                "summary": "Verify connectivity to a configured DIMSE peer using C-ECHO SCU.",
+                "security": [{}, { "bearerAuth": [] }],
+                "parameters": [path_param("ae_title", "Configured peer AE Title from [[dimse.move_destinations]].")],
+                "responses": {
+                    "200": json_ok("C-ECHO succeeded.", json!({ "$ref": "#/components/schemas/PeerEchoResponse" })),
+                    "404": json_ok("Peer AE Title is not configured.", json!({ "$ref": "#/components/schemas/ErrorResponse" })),
+                    "502": json_ok("C-ECHO failed or peer unreachable.", json!({ "$ref": "#/components/schemas/ErrorResponse" }))
+                }
+            }
+        },
+        "/api/peers/{ae_title}/store": {
+            "post": {
+                "tags": ["Routing & Peers"],
+                "summary": "Push stored DICOM instances to a configured DIMSE peer using C-STORE SCU.",
+                "security": [{}, { "bearerAuth": [] }],
+                "parameters": [path_param("ae_title", "Configured peer AE Title from [[dimse.move_destinations]].")],
+                "requestBody": {
+                    "required": true,
+                    "content": {
+                        "application/json": {
+                            "schema": { "$ref": "#/components/schemas/PeerStoreRequest" }
+                        }
+                    }
+                },
+                "responses": {
+                    "200": json_ok("All matching instances stored on peer.", json!({ "$ref": "#/components/schemas/PeerStoreResponse" })),
+                    "400": json_ok("Missing studyUid, seriesUid, and sopUid.", json!({ "$ref": "#/components/schemas/ErrorResponse" })),
+                    "404": json_ok("Peer not configured or no matching instances found.", json!({ "$ref": "#/components/schemas/ErrorResponse" })),
+                    "502": json_ok("C-STORE failed or one or more sub-operations failed.", json!({ "$ref": "#/components/schemas/PeerStoreResponse" }))
+                }
+            }
+        },
         "/healthz": {
             "get": {
                 "tags": ["Health"],
@@ -817,6 +870,58 @@ fn build_schemas() -> Value {
                 "connections": { "type": "object" }
             }
         },
+        "RoutingJobRow": {
+            "type": "object",
+            "required": [
+                "id", "rule_name", "target_type", "target_uid", "destination",
+                "status", "attempts", "max_attempts", "created_at", "updated_at"
+            ],
+            "properties": {
+                "id": { "type": "integer" },
+                "rule_name": { "type": "string" },
+                "target_type": { "type": "string", "enum": ["instance", "study"] },
+                "target_uid": { "type": "string" },
+                "destination": { "type": "string" },
+                "status": { "type": "string", "enum": ["pending", "running", "completed", "failed"] },
+                "attempts": { "type": "integer", "minimum": 0 },
+                "max_attempts": { "type": "integer", "minimum": 1 },
+                "next_retry_at": { "type": ["string", "null"] },
+                "last_error": { "type": ["string", "null"] },
+                "created_at": { "type": "string" },
+                "updated_at": { "type": "string" }
+            }
+        },
+        "PeerEchoResponse": {
+            "type": "object",
+            "required": ["aeTitle", "addr", "tls", "status", "latencyMs"],
+            "properties": {
+                "aeTitle": { "type": "string" },
+                "addr": { "type": "string" },
+                "tls": { "type": "boolean" },
+                "status": { "type": "string", "enum": ["ok"] },
+                "latencyMs": { "type": "integer", "minimum": 0 }
+            }
+        },
+        "PeerStoreRequest": {
+            "type": "object",
+            "properties": {
+                "studyUid": { "type": ["string", "null"] },
+                "seriesUid": { "type": ["string", "null"] },
+                "sopUid": { "type": ["string", "null"] }
+            }
+        },
+        "PeerStoreResponse": {
+            "type": "object",
+            "required": ["aeTitle", "addr", "completed", "failed", "warning", "failedUids"],
+            "properties": {
+                "aeTitle": { "type": "string" },
+                "addr": { "type": "string" },
+                "completed": { "type": "integer", "minimum": 0 },
+                "failed": { "type": "integer", "minimum": 0 },
+                "warning": { "type": "integer", "minimum": 0 },
+                "failedUids": { "type": "array", "items": { "type": "string" } }
+            }
+        },
         "ErrorResponse": {
             "type": "object",
             "required": ["error", "status"],
@@ -856,6 +961,9 @@ mod tests {
             "/api/metrics",
             "/api/metrics/history",
             "/api/console/series",
+            "/api/routing/jobs",
+            "/api/peers/{ae_title}/echo",
+            "/api/peers/{ae_title}/store",
             "/healthz",
             "/readyz",
             "/metrics",
@@ -902,6 +1010,10 @@ mod tests {
             "StudyStableEvent",
             "StoredEvent",
             "WebhookEnvelope",
+            "RoutingJobRow",
+            "PeerEchoResponse",
+            "PeerStoreRequest",
+            "PeerStoreResponse",
         ] {
             assert!(schemas.contains_key(schema), "missing schema {schema}");
         }

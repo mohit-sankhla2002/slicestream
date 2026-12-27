@@ -28,8 +28,8 @@ use dicom_ul::pdu::{
     AssociationRJServiceUserReason, PDataValue, PDataValueType, PresentationContextNegotiated,
     PresentationContextResultReason, RequestorRoles, UserIdentity,
 };
-use futures_util::StreamExt;
 use slicestream_store::{Expectations, IngestSource, Ingestor, TempBlob, write_part10_prefix};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
@@ -38,9 +38,11 @@ use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, debug, field, info, info_span, warn};
 
 use crate::audit::{DimseAuditEvent, DimseAuditHook};
+use crate::scu::{read_store_rsp, send_store_sub_op};
+use crate::tls::{build_client_config, build_server_config, server_name_from_addr};
 use crate::transfer::{
-    TransferMode, failed_sop_dataset, max_pdv_payload, parse_retrieve_identifier, pdv_chunks,
-    read_instance_dataset_stream, select_presentation_context,
+    failed_sop_dataset, max_pdv_payload, parse_retrieve_identifier, pdv_chunks,
+    select_presentation_context,
 };
 use crate::{
     DimseRequest, PdvAssembler, PdvEvent, ScpConfig, SubOpCounts, echo_rsp, failure_rsp, find,
@@ -67,7 +69,6 @@ const STATUS_CANNOT_UNDERSTAND: u16 = 0xC000;
 const STATUS_UNRECOGNIZED_OPERATION: u16 = 0x0211;
 
 type Options = ServerAssociationOptions<'static, PeerAllowList, QrNegotiation>;
-type ServerAssoc = AsyncServerAssociation<TcpStream>;
 
 /// Accept SCU/SCP role selection requested by peers (needed for C-GET sub-stores).
 #[derive(Debug, Clone, Copy, Default)]
@@ -125,10 +126,21 @@ pub struct StoreScp {
     local_addr: SocketAddr,
     active: Arc<AtomicUsize>,
     audit_hook: Option<DimseAuditHook>,
+    tls_server_config: Option<Arc<rustls::ServerConfig>>,
 }
 
 impl StoreScp {
     pub async fn bind(cfg: ScpConfig, ingestor: Arc<Ingestor>) -> io::Result<StoreScp> {
+        cfg.validate()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let tls_server_config = if cfg.tls.enabled {
+            Some(
+                build_server_config(&cfg.tls)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?,
+            )
+        } else {
+            None
+        };
         let listener = TcpListener::bind(cfg.addr).await?;
         let local_addr = listener.local_addr()?;
         Ok(StoreScp {
@@ -138,6 +150,7 @@ impl StoreScp {
             local_addr,
             active: Arc::new(AtomicUsize::new(0)),
             audit_hook: None,
+            tls_server_config,
         })
     }
 
@@ -162,14 +175,20 @@ impl StoreScp {
     /// associations finish for up to 30 s before aborting them.
     pub async fn run(self, shutdown: CancellationToken) -> io::Result<()> {
         let cfg = Arc::new(self.cfg);
-        let options = Arc::new(build_options(&cfg));
+        let tls_enabled = self.tls_server_config.is_some();
+        let options = Arc::new(build_options(&cfg, self.tls_server_config));
         let timeouts = Timeouts {
             handshake: Duration::from_secs(cfg.handshake_timeout_secs),
             idle: Duration::from_secs(cfg.idle_timeout_secs),
         };
         let permits = Arc::new(Semaphore::new(cfg.max_associations));
         let mut tasks = JoinSet::new();
-        info!(addr = %self.local_addr, ae_title = %cfg.ae_title, "DIMSE SCP listening");
+        info!(
+            addr = %self.local_addr,
+            ae_title = %cfg.ae_title,
+            tls = tls_enabled,
+            "DIMSE SCP listening"
+        );
 
         loop {
             tokio::select! {
@@ -187,6 +206,7 @@ impl StoreScp {
                         tasks.spawn(serve(
                             stream,
                             peer,
+                            tls_enabled,
                             Arc::clone(&cfg),
                             Arc::clone(&options),
                             timeouts,
@@ -233,7 +253,7 @@ fn log_join(res: Result<(), tokio::task::JoinError>) {
     }
 }
 
-fn build_options(cfg: &ScpConfig) -> Options {
+fn build_options(cfg: &ScpConfig, tls: Option<Arc<rustls::ServerConfig>>) -> Options {
     let mut opts = ServerAssociationOptions::new()
         .ae_title(cfg.ae_title.clone())
         .ae_access_control(PeerAllowList {
@@ -252,6 +272,9 @@ fn build_options(cfg: &ScpConfig) -> Options {
         .max_pdu_length(cfg.max_pdu_length)
         .read_timeout(Duration::from_secs(cfg.read_timeout_secs))
         .write_timeout(Duration::from_secs(cfg.write_timeout_secs));
+    if let Some(tls_cfg) = tls {
+        opts = opts.tls_config(tls_cfg);
+    }
     for ts in TransferSyntaxRegistry.iter() {
         opts = opts.with_transfer_syntax(ts.uid());
     }
@@ -286,6 +309,7 @@ impl Drop for ActiveGuard {
 async fn serve(
     stream: TcpStream,
     peer: SocketAddr,
+    tls_enabled: bool,
     cfg: Arc<ScpConfig>,
     options: Arc<Options>,
     timeouts: Timeouts,
@@ -302,43 +326,76 @@ async fn serve(
     async move {
         // The permit is already held, so bound the whole handshake: a silent
         // connection must not keep its slot for longer than this.
-        let assoc =
-            match tokio::time::timeout(timeouts.handshake, options.establish_async(stream)).await {
-                Ok(Ok(a)) => a,
-                Ok(Err(e)) => {
-                    info!(error = %e, "association not established");
-                    return;
-                }
-                Err(_) => {
-                    info!("handshake timed out; dropping connection");
-                    return;
-                }
-            };
-        let calling_ae = assoc.peer_ae_title().trim().to_owned();
-        let called_ae = assoc.called_ae_title().trim().to_owned();
-        let peer_max_pdu = assoc.requestor_max_pdu_length();
-        let span = tracing::Span::current();
-        span.record("calling_ae", calling_ae.as_str());
-        span.record("called_ae", called_ae.as_str());
-        info!("association established");
-        let session = Session {
-            cfg,
-            ingestor,
-            contexts: assoc.presentation_contexts().to_vec(),
-            peer,
-            peer_max_pdu,
-            calling_ae,
-            called_ae,
-            audit_hook,
-            assembler: PdvAssembler::new(MAX_COMMAND_BYTES),
-            state: State::Idle,
-            idle_timeout: timeouts.idle,
-            commands: 0,
-        };
-        session.run(assoc).await;
+        if tls_enabled {
+            let assoc =
+                match tokio::time::timeout(timeouts.handshake, options.establish_tls_async(stream))
+                    .await
+                {
+                    Ok(Ok(a)) => a,
+                    Ok(Err(e)) => {
+                        info!(error = %e, "TLS association not established");
+                        return;
+                    }
+                    Err(_) => {
+                        info!("TLS handshake timed out; dropping connection");
+                        return;
+                    }
+                };
+            run_established(assoc, peer, cfg, timeouts, ingestor, audit_hook).await;
+        } else {
+            let assoc =
+                match tokio::time::timeout(timeouts.handshake, options.establish_async(stream))
+                    .await
+                {
+                    Ok(Ok(a)) => a,
+                    Ok(Err(e)) => {
+                        info!(error = %e, "association not established");
+                        return;
+                    }
+                    Err(_) => {
+                        info!("handshake timed out; dropping connection");
+                        return;
+                    }
+                };
+            run_established(assoc, peer, cfg, timeouts, ingestor, audit_hook).await;
+        }
     }
     .instrument(span)
     .await
+}
+
+async fn run_established<S>(
+    assoc: AsyncServerAssociation<S>,
+    peer: SocketAddr,
+    cfg: Arc<ScpConfig>,
+    timeouts: Timeouts,
+    ingestor: Arc<Ingestor>,
+    audit_hook: Option<DimseAuditHook>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    let calling_ae = assoc.peer_ae_title().trim().to_owned();
+    let called_ae = assoc.called_ae_title().trim().to_owned();
+    let peer_max_pdu = assoc.requestor_max_pdu_length();
+    let span = tracing::Span::current();
+    span.record("calling_ae", calling_ae.as_str());
+    span.record("called_ae", called_ae.as_str());
+    info!("association established");
+    let session = Session {
+        cfg,
+        ingestor,
+        contexts: assoc.presentation_contexts().to_vec(),
+        peer,
+        peer_max_pdu,
+        calling_ae,
+        called_ae,
+        audit_hook,
+        assembler: PdvAssembler::new(MAX_COMMAND_BYTES),
+        state: State::Idle,
+        idle_timeout: timeouts.idle,
+        commands: 0,
+    };
+    session.run(assoc).await;
 }
 
 enum QrOp {
@@ -434,7 +491,10 @@ impl Session {
         }
     }
 
-    async fn run(mut self, mut assoc: ServerAssoc) {
+    async fn run<S>(mut self, mut assoc: AsyncServerAssociation<S>)
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send,
+    {
         // The idle clock runs only between operations (state `Idle`, which
         // includes a partially received command). While a data set is being
         // received, the per-PDU read timeout applies instead.
@@ -970,13 +1030,16 @@ impl Session {
         }
     }
 
-    async fn run_qr(
+    async fn run_qr<S>(
         &mut self,
-        assoc: &mut ServerAssoc,
+        assoc: &mut AsyncServerAssociation<S>,
         pc_id: u8,
         op: QrOp,
         ident_bytes: &[u8],
-    ) -> Result<(), SessionErr> {
+    ) -> Result<(), SessionErr>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send,
+    {
         match op {
             QrOp::Find {
                 message_id,
@@ -1031,14 +1094,17 @@ impl Session {
         Ok(buf)
     }
 
-    async fn handle_find(
+    async fn handle_find<S>(
         &mut self,
-        assoc: &mut ServerAssoc,
+        assoc: &mut AsyncServerAssociation<S>,
         pc_id: u8,
         message_id: u16,
         sop_class_uid: &str,
         ident_bytes: &[u8],
-    ) -> Result<(), SessionErr> {
+    ) -> Result<(), SessionErr>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send,
+    {
         let ident = match self.decode_dataset(pc_id, ident_bytes) {
             Ok(obj) => obj,
             Err(status) => {
@@ -1187,15 +1253,18 @@ impl Session {
         .await
     }
 
-    async fn handle_move(
+    async fn handle_move<S>(
         &mut self,
-        assoc: &mut ServerAssoc,
+        assoc: &mut AsyncServerAssociation<S>,
         pc_id: u8,
         message_id: u16,
         sop_class_uid: &str,
         move_destination: &str,
         ident_bytes: &[u8],
-    ) -> Result<(), SessionErr> {
+    ) -> Result<(), SessionErr>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send,
+    {
         let Some(dest) = self.cfg.move_destination(move_destination).cloned() else {
             warn!(move_destination, "unknown C-MOVE destination");
             self.emit_audit(DimseAuditEvent::Move {
@@ -1339,45 +1408,203 @@ impl Session {
         }
 
         let total = u16::try_from(instances.len()).unwrap_or(u16::MAX);
-        let mut dest_assoc = match client_opts.establish_async(dest.addr.as_str()).await {
-            Ok(a) => a,
-            Err(e) => {
-                warn!(
-                    move_destination = %dest.ae_title,
-                    addr = %dest.addr,
-                    error = %e,
-                    "cannot associate with C-MOVE destination"
-                );
-                let counts = SubOpCounts {
-                    remaining: 0,
-                    completed: 0,
-                    failed: total,
-                    warning: 0,
-                };
-                self.emit_audit(DimseAuditEvent::Move {
-                    calling_ae: self.calling_ae.clone(),
-                    peer_addr: Some(self.peer),
-                    destination_ae: dest.ae_title.clone(),
-                    study_uid,
-                    completed: 0,
-                    failed: total,
-                    success: false,
-                });
-                return send_cmd(
+        let (counts, failed_uids, cancelled) = if dest.tls {
+            let tls_setup = build_client_config(&self.cfg.tls)
+                .and_then(|tls_cfg| Ok((tls_cfg, server_name_from_addr(&dest.addr)?)));
+            let mut dest_assoc = match tls_setup {
+                Ok((tls_cfg, server_name)) => match client_opts
+                    .tls_config(tls_cfg)
+                    .server_name(&server_name)
+                    .establish_tls_async(dest.addr.as_str())
+                    .await
+                {
+                    Ok(a) => a,
+                    Err(e) => {
+                        return self
+                            .fail_move_connect(
+                                assoc,
+                                pc_id,
+                                message_id,
+                                sop_class_uid,
+                                &dest,
+                                study_uid,
+                                total,
+                                e.to_string(),
+                            )
+                            .await;
+                    }
+                },
+                Err(e) => {
+                    return self
+                        .fail_move_connect(
+                            assoc,
+                            pc_id,
+                            message_id,
+                            sop_class_uid,
+                            &dest,
+                            study_uid,
+                            total,
+                            e.to_string(),
+                        )
+                        .await;
+                }
+            };
+            let res = self
+                .run_move_sub_ops(
                     assoc,
+                    &mut dest_assoc,
                     pc_id,
-                    move_rsp(
-                        message_id,
-                        sop_class_uid,
-                        STATUS_UNABLE_TO_PERFORM_SUBOPS,
-                        Some(counts),
-                        false,
-                    ),
+                    message_id,
+                    sop_class_uid,
+                    &instances,
+                    total,
                 )
                 .await;
-            }
+            let _ = dest_assoc.release().await;
+            res?
+        } else {
+            let mut dest_assoc = match client_opts.establish_async(dest.addr.as_str()).await {
+                Ok(a) => a,
+                Err(e) => {
+                    return self
+                        .fail_move_connect(
+                            assoc,
+                            pc_id,
+                            message_id,
+                            sop_class_uid,
+                            &dest,
+                            study_uid,
+                            total,
+                            e.to_string(),
+                        )
+                        .await;
+                }
+            };
+            let res = self
+                .run_move_sub_ops(
+                    assoc,
+                    &mut dest_assoc,
+                    pc_id,
+                    message_id,
+                    sop_class_uid,
+                    &instances,
+                    total,
+                )
+                .await;
+            let _ = dest_assoc.release().await;
+            res?
         };
 
+        let final_status = if cancelled {
+            STATUS_CANCEL
+        } else if counts.failed == 0 && counts.warning == 0 {
+            STATUS_SUCCESS
+        } else {
+            STATUS_SUBOPS_WARNING
+        };
+        self.emit_audit(DimseAuditEvent::Move {
+            calling_ae: self.calling_ae.clone(),
+            peer_addr: Some(self.peer),
+            destination_ae: dest.ae_title,
+            study_uid,
+            completed: counts.completed,
+            failed: counts.failed,
+            success: final_status == STATUS_SUCCESS,
+        });
+        let has_failed_ds = !failed_uids.is_empty();
+        send_cmd(
+            assoc,
+            pc_id,
+            move_rsp(
+                message_id,
+                sop_class_uid,
+                final_status,
+                Some(counts),
+                has_failed_ds,
+            ),
+        )
+        .await?;
+        if has_failed_ds {
+            let ds = failed_sop_dataset(&failed_uids);
+            let payload = self.encode_dataset(pc_id, &ds)?;
+            send_pdv_chunks(
+                assoc,
+                pc_id,
+                PDataValueType::Data,
+                &payload,
+                max_pdv_payload(self.peer_max_pdu),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn fail_move_connect<S>(
+        &self,
+        assoc: &mut AsyncServerAssociation<S>,
+        pc_id: u8,
+        message_id: u16,
+        sop_class_uid: &str,
+        dest: &crate::MoveDestination,
+        study_uid: Option<String>,
+        total: u16,
+        error: String,
+    ) -> Result<(), SessionErr>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send,
+    {
+        warn!(
+            move_destination = %dest.ae_title,
+            addr = %dest.addr,
+            error = %error,
+            "cannot associate with C-MOVE destination"
+        );
+        let counts = SubOpCounts {
+            remaining: 0,
+            completed: 0,
+            failed: total,
+            warning: 0,
+        };
+        self.emit_audit(DimseAuditEvent::Move {
+            calling_ae: self.calling_ae.clone(),
+            peer_addr: Some(self.peer),
+            destination_ae: dest.ae_title.clone(),
+            study_uid,
+            completed: 0,
+            failed: total,
+            success: false,
+        });
+        send_cmd(
+            assoc,
+            pc_id,
+            move_rsp(
+                message_id,
+                sop_class_uid,
+                STATUS_UNABLE_TO_PERFORM_SUBOPS,
+                Some(counts),
+                false,
+            ),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_move_sub_ops<S, DS, DA>(
+        &mut self,
+        assoc: &mut AsyncServerAssociation<S>,
+        dest_assoc: &mut DA,
+        pc_id: u8,
+        message_id: u16,
+        sop_class_uid: &str,
+        instances: &[slicestream_store::InstanceRef],
+        total: u16,
+    ) -> Result<(SubOpCounts, Vec<String>, bool), SessionErr>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send,
+        DS: AsyncRead + AsyncWrite + Unpin + Send,
+        DA: AsyncAssociation<DS> + Send,
+    {
         let dest_contexts = dest_assoc.presentation_contexts().to_vec();
         let dest_max_payload = max_pdv_payload(dest_assoc.acceptor_max_pdu_length());
         let mut counts = SubOpCounts {
@@ -1390,7 +1617,7 @@ impl Session {
         let mut cancelled = false;
         let mut sub_msg_id: u16 = 1;
 
-        for inst in &instances {
+        for inst in instances {
             if self.poll_cancel(assoc, message_id).await? {
                 cancelled = true;
                 break;
@@ -1410,18 +1637,18 @@ impl Session {
                         &inst.sop_uid,
                         Some((&self.calling_ae, message_id)),
                     );
-                    match self
-                        .send_sub_store(
-                            &mut dest_assoc,
-                            dest_pc_id,
-                            &rq,
-                            inst,
-                            mode,
-                            dest_max_payload,
-                        )
-                        .await
+                    match send_store_sub_op(
+                        dest_assoc,
+                        self.ingestor.blobs(),
+                        dest_pc_id,
+                        &rq,
+                        inst,
+                        mode,
+                        dest_max_payload,
+                    )
+                    .await
                     {
-                        Ok(()) => match read_move_store_rsp(&mut dest_assoc).await {
+                        Ok(()) => match read_store_rsp(dest_assoc).await {
                             Ok(status) => Ok(status),
                             Err(e) => {
                                 warn!(error = %e, sop_uid = %inst.sop_uid, "C-MOVE sub-store response failed");
@@ -1473,60 +1700,20 @@ impl Session {
             }
         }
 
-        let _ = dest_assoc.release().await;
-
-        let final_status = if cancelled {
-            STATUS_CANCEL
-        } else if counts.failed == 0 && counts.warning == 0 {
-            STATUS_SUCCESS
-        } else {
-            STATUS_SUBOPS_WARNING
-        };
-        self.emit_audit(DimseAuditEvent::Move {
-            calling_ae: self.calling_ae.clone(),
-            peer_addr: Some(self.peer),
-            destination_ae: dest.ae_title,
-            study_uid,
-            completed: counts.completed,
-            failed: counts.failed,
-            success: final_status == STATUS_SUCCESS,
-        });
-        let has_failed_ds = !failed_uids.is_empty();
-        send_cmd(
-            assoc,
-            pc_id,
-            move_rsp(
-                message_id,
-                sop_class_uid,
-                final_status,
-                Some(counts),
-                has_failed_ds,
-            ),
-        )
-        .await?;
-        if has_failed_ds {
-            let ds = failed_sop_dataset(&failed_uids);
-            let payload = self.encode_dataset(pc_id, &ds)?;
-            send_pdv_chunks(
-                assoc,
-                pc_id,
-                PDataValueType::Data,
-                &payload,
-                max_pdv_payload(self.peer_max_pdu),
-            )
-            .await?;
-        }
-        Ok(())
+        Ok((counts, failed_uids, cancelled))
     }
 
-    async fn handle_get(
+    async fn handle_get<S>(
         &mut self,
-        assoc: &mut ServerAssoc,
+        assoc: &mut AsyncServerAssociation<S>,
         pc_id: u8,
         message_id: u16,
         sop_class_uid: &str,
         ident_bytes: &[u8],
-    ) -> Result<(), SessionErr> {
+    ) -> Result<(), SessionErr>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send,
+    {
         let ident = match self.decode_dataset(pc_id, ident_bytes) {
             Ok(obj) => obj,
             Err(status) => {
@@ -1666,9 +1853,16 @@ impl Session {
             let msg_id = sub_msg_id;
             sub_msg_id = sub_msg_id.wrapping_add(1).max(1);
             let rq = store_rq(msg_id, &inst.sop_class_uid, &inst.sop_uid, None);
-            if let Err(e) = self
-                .send_sub_store(assoc, store_pc_id, &rq, inst, mode, max_payload)
-                .await
+            if let Err(e) = send_store_sub_op(
+                assoc,
+                self.ingestor.blobs(),
+                store_pc_id,
+                &rq,
+                inst,
+                mode,
+                max_payload,
+            )
+            .await
             {
                 warn!(error = %e, sop_uid = %inst.sop_uid, "C-GET sub-store send failed");
                 counts.remaining = counts.remaining.saturating_sub(1);
@@ -1745,71 +1939,15 @@ impl Session {
         Ok(())
     }
 
-    async fn send_sub_store<A>(
-        &self,
-        assoc: &mut A,
-        pc_id: u8,
-        cmd_bytes: &[u8],
-        inst: &slicestream_store::InstanceRef,
-        mode: TransferMode,
-        max_payload: usize,
-    ) -> Result<(), String>
-    where
-        A: AsyncAssociation<TcpStream> + Send,
-    {
-        send_pdv_chunks(
-            assoc,
-            pc_id,
-            PDataValueType::Command,
-            cmd_bytes,
-            max_payload,
-        )
-        .await
-        .map_err(|e| match e {
-            SessionErr::Io(s) => s,
-            SessionErr::Violation(s) => s.to_owned(),
-        })?;
-        let mut stream = read_instance_dataset_stream(self.ingestor.blobs(), inst, mode)
-            .await
-            .map_err(|e| format!("reading instance {}: {e}", inst.sop_uid))?;
-
-        let mut pending: Option<bytes::Bytes> = None;
-        while let Some(item) = stream.next().await {
-            let chunk = item.map_err(|e| format!("streaming instance {}: {e}", inst.sop_uid))?;
-            if chunk.is_empty() {
-                continue;
-            }
-            if let Some(prev) = pending.replace(chunk) {
-                send_slice_chunks(assoc, pc_id, &prev, max_payload, false).await?;
-            }
-        }
-        match pending {
-            Some(last) => send_slice_chunks(assoc, pc_id, &last, max_payload, true).await?,
-            None => {
-                AsyncAssociation::send(
-                    assoc,
-                    &Pdu::PData {
-                        data: vec![PDataValue {
-                            presentation_context_id: pc_id,
-                            value_type: PDataValueType::Data,
-                            is_last: true,
-                            data: Vec::new(),
-                        }],
-                    },
-                )
-                .await
-                .map_err(|e| format!("send empty dataset PDV: {e}"))?;
-            }
-        }
-        Ok(())
-    }
-
     /// Non-blockingly poll `assoc` for a `C-CANCEL-RQ` matching `op_message_id`.
-    async fn poll_cancel(
+    async fn poll_cancel<S>(
         &mut self,
-        assoc: &mut ServerAssoc,
+        assoc: &mut AsyncServerAssociation<S>,
         op_message_id: u16,
-    ) -> Result<bool, SessionErr> {
+    ) -> Result<bool, SessionErr>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send,
+    {
         loop {
             match tokio::time::timeout(Duration::from_millis(1), assoc.receive()).await {
                 Err(_) => return Ok(false),
@@ -1848,11 +1986,14 @@ impl Session {
 
     /// Wait for the `C-STORE-RSP` to an outbound C-GET sub-store, recording any
     /// interleaved `C-CANCEL-RQ` for `op_message_id`.
-    async fn wait_get_store_rsp(
+    async fn wait_get_store_rsp<S>(
         &mut self,
-        assoc: &mut ServerAssoc,
+        assoc: &mut AsyncServerAssociation<S>,
         op_message_id: u16,
-    ) -> Result<(u16, bool), SessionErr> {
+    ) -> Result<(u16, bool), SessionErr>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send,
+    {
         let mut cancelled = false;
         loop {
             match assoc.receive().await {
@@ -1965,14 +2106,21 @@ impl Session {
     }
 }
 
-async fn send_cmd(assoc: &mut ServerAssoc, pc_id: u8, bytes: Vec<u8>) -> Result<(), SessionErr> {
+async fn send_cmd<S>(
+    assoc: &mut AsyncServerAssociation<S>,
+    pc_id: u8,
+    bytes: Vec<u8>,
+) -> Result<(), SessionErr>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
     assoc
         .send(&command_pdu(pc_id, bytes))
         .await
         .map_err(|e| SessionErr::Io(e.to_string()))
 }
 
-async fn send_pdv_chunks<A>(
+async fn send_pdv_chunks<S, A>(
     assoc: &mut A,
     pc_id: u8,
     value_type: PDataValueType,
@@ -1980,7 +2128,8 @@ async fn send_pdv_chunks<A>(
     max_payload: usize,
 ) -> Result<(), SessionErr>
 where
-    A: AsyncAssociation<TcpStream> + Send,
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+    A: AsyncAssociation<S> + Send,
 {
     for pdu in pdv_chunks(pc_id, value_type, bytes, max_payload) {
         AsyncAssociation::send(assoc, &pdu)
@@ -1988,70 +2137,6 @@ where
             .map_err(|e| SessionErr::Io(e.to_string()))?;
     }
     Ok(())
-}
-
-async fn send_slice_chunks<A>(
-    assoc: &mut A,
-    pc_id: u8,
-    bytes: &[u8],
-    max_payload: usize,
-    is_final_chunk: bool,
-) -> Result<(), String>
-where
-    A: AsyncAssociation<TcpStream> + Send,
-{
-    let total = bytes.len();
-    let mut offset = 0;
-    while offset < total {
-        let end = (offset + max_payload).min(total);
-        let is_last = is_final_chunk && end == total;
-        AsyncAssociation::send(
-            assoc,
-            &Pdu::PData {
-                data: vec![PDataValue {
-                    presentation_context_id: pc_id,
-                    value_type: PDataValueType::Data,
-                    is_last,
-                    data: bytes[offset..end].to_vec(),
-                }],
-            },
-        )
-        .await
-        .map_err(|e| format!("send dataset PDV: {e}"))?;
-        offset = end;
-    }
-    Ok(())
-}
-
-async fn read_move_store_rsp<A>(assoc: &mut A) -> Result<u16, String>
-where
-    A: AsyncAssociation<TcpStream> + Send,
-{
-    let mut assembler = PdvAssembler::new(MAX_COMMAND_BYTES);
-    loop {
-        let pdu = AsyncAssociation::receive(assoc)
-            .await
-            .map_err(|e| e.to_string())?;
-        match pdu {
-            Pdu::PData { data } => {
-                for pdv in data {
-                    if pdv.value_type != PDataValueType::Command {
-                        return Err("unexpected data PDV in C-STORE-RSP".into());
-                    }
-                    if let Some(PdvEvent::Command { bytes, .. }) =
-                        assembler.push(pdv).map_err(|e| e.to_string())?
-                    {
-                        let (_, status) =
-                            parse_store_rsp_status(&bytes).map_err(|e| e.to_string())?;
-                        return Ok(status);
-                    }
-                }
-            }
-            Pdu::AbortRQ { .. } => return Err("destination aborted association".into()),
-            Pdu::ReleaseRQ => return Err("destination released association unexpectedly".into()),
-            _ => return Err("unexpected PDU from destination".into()),
-        }
-    }
 }
 
 fn command_pdu(pc_id: u8, data: Vec<u8>) -> Pdu {
