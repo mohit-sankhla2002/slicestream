@@ -867,13 +867,19 @@
               },
               {
                 "$ref": "#/components/schemas/StudyStableEvent"
+              },
+              {
+                "$ref": "#/components/schemas/DeletedEvent"
               }
             ]
           },
           "event": {
             "enum": [
               "instance.stored",
-              "study.stable"
+              "study.stable",
+              "study.deleted",
+              "series.deleted",
+              "instance.deleted"
             ],
             "type": "string"
           },
