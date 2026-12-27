@@ -7,11 +7,13 @@ SliceStream by itself by default and adds Orthanc and/or dcm4chee when their
 DICOMweb endpoints are configured.
 
 > [!IMPORTANT]
-> Only SliceStream has been run in this repository's environment (no
-> network, no Docker daemon). **No Orthanc or dcm4chee numbers are recorded
-> here**; the reproduction commands below produce them. The SliceStream
-> numbers are from a local development machine over loopback and are a
-> baseline for regressions, not a performance claim.
+> Head-to-head Docker benchmarks for **SliceStream vs. Orthanc** (`linux/arm64`
+> native, 4 vCPU / 4 GiB RAM per container, container-to-container Linux bridge)
+> are recorded below, including DICOMweb, concurrent multi-client frame reads,
+> WebSocket/HTJ2K streaming, and 1–32 worker concurrent study ZIP downloads.
+> **dcm4chee numbers are not yet recorded**; use the reproduction commands below
+> to add them. All results are from a local development machine and represent a
+> reproducible baseline rather than a clinical SLA.
 
 ## Running
 
@@ -236,11 +238,62 @@ Dataset: 64 instances, 512x512 16-bit, STOW batch 16; 20 timed iterations after 
 JSON results: /tmp/bench-pacs-medium
 ```
 
-### Orthanc and dcm4chee
+### SliceStream vs. Orthanc (Docker container-to-container, `linux/arm64`)
 
-Not run in this environment: there is no network access to pull images and
-no Docker daemon (`docker info` fails: `/var/run/docker.sock` does not
-exist). To produce the comparison on a machine with Docker:
+Recorded on 2026-12-27 on a quiet Apple Silicon macOS host running Docker
+Desktop `29.10.2` (`linux/arm64` native for both images, zero emulation). Each
+server container was capped at `--cpus=4 --memory=4g` with fresh container-local
+storage and run sequentially (never concurrently). A `python:3.12-alpine` client
+container ran on the same Docker bridge network to avoid macOS host-to-VM port
+forwarding ceilings.
+
+- **Dataset:** 64 × `512×512` 16-bit CT Explicit VR Little Endian Part-10 slices
+  (`33.6 MB`, ~524 KiB/slice), STOW-RS batch size 16; 30 timed iterations after
+  3 warmup iterations for read endpoints.
+- **Images:** `orthancteam/orthanc:latest` (`DICOM_WEB_PLUGIN_ENABLED=true`,
+  `ORTHANC__AUTHENTICATION_ENABLED=false`) vs. `slicestream:local` built from
+  `Dockerfile` (commit `82da038`, Track 1 + M9–M12 + streaming ZIP export).
+
+#### DICOMweb, Ingest, Concurrency, Streaming & Footprint
+
+| Metric | Orthanc (`latest`) | SliceStream (`strict`, default) | SliceStream (`relaxed`) | SliceStream (`no-cache`) | SliceStream vs. Orthanc |
+|---|---:|---:|---:|---:|---|
+| **Docker image (disk / compressed)** | 1.58 GB / 400 MB | **102.7 MB / 24.4 MB** | 102.7 MB / 24.4 MB | 102.7 MB / 24.4 MB | **15.4× smaller** |
+| **Cold startup to HTTP 200** | 352.4 ms | **155.8 ms** | **145.2 ms** | 173.4 ms | **2.3×–2.4× faster** |
+| **Memory (idle → after load)** | 119.8 → 223.2 MiB | **9.9 → 53.5 MiB** | **5.1 → 47.8 MiB** | **4.8 → 19.6 MiB** | **4.2×–11.4× less RAM** |
+| **STOW-RS ingest (64 inst, 32 MiB)** | 0.234 s (273.4 inst/s · 137.0 MiB/s) | **0.140 s (456.8 inst/s · 228.8 MiB/s)** | **0.111 s (574.7 inst/s · 287.9 MiB/s)** | **0.137 s (466.9 inst/s · 233.9 MiB/s)** | **1.67× (`strict`) / 2.10× (`relaxed`) faster** |
+| **QIDO-RS studies** (p50 / p99) | 0.369 / 0.441 ms | **0.139 / 0.208 ms** | 0.199 / 0.243 ms | **0.122 / 0.202 ms** | **2.7×–3.0× faster** |
+| **QIDO-RS series** (p50 / p99) | 0.535 / 0.651 ms | **0.165 / 0.220 ms** | 0.196 / 0.237 ms | **0.132 / 0.171 ms** | **3.2×–4.1× faster** |
+| **QIDO-RS instances (64)** (p50 / p99) | 22.17 / 31.79 ms | **0.980 / 1.222 ms** | **0.974 / 1.058 ms** | **0.981 / 1.318 ms** | **22.8× faster** |
+| **WADO-RS metadata (64)** (p50 / p99) | 0.975 / 1.096 ms | **0.724 / 0.802 ms** | **0.728 / 0.818 ms** | **0.719 / 0.803 ms** | **1.35× faster** |
+| **WADO-RS single frame (512 KiB)** (p50 / p99) | 0.800 / 0.852 ms | **0.637 / 0.990 ms** | **0.624 / 0.695 ms** | **0.521 / 0.718 ms** | **1.26×–1.54× faster** |
+| **WADO-RS `/rendered` JPEG** (p50 / p99) | 1.118 / 1.221 ms | **0.802 / 0.930 ms** | **0.806 / 0.845 ms** | **0.884 / 0.928 ms** *(uncached LUT)* | **1.26×–1.39× faster** *(pure Rust)* |
+| **WADO-RS `/thumbnail` JPEG** (p50 / p99) | 1.081 / 1.164 ms | **0.408 / 0.431 ms** | **0.397 / 0.423 ms** | **0.732 / 0.764 ms** *(uncached)* | **2.65×–2.72× faster** |
+| **Full-series WADO scroll (64)** | 49.5 ms (1,292 fps) | **31.2 ms (2,050 fps)** | **31.9 ms (2,006 fps)** | **30.5 ms (2,097 fps)** | **1.55×–1.62× faster** |
+| **Concurrent WADO 8w (128 reqs)** | 2,269 fps (1,136 MiB/s) · p99 4.99 ms | 1,943 fps · p99 12.67 ms | **2,661 fps (1,331 MiB/s)** · p99 5.18 ms | **2,583 fps (1,292 MiB/s)** · p99 4.86 ms | **+14%–17% faster** |
+| **Concurrent WADO 16w (256 reqs)** | 2,486 fps (1,244 MiB/s) · p99 12.74 ms | **2,851 fps (1,426 MiB/s)** · p99 **9.91 ms** | **2,867 fps (1,434 MiB/s)** · p99 **10.40 ms** | **2,768 fps (1,384 MiB/s)** · p99 12.20 ms | **+15% throughput · ~22% lower p99** |
+| **WS `SLS1` plain stream** *(SliceStream only)* | — | **1.16 ms TTFF · 33.4 ms full (1,914 fps)** | **1.07 ms TTFF · 32.9 ms full (1,948 fps)** | **1.19 ms TTFF · 33.2 ms full (1,928 fps)** | **1.5× faster** than Orthanc HTTP scroll |
+| **WS `?progressive=htj2k`** *(SliceStream only)* | — | **0.73 ms TTFF · 16.3 ms full (3,920 fps)** | — | — | **3.0× faster · 20.8× less wire bytes** *(phantom)* |
+
+#### Study ZIP Download Concurrency & Failure-Rate Benchmark
+
+Compares Orthanc `GET /studies/{id}/archive` (DEFLATE) vs. SliceStream
+`GET /api/studies/{uid}/archive?compression=deflate` (default, parallel
+per-entry `zlib-rs` level 1 + zero-temp-file PKZIP/ZIP64 streaming) and
+`?compression=store` (uncompressed). Every downloaded archive (146 per server)
+was verified with `zipfile.ZipFile.testzip()` and exact 64-entry count.
+
+| Concurrency | Metric | Orthanc (`deflate`) | SliceStream (`deflate`, default) | SliceStream (`store`) | SliceStream (`deflate`) vs. Orthanc |
+|---|---|---:|---:|---:|---|
+| **1w** (10 reqs) | Throughput · TTFB p50 · Total p50 / p99 · Fail | 10.13/s · 17.50 ms · 66.37 / 67.24 ms · 0.0% | **27.22/s · 1.83 ms · 6.33 / 7.22 ms · 0.0%** | 27.12/s · 1.40 ms · 17.43 / 18.93 ms · 0.0% | **2.69× throughput · 10.5× lower p50 · 9.6× faster TTFB** |
+| **8w** (24 reqs) | Throughput · TTFB p50 · Total p50 / p99 · Fail | 28.25/s · 105.53 ms · 155.65 / 807.12 ms · 0.0% | **46.54/s · 6.16 ms · 34.25 / 41.35 ms · 0.0%** | 25.92/s · 4.90 ms · 230.03 / 260.98 ms · 0.0% | **1.65× throughput · 4.5× lower p50 · 19.5× lower p99** |
+| **16w** (48 reqs) | Throughput · TTFB p50 · Total p50 / p99 · Fail | 28.89/s · 171.93 ms · 222.35 / 1,616.01 ms · 0.0% | **46.53/s · 11.56 ms · 71.08 / 119.80 ms · 0.0%** | 25.31/s · 8.71 ms · 503.06 / 594.47 ms · 0.0% | **1.61× throughput · 3.1× lower p50 · 13.5× lower p99** |
+| **32w** (64 reqs) | Throughput · TTFB p50 · Total p50 / p99 · Fail | 29.06/s · 176.42 ms · 227.33 / 2,157.99 ms · 0.0% | **47.42/s · 19.36 ms · 141.52 / 182.57 ms · 0.0%** | 24.75/s · 18.96 ms · 1,011.21 / 1,344.16 ms · 0.0% | **1.63× throughput · 1.6× lower p50 · 11.8× lower p99** |
+| **ZIP bytes / RAM** | Archive bytes · Memory (idle → after 32w) | 293,646 B · 116.3 → 177.8 MiB | **842,529 B · 9.4 → 82.8 MiB** | 33,632,902 B · 5.8 → 112.1 MiB | **2.15× less RAM** under 32w storm |
+
+### dcm4chee
+
+Not yet run. To add dcm4chee results on a machine with Docker:
 
 ```sh
 scripts/bench-pacs.sh --docker        # copy and run the printed commands
@@ -248,10 +301,3 @@ export ORTHANC_URL=http://127.0.0.1:8042/dicom-web
 export DCM4CHEE_URL=http://127.0.0.1:8080/dcm4chee-arc/aets/DCM4CHEE/rs
 scripts/bench-pacs.sh --targets slicestream,orthanc,dcm4chee --instances 64 --iterations 20 --out bench-results
 ```
-
-and paste the printed table here together with the machine description and
-image tags.
-
-| Metric | slicestream | orthanc | dcm4chee |
-|---|---|---|---|
-| all metrics | see above | not run | not run |
