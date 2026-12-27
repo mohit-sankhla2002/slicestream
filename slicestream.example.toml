@@ -204,22 +204,52 @@ gc_grace_secs = 60                 # grace period before deleting tombstoned blo
 # CT = "jpegls_lossless"
 # US = "j2k_lossy"
 
-# Extensible out-of-process HTTP/sidecar plugins. Each entry runs as a sidecar
-# in any language and receives signed JSON callbacks on:
-#   POST {url}/hooks/instance-stored
-#   POST {url}/hooks/study-stable
-#   POST {url}/hooks/route-decide
-# and authenticated HTTP requests forwarded from ANY /api/plugins/{name}/{*path}
-# to {url}/http/{path}. Listed via GET /api/plugins (secrets/URLs omitted).
+# Drop-in plugin directory manager (`plugin.toml` auto-discovery for WASM,
+# managed subprocess `exec`, and HTTP sidecar plugins). Manage plugins with:
+#   slicestream-server plugin list | install | enable | disable | remove | new
+[plugin_manager]
+enabled = true
+# dir = "storage/plugins"        # default: <storage.root>/plugins
+auto_discover = true
+
+# Extensible plugins (`kind = "wasm" | "exec" | "http"`).
+# Supported hooks: instance.stored, study.stable, study.deleted, series.deleted,
+# instance.deleted, instance.before_store, route.decide, http.
+#
+# Example 1 — Sandboxed universal WASI P2 (.wasm) plugin (runs on Linux/macOS/Windows):
+# [[plugins]]
+# name = "modality-router"
+# kind = "wasm"
+# enabled = true
+# wasm_path = "storage/plugins/modality-router/plugin.wasm"
+# hooks = ["route.decide", "http"]
+# max_memory_mb = 64
+# max_fuel = 50000000
+# timeout_secs = 5
+# fail_open = true
+#
+# Example 2 — Supervised local executable (`exec` over loopback HTTP + ephemeral HMAC):
+# [[plugins]]
+# name = "qa-filter"
+# kind = "exec"
+# enabled = true
+# command = ["python3", "plugins/examples/qa-filter-python/plugin.py"]
+# hooks = ["instance.before_store", "study.stable", "http"]
+# restart_policy = "on_failure"    # on_failure | never
+# max_restarts = 5
+# timeout_secs = 5
+# fail_open = true
+#
+# Example 3 — External HTTP/sidecar plugin:
 # [[plugins]]
 # name = "ai-triage"
-# kind = "http"                    # currently "http"
+# kind = "http"
 # enabled = true
 # url = "http://127.0.0.1:9100"
 # hooks = ["instance.stored", "study.stable", "route.decide", "http"]
 # secret = "plgsec_..."            # optional HMAC-SHA256 secret (X-Slicestream-Signature)
 # timeout_secs = 5                 # per-request timeout in seconds (at least 1)
-# fail_open = true                 # true: log and skip hook failures; false: fail closed on route.decide
+# fail_open = true                 # true: log and skip hook failures; false: fail closed
 #
 # [plugins.headers]
 # X-Plugin-Token = "optional-static-header"

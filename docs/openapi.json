@@ -512,6 +512,38 @@
         ],
         "type": "object"
       },
+      "PluginHealth": {
+        "properties": {
+          "detail": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "restarts": {
+            "format": "uint64",
+            "type": "integer"
+          },
+          "status": {
+            "enum": [
+              "healthy",
+              "degraded",
+              "unhealthy"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "kind",
+          "status",
+          "restarts"
+        ],
+        "type": "object"
+      },
       "PluginStatsSnapshot": {
         "properties": {
           "events_dropped": {
@@ -574,6 +606,10 @@
               "enum": [
                 "instance.stored",
                 "study.stable",
+                "study.deleted",
+                "series.deleted",
+                "instance.deleted",
+                "instance.before_store",
                 "route.decide",
                 "http"
               ],
@@ -1360,6 +1396,59 @@
           "Plugins"
         ]
       }
+    },
+    "/api/plugins/{name}/health": {
+      "get": {
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PluginHealth"
+                }
+              }
+            },
+            "description": "Plugin is healthy or degraded."
+          },
+          "401": {
+            "description": "Missing or invalid Bearer token when [auth] is enabled."
+          },
+          "404": {
+            "description": "Plugin not found."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PluginHealth"
+                }
+              }
+            },
+            "description": "Plugin is unhealthy."
+          }
+        },
+        "security": [
+          {},
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Check live health status of a loaded plugin (http, exec, or wasm).",
+        "tags": [
+          "Plugins"
+        ]
+      },
+      "parameters": [
+        {
+          "description": "Registered plugin name.",
+          "in": "path",
+          "name": "name",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ]
     },
     "/api/plugins/{name}/{path}": {
       "get": {

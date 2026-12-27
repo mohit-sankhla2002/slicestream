@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
-members = ["crates/slicestream-archive", "crates/slicestream-codec", "crates/slicestream-core", "crates/slicestream-dicomweb", "crates/slicestream-dimse", "crates/slicestream-ffi", "crates/slicestream-server", "crates/slicestream-store", "crates/slicestream-wasm"]
-exclude = ["vendor/openjph-core"]
+members = ["crates/slicestream-archive", "crates/slicestream-codec", "crates/slicestream-core", "crates/slicestream-dicomweb", "crates/slicestream-dimse", "crates/slicestream-ffi", "crates/slicestream-plugin-wasm", "crates/slicestream-server", "crates/slicestream-store", "crates/slicestream-wasm"]
+exclude = ["vendor/openjph-core", "crates/slicestream-plugin-sdk", "plugins/examples/modality-router-wasm"]
 
 [workspace.package]
 version = "0.1.0"

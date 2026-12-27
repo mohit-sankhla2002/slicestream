@@ -7,7 +7,7 @@ use dicom_dictionary_std::tags;
 use dicom_object::OpenFileOptions;
 use serde::Serialize;
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use crate::frame::read_frame_at;
 use crate::frame::{FrameLocation, get_f64s, get_i64, get_str, read_frame_bytes};
 use crate::{Error, Frame, FrameInfo, Result};
@@ -219,12 +219,12 @@ impl Series {
     /// Load one frame's bytes. Blocking — call from `spawn_blocking` in async code.
     pub fn load_frame(&self, index: usize) -> Result<Frame> {
         let slice = self.slice(index)?;
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         let data = match &slice.location {
             Some(loc) => read_frame_at(&slice.path, loc)?,
             None => read_frame_bytes(&slice.path, slice.frame, &slice.info)?,
         };
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         let data = read_frame_bytes(&slice.path, slice.frame, &slice.info)?;
         Ok(Frame {
             index,

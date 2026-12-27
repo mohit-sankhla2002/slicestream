@@ -6,10 +6,9 @@ mod detect;
 mod nifti;
 
 // The UnRAR wrapper declares its C structs for Unix (UTF-32 wchar_t,
-// 64-bit layout asserts).
-#[cfg(all(feature = "rar", windows))]
-compile_error!("the rar feature supports Unix only");
-#[cfg(feature = "rar")]
+// 64-bit layout asserts). On non-Unix targets (e.g. Windows), the `rar`
+// feature compiles cleanly as a no-op and RAR inputs report "not built in".
+#[cfg(all(feature = "rar", unix))]
 mod rar;
 mod sevenz;
 mod walk;

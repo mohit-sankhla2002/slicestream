@@ -356,7 +356,11 @@ impl Rar {
         let name = name_w
             .iter()
             .take_while(|&&c| c != 0)
-            .map(|&c| char::from_u32(c as u32).unwrap_or(char::REPLACEMENT_CHARACTER))
+            .map(|&c| {
+                #[allow(clippy::unnecessary_cast)]
+                let code = c as u32;
+                char::from_u32(code).unwrap_or(char::REPLACEMENT_CHARACTER)
+            })
             .collect();
         let h = &*buf;
         Ok(Some(Header {

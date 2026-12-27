@@ -7,6 +7,8 @@
 
 use std::sync::Arc;
 
+use tokio_util::sync::CancellationToken;
+
 use crate::config::Config;
 
 /// Identity attached to an authenticated request.
@@ -57,6 +59,45 @@ impl ProdState {
     /// Build from configuration. Background tasks (audit writer, JWKS
     /// refresh) must be spawned here only when a Tokio runtime is active.
     pub fn from_config(config: &Config) -> Arc<ProdState> {
+        Self::from_config_with_shutdown(config, CancellationToken::new(), None)
+    }
+
+    /// Build from configuration with explicit shutdown token and local HTTP API
+    /// base URL (forwarded to supervised `exec` plugins as `SLICESTREAM_API_URL`).
+    pub fn from_config_with_shutdown(
+        config: &Config,
+        shutdown: CancellationToken,
+        api_base_url: Option<String>,
+    ) -> Arc<ProdState> {
+        let mut discovered_configs = Vec::new();
+        if config.plugin_manager.enabled && config.plugin_manager.auto_discover {
+            let dir = config.plugin_manager.resolved_dir(&config.storage.root);
+            match crate::plugin_manifest::discover_plugins(&dir) {
+                Ok(found) => {
+                    for item in found {
+                        if !item.manifest.enabled {
+                            continue;
+                        }
+                        match item.to_plugin_config() {
+                            Ok(pcfg) => discovered_configs.push(pcfg),
+                            Err(e) => {
+                                tracing::warn!(
+                                    plugin = %item.manifest.name,
+                                    dir = %item.dir.display(),
+                                    error = %e,
+                                    "skipping plugin that failed manifest/checksum validation"
+                                );
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(dir = %dir.display(), error = %e, "plugin auto-discovery failed");
+                }
+            }
+        }
+        let merged_plugins =
+            crate::plugin_manifest::merge_plugin_configs(discovered_configs, &config.plugins);
         Arc::new(ProdState {
             auth: crate::auth::AuthState::from_config_with_metrics(
                 &config.auth,
@@ -67,7 +108,11 @@ impl ProdState {
             instance_cache: crate::frame_cache::InstanceLookupCache::new(),
             prometheus: crate::prometheus::Prometheus::from_config(&config.metrics),
             compression: crate::compression::CompressionPolicy::new(&config.compression),
-            plugins: crate::plugins::PluginRegistry::from_config(&config.plugins),
+            plugins: crate::plugins::PluginRegistry::from_config_with_shutdown(
+                &merged_plugins,
+                shutdown,
+                api_base_url,
+            ),
             dimse: config.dimse.clone(),
         })
     }

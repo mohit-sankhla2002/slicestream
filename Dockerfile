@@ -21,6 +21,7 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY vendor ./vendor
+COPY wit ./wit
 
 # `target/` lives in a cache mount, so the binary has to be copied out
 # within the same RUN.

@@ -1,6 +1,7 @@
 //! Reference HTTP + WebSocket server for slicestream: series streaming,
 //! DICOMweb (STOW-RS ingest, QIDO-RS search) and single-instance ingest.
 #![forbid(unsafe_code)]
+#![recursion_limit = "256"]
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -37,6 +38,11 @@ pub mod hosts;
 pub mod linking;
 pub mod metrics;
 pub mod openapi;
+pub mod plugin_cli;
+pub mod plugin_exec;
+pub mod plugin_manifest;
+#[cfg(feature = "wasm-plugins")]
+pub mod plugin_wasm;
 pub mod plugins;
 pub mod prod;
 mod progressive;
@@ -178,9 +184,10 @@ pub fn app(state: Arc<AppState>) -> Router {
             .layer(DefaultBodyLimit::disable());
     }
 
-    // Plugin listing and HTTP forwarding routes: authenticated under `[auth]`, no CORS.
+    // Plugin listing, health, and HTTP forwarding routes: authenticated under `[auth]`, no CORS.
     let plugins = Router::new()
         .route("/api/plugins", get(plugins::list_plugins))
+        .route("/api/plugins/{name}/health", get(plugins::plugin_health))
         .route("/api/plugins/{name}", any(plugins::forward_plugin_root))
         .route(
             "/api/plugins/{name}/{*path}",
@@ -219,7 +226,7 @@ pub fn app(state: Arc<AppState>) -> Router {
         // Static files answer GET/HEAD only; any other method on a path no
         // route claims is 404, so an unmounted API route reads as absent.
         .fallback_service(
-            ServeDir::new(&state.http.web_dir)
+            ServeDir::new(state.http.resolved_web_dir())
                 .call_fallback_on_method_not_allowed(true)
                 .fallback(not_found.into_service()),
         )
@@ -307,17 +314,20 @@ pub struct Running {
 /// before anything is deleted; nothing is accepted until recovery is done.
 pub async fn start(config: Config, shutdown: CancellationToken) -> anyhow::Result<Running> {
     config.validate()?;
-    // Built before any field of `config` is moved out.
-    let prod = prod::ProdState::from_config(&config);
-    let root = config.storage.root.clone();
-    let ingestor = Ingestor::open(config.storage)
-        .await
-        .with_context(|| format!("opening storage at {}", root.display()))?;
-
     let listener = tokio::net::TcpListener::bind(config.http.addr)
         .await
         .with_context(|| format!("binding HTTP on {}", config.http.addr))?;
     let http_addr = listener.local_addr()?;
+    let api_base_url = format!("http://{http_addr}");
+
+    // Built before any field of `config` is moved out, with the bound API base URL
+    // and shutdown token so managed `exec` plugins terminate cleanly.
+    let prod =
+        prod::ProdState::from_config_with_shutdown(&config, shutdown.clone(), Some(api_base_url));
+    let root = config.storage.root.clone();
+    let ingestor = Ingestor::open(config.storage)
+        .await
+        .with_context(|| format!("opening storage at {}", root.display()))?;
 
     let dimse_cfg_for_routing = config.dimse.clone();
     let dimse_max = config
@@ -406,14 +416,18 @@ pub async fn start(config: Config, shutdown: CancellationToken) -> anyhow::Resul
         config.retention,
         shutdown.clone(),
     ));
-    let routing_worker = (config.routing.enabled && !config.routing.rules.is_empty()).then(|| {
-        routing::spawn_dispatcher(
-            Arc::clone(&ingestor),
-            config.routing,
-            dimse_cfg_for_routing,
-            shutdown.clone(),
-        )
-    });
+    let has_route_plugins = prod.plugins.has_hook(plugins::HOOK_ROUTE_DECIDE);
+    let routing_worker = (config.routing.enabled
+        && (!config.routing.rules.is_empty() || has_route_plugins))
+        .then(|| {
+            routing::spawn_dispatcher_with_plugins(
+                Arc::clone(&ingestor),
+                config.routing,
+                dimse_cfg_for_routing,
+                prod.plugins.clone(),
+                shutdown.clone(),
+            )
+        });
     if config.dicomweb.enabled && !config.auth.enabled && !http_addr.ip().is_loopback() {
         tracing::warn!(
             "DICOMweb read routes are unauthenticated: anyone who can reach {http_addr} can read patient data (see SECURITY.md)"

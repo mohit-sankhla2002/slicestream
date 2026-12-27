@@ -9,6 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -22,7 +23,7 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
-use slicestream_store::{Ingestor, StoredEvent, StudyStableEvent};
+use slicestream_store::{DeleteScope, DeletedEvent, Ingestor, StoredEvent, StudyStableEvent};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -36,15 +37,27 @@ use crate::webhooks::sign_payload;
 pub const HOOK_INSTANCE_STORED: &str = "instance.stored";
 /// Hook fired when a study transitions to stable.
 pub const HOOK_STUDY_STABLE: &str = "study.stable";
+/// Hook fired when a study is deleted.
+pub const HOOK_STUDY_DELETED: &str = "study.deleted";
+/// Hook fired when a series is deleted.
+pub const HOOK_SERIES_DELETED: &str = "series.deleted";
+/// Hook fired when an instance is deleted.
+pub const HOOK_INSTANCE_DELETED: &str = "instance.deleted";
+/// Synchronous pre-ingest validation / QA filter hook.
+pub const HOOK_INSTANCE_BEFORE_STORE: &str = "instance.before_store";
 /// Hook queried to decide outbound routing destinations for a DICOM object.
 pub const HOOK_ROUTE_DECIDE: &str = "route.decide";
 /// Hook enabling HTTP forwarding on `ANY /api/plugins/{name}/{*path}`.
 pub const HOOK_HTTP: &str = "http";
 
-/// Every hook name recognized in `[[plugins]]`.
-pub const KNOWN_HOOKS: [&str; 4] = [
+/// Every hook name recognized in `[[plugins]]` and `plugin.toml`.
+pub const KNOWN_HOOKS: [&str; 8] = [
     HOOK_INSTANCE_STORED,
     HOOK_STUDY_STABLE,
+    HOOK_STUDY_DELETED,
+    HOOK_SERIES_DELETED,
+    HOOK_INSTANCE_DELETED,
+    HOOK_INSTANCE_BEFORE_STORE,
     HOOK_ROUTE_DECIDE,
     HOOK_HTTP,
 ];
@@ -54,52 +67,86 @@ const PLUGIN_QUEUE_CAP: usize = 256;
 /// Maximum time spent draining queued plugin events during graceful shutdown.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 /// Maximum forwarded HTTP request or response body size (16 MiB).
-const MAX_PLUGIN_HTTP_BODY: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_PLUGIN_HTTP_BODY: usize = 16 * 1024 * 1024;
 /// Maximum plugin name length.
 const MAX_PLUGIN_NAME_LEN: usize = 64;
 
 /// Boxed `Send` future returned by async [`Plugin`] trait methods.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// Driver kind for a `[[plugins]]` configuration entry.
+/// Driver kind for a `[[plugins]]` or `plugin.toml` entry.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PluginKind {
-    /// Out-of-process HTTP/sidecar plugin.
+    /// Out-of-process external HTTP/sidecar plugin.
     #[default]
     Http,
+    /// Supervised local executable communicating over ephemeral loopback HTTP.
+    Exec,
+    /// Sandboxed WASI Preview 2 (`.wasm`) component running in-process.
+    Wasm,
 }
 
 impl PluginKind {
     pub fn as_str(self) -> &'static str {
         match self {
             PluginKind::Http => "http",
+            PluginKind::Exec => "exec",
+            PluginKind::Wasm => "wasm",
         }
     }
 }
 
-/// One `[[plugins]]` entry in the TOML configuration.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Restart behavior for supervised `kind = "exec"` plugins.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RestartPolicy {
+    #[default]
+    OnFailure,
+    Never,
+}
+
+/// One `[[plugins]]` entry in the TOML configuration (or materialized from `plugin.toml`).
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PluginConfig {
     /// Unique plugin identifier (mounted under `/api/plugins/{name}/...`).
     pub name: String,
-    /// Plugin driver kind (currently `"http"`).
+    /// Plugin driver kind (`"http"`, `"exec"`, or `"wasm"`).
     pub kind: PluginKind,
     /// Whether this plugin is active. Disabled entries are validated but not loaded.
     pub enabled: bool,
-    /// Base `http://` or `https://` URL for an HTTP sidecar plugin.
+    /// Base `http://` or `https://` URL for `kind = "http"`.
     pub url: String,
-    /// Active hooks (`"instance.stored"`, `"study.stable"`, `"route.decide"`, `"http"`).
+    /// Active hooks (`instance.stored`, `study.stable`, `study.deleted`, `series.deleted`,
+    /// `instance.deleted`, `instance.before_store`, `route.decide`, `http`).
     pub hooks: Vec<String>,
     /// Optional HMAC-SHA256 signing secret (`X-Slicestream-Signature: sha256=<hex>`).
     pub secret: Option<String>,
-    /// Per-request HTTP timeout in seconds (at least 1).
+    /// Per-request timeout in seconds (at least 1).
     pub timeout_secs: u64,
     /// When `true` (default), hook errors are logged and skipped instead of failing callers.
     pub fail_open: bool,
-    /// Optional static HTTP headers added to every outbound call to this plugin.
+    /// Optional static HTTP headers added to every outbound call (`kind = "http"`).
     pub headers: BTreeMap<String, String>,
+    /// Executable command + arguments (`kind = "exec"`).
+    pub command: Vec<String>,
+    /// Optional working directory for `kind = "exec"`.
+    pub working_dir: Option<PathBuf>,
+    /// Optional extra environment variables for `kind = "exec"`.
+    pub env: BTreeMap<String, String>,
+    /// Restart policy for `kind = "exec"`.
+    pub restart_policy: RestartPolicy,
+    /// Maximum consecutive restarts for `kind = "exec"`.
+    pub max_restarts: u32,
+    /// Path to a compiled WASI P2 `.wasm` component (`kind = "wasm"`).
+    pub wasm_path: Option<PathBuf>,
+    /// Linear memory budget in MiB for `kind = "wasm"` (default 64).
+    pub max_memory_mb: u32,
+    /// Instruction fuel limit per call for `kind = "wasm"` (default 50_000_000).
+    pub max_fuel: u64,
+    /// Free-form plugin configuration forwarded as JSON (`exec` and `wasm`).
+    pub config: serde_json::Value,
 }
 
 impl Default for PluginConfig {
@@ -114,6 +161,15 @@ impl Default for PluginConfig {
             timeout_secs: 5,
             fail_open: true,
             headers: BTreeMap::new(),
+            command: Vec::new(),
+            working_dir: None,
+            env: BTreeMap::new(),
+            restart_policy: RestartPolicy::OnFailure,
+            max_restarts: 5,
+            wasm_path: None,
+            max_memory_mb: 64,
+            max_fuel: 50_000_000,
+            config: serde_json::Value::Object(serde_json::Map::new()),
         }
     }
 }
@@ -130,6 +186,11 @@ impl std::fmt::Debug for PluginConfig {
             .field("timeout_secs", &self.timeout_secs)
             .field("fail_open", &self.fail_open)
             .field("headers", &self.headers)
+            .field("command", &self.command)
+            .field("working_dir", &self.working_dir)
+            .field("wasm_path", &self.wasm_path)
+            .field("max_memory_mb", &self.max_memory_mb)
+            .field("max_fuel", &self.max_fuel)
             .finish()
     }
 }
@@ -180,11 +241,35 @@ pub fn validate_plugins(plugins: &[PluginConfig]) -> anyhow::Result<()> {
         if !seen_names.insert(cfg.name.as_str()) {
             bail!("[plugins[{idx}]] duplicate plugin name {:?}", cfg.name);
         }
-        if !has_http_host(&cfg.url) {
-            bail!(
-                "[plugins[{idx}]] url must start with http:// or https:// and name a host: {:?}",
-                cfg.url
-            );
+        match cfg.kind {
+            PluginKind::Http => {
+                if !has_http_host(&cfg.url) {
+                    bail!(
+                        "[plugins[{idx}]] url must start with http:// or https:// and name a host: {:?}",
+                        cfg.url
+                    );
+                }
+            }
+            PluginKind::Exec => {
+                if cfg.command.is_empty() || cfg.command[0].trim().is_empty() {
+                    bail!("[plugins[{idx}]] exec plugin requires a non-empty command");
+                }
+            }
+            PluginKind::Wasm => {
+                if cfg
+                    .wasm_path
+                    .as_ref()
+                    .is_none_or(|p| p.as_os_str().is_empty())
+                {
+                    bail!("[plugins[{idx}]] wasm plugin requires wasm_path");
+                }
+                if cfg.max_memory_mb == 0 {
+                    bail!("[plugins[{idx}]] max_memory_mb must be at least 1");
+                }
+                if cfg.max_fuel == 0 {
+                    bail!("[plugins[{idx}]] max_fuel must be at least 1");
+                }
+            }
         }
         if cfg.timeout_secs == 0 {
             bail!("[plugins[{idx}]] timeout_secs must be at least 1");
@@ -219,6 +304,63 @@ pub fn validate_plugins(plugins: &[PluginConfig]) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Metadata supplied to [`Plugin::on_before_store`] prior to committing a DICOM instance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BeforeStoreMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sop_instance_uid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub series_instance_uid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub study_instance_uid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sop_class_uid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transfer_syntax_uid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modality: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patient_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub study_description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calling_ae: Option<String>,
+}
+
+/// Decision returned by [`Plugin::on_before_store`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "decision", rename_all = "lowercase")]
+pub enum BeforeStoreDecision {
+    Accept,
+    Reject {
+        #[serde(default = "default_reject_status")]
+        status: u16,
+        #[serde(default = "default_reject_reason")]
+        reason: String,
+    },
+}
+
+fn default_reject_status() -> u16 {
+    422
+}
+
+fn default_reject_reason() -> String {
+    "rejected by plugin".to_owned()
+}
+
+/// Live health status returned by `GET /api/plugins/{name}/health`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginHealth {
+    pub name: String,
+    pub kind: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    pub restarts: u64,
+}
+
 /// Metadata supplied to [`Plugin::on_route_decide`] when evaluating outbound routing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RouteMeta {
@@ -233,13 +375,13 @@ pub struct RouteMeta {
     pub source: Option<String>,
 }
 
-/// Extension trait implemented by in-process Rust plugins and the built-in
-/// [`HttpPlugin`] sidecar driver.
+/// Extension trait implemented by in-process Rust plugins, [`HttpPlugin`],
+/// [`crate::plugin_exec::ExecPlugin`], and [`crate::plugin_wasm::WasmPlugin`].
 pub trait Plugin: Send + Sync {
     /// Unique identifier for this plugin (used in `/api/plugins/{name}/...` and logs).
     fn name(&self) -> &str;
 
-    /// Driver kind reported by `GET /api/plugins` (e.g. `"http"` or `"native"`).
+    /// Driver kind reported by `GET /api/plugins` (e.g. `"http"`, `"exec"`, `"wasm"`, `"native"`).
     fn kind(&self) -> &str {
         "native"
     }
@@ -265,6 +407,19 @@ pub trait Plugin: Send + Sync {
         Box::pin(async { Ok(()) })
     }
 
+    /// Invoked when a study, series, or instance is deleted.
+    fn on_deleted<'a>(&'a self, _event: &'a DeletedEvent) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Synchronous pre-ingest filter/QA hook.
+    fn on_before_store<'a>(
+        &'a self,
+        _meta: &'a BeforeStoreMeta,
+    ) -> BoxFuture<'a, Result<BeforeStoreDecision, String>> {
+        Box::pin(async { Ok(BeforeStoreDecision::Accept) })
+    }
+
     /// Return destination targets (e.g. AE titles or route names) for `meta`.
     fn on_route_decide<'a>(
         &'a self,
@@ -276,6 +431,21 @@ pub trait Plugin: Send + Sync {
     /// Handle an HTTP request forwarded from `ANY /api/plugins/{name}/{*path}`.
     fn handle_http<'a>(&'a self, _subpath: &'a str, _req: Request) -> BoxFuture<'a, Response> {
         Box::pin(async { StatusCode::NOT_FOUND.into_response() })
+    }
+
+    /// Report live plugin health for `GET /api/plugins/{name}/health`.
+    fn health<'a>(&'a self) -> BoxFuture<'a, PluginHealth> {
+        let name = self.name().to_owned();
+        let kind = self.kind().to_owned();
+        Box::pin(async move {
+            PluginHealth {
+                name,
+                kind,
+                status: "healthy".into(),
+                detail: None,
+                restarts: 0,
+            }
+        })
     }
 }
 
@@ -391,6 +561,19 @@ enum RouteDecisionPayload {
     List(Vec<String>),
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum BeforeStorePayload {
+    Tagged(BeforeStoreDecision),
+    Bool {
+        accept: bool,
+        #[serde(default = "default_reject_status")]
+        status: u16,
+        #[serde(default)]
+        reason: Option<String>,
+    },
+}
+
 /// Headers that must not be proxied hop-by-hop or leak raw caller credentials.
 fn should_skip_request_header(name: &HeaderName) -> bool {
     matches!(
@@ -465,6 +648,101 @@ impl Plugin for HttpPlugin {
             self.post_hook_json(HOOK_STUDY_STABLE, "/hooks/study-stable", data)
                 .await?;
             Ok(())
+        })
+    }
+
+    fn on_deleted<'a>(&'a self, event: &'a DeletedEvent) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            let (hook, suffix) = match event.scope {
+                DeleteScope::Study => (HOOK_STUDY_DELETED, "/hooks/study-deleted"),
+                DeleteScope::Series => (HOOK_SERIES_DELETED, "/hooks/series-deleted"),
+                DeleteScope::Instance => (HOOK_INSTANCE_DELETED, "/hooks/instance-deleted"),
+            };
+            let data =
+                serde_json::to_value(event).map_err(|e| format!("serialize deleted event: {e}"))?;
+            self.post_hook_json(hook, suffix, data).await?;
+            Ok(())
+        })
+    }
+
+    fn on_before_store<'a>(
+        &'a self,
+        meta: &'a BeforeStoreMeta,
+    ) -> BoxFuture<'a, Result<BeforeStoreDecision, String>> {
+        Box::pin(async move {
+            let data = serde_json::to_value(meta)
+                .map_err(|e| format!("serialize before_store metadata: {e}"))?;
+            let resp = self
+                .post_hook_json(HOOK_INSTANCE_BEFORE_STORE, "/hooks/before-store", data)
+                .await?;
+            let bytes = resp
+                .bytes()
+                .await
+                .map_err(|e| format!("reading before_store response: {e}"))?;
+            if bytes.is_empty() {
+                return Ok(BeforeStoreDecision::Accept);
+            }
+            let parsed: BeforeStorePayload = serde_json::from_slice(&bytes)
+                .map_err(|e| format!("invalid before_store JSON response: {e}"))?;
+            Ok(match parsed {
+                BeforeStorePayload::Tagged(d) => d,
+                BeforeStorePayload::Bool { accept: true, .. } => BeforeStoreDecision::Accept,
+                BeforeStorePayload::Bool {
+                    accept: false,
+                    status,
+                    reason,
+                } => BeforeStoreDecision::Reject {
+                    status: if (400..600).contains(&status) {
+                        status
+                    } else {
+                        422
+                    },
+                    reason: reason.unwrap_or_else(default_reject_reason),
+                },
+            })
+        })
+    }
+
+    fn health<'a>(&'a self) -> BoxFuture<'a, PluginHealth> {
+        Box::pin(async move {
+            let url = format!("{}/healthz", self.base_url);
+            let mut req = self
+                .client
+                .get(&url)
+                .timeout(self.timeout.min(Duration::from_secs(3)));
+            for (name, val) in &self.custom_headers {
+                req = req.header(name, val);
+            }
+            match req.send().await {
+                Ok(resp) if resp.status().is_success() => PluginHealth {
+                    name: self.name.clone(),
+                    kind: PluginKind::Http.as_str().to_owned(),
+                    status: "healthy".into(),
+                    detail: Some(format!("HTTP {}", resp.status().as_u16())),
+                    restarts: 0,
+                },
+                Ok(resp) if resp.status() == StatusCode::NOT_FOUND => PluginHealth {
+                    name: self.name.clone(),
+                    kind: PluginKind::Http.as_str().to_owned(),
+                    status: "healthy".into(),
+                    detail: Some("reachable (no /healthz endpoint)".into()),
+                    restarts: 0,
+                },
+                Ok(resp) => PluginHealth {
+                    name: self.name.clone(),
+                    kind: PluginKind::Http.as_str().to_owned(),
+                    status: "degraded".into(),
+                    detail: Some(format!("HTTP {}", resp.status().as_u16())),
+                    restarts: 0,
+                },
+                Err(err) => PluginHealth {
+                    name: self.name.clone(),
+                    kind: PluginKind::Http.as_str().to_owned(),
+                    status: "unhealthy".into(),
+                    detail: Some(err.to_string()),
+                    restarts: 0,
+                },
+            }
         })
     }
 
@@ -616,6 +894,11 @@ pub struct PluginStats {
     pub instance_stored_err: AtomicU64,
     pub study_stable_ok: AtomicU64,
     pub study_stable_err: AtomicU64,
+    pub deleted_ok: AtomicU64,
+    pub deleted_err: AtomicU64,
+    pub before_store_ok: AtomicU64,
+    pub before_store_rejected: AtomicU64,
+    pub before_store_err: AtomicU64,
     pub route_decide_ok: AtomicU64,
     pub route_decide_err: AtomicU64,
     pub http_requests: AtomicU64,
@@ -630,6 +913,16 @@ pub struct PluginStatsSnapshot {
     pub instance_stored_err: u64,
     pub study_stable_ok: u64,
     pub study_stable_err: u64,
+    #[serde(default)]
+    pub deleted_ok: u64,
+    #[serde(default)]
+    pub deleted_err: u64,
+    #[serde(default)]
+    pub before_store_ok: u64,
+    #[serde(default)]
+    pub before_store_rejected: u64,
+    #[serde(default)]
+    pub before_store_err: u64,
     pub route_decide_ok: u64,
     pub route_decide_err: u64,
     pub http_requests: u64,
@@ -644,6 +937,11 @@ impl PluginStats {
             instance_stored_err: self.instance_stored_err.load(Ordering::Relaxed),
             study_stable_ok: self.study_stable_ok.load(Ordering::Relaxed),
             study_stable_err: self.study_stable_err.load(Ordering::Relaxed),
+            deleted_ok: self.deleted_ok.load(Ordering::Relaxed),
+            deleted_err: self.deleted_err.load(Ordering::Relaxed),
+            before_store_ok: self.before_store_ok.load(Ordering::Relaxed),
+            before_store_rejected: self.before_store_rejected.load(Ordering::Relaxed),
+            before_store_err: self.before_store_err.load(Ordering::Relaxed),
             route_decide_ok: self.route_decide_ok.load(Ordering::Relaxed),
             route_decide_err: self.route_decide_err.load(Ordering::Relaxed),
             http_requests: self.http_requests.load(Ordering::Relaxed),
@@ -697,6 +995,7 @@ impl std::fmt::Debug for PluginRegistry {
 enum PluginEvent {
     InstanceStored(StoredEvent),
     StudyStable(StudyStableEvent),
+    Deleted(DeletedEvent),
 }
 
 impl PluginRegistry {
@@ -706,7 +1005,21 @@ impl PluginRegistry {
     }
 
     /// Build a registry from `[[plugins]]` config entries, skipping disabled plugins.
+    ///
+    /// For `kind = "exec"` plugins, prefer [`Self::from_config_with_shutdown`] so
+    /// child processes terminate cleanly on server shutdown.
     pub fn from_config(configs: &[PluginConfig]) -> Self {
+        Self::from_config_with_shutdown(configs, CancellationToken::new(), None)
+    }
+
+    /// Build a registry from `configs` (explicit and/or auto-discovered), wiring
+    /// `shutdown` and `api_base_url` into supervised `exec` plugins and compiling
+    /// `wasm` components.
+    pub fn from_config_with_shutdown(
+        configs: &[PluginConfig],
+        shutdown: CancellationToken,
+        api_base_url: Option<String>,
+    ) -> Self {
         let registry = Self::new();
         for cfg in configs {
             if !cfg.enabled {
@@ -714,12 +1027,56 @@ impl PluginRegistry {
             }
             let plugin: Arc<dyn Plugin> = match cfg.kind {
                 PluginKind::Http => Arc::new(HttpPlugin::from_config(cfg)),
+                PluginKind::Exec => Arc::new(crate::plugin_exec::ExecPlugin::spawn(
+                    cfg,
+                    api_base_url.clone(),
+                    shutdown.clone(),
+                )),
+                PluginKind::Wasm => {
+                    #[cfg(feature = "wasm-plugins")]
+                    {
+                        match crate::plugin_wasm::WasmPlugin::from_config(cfg) {
+                            Ok(p) => Arc::new(p),
+                            Err(e) => {
+                                tracing::warn!(
+                                    plugin = %cfg.name,
+                                    error = %e,
+                                    "failed to load WASM plugin; skipping"
+                                );
+                                continue;
+                            }
+                        }
+                    }
+                    #[cfg(not(feature = "wasm-plugins"))]
+                    {
+                        tracing::warn!(
+                            plugin = %cfg.name,
+                            "WASM plugin support not built in (enable the `wasm-plugins` feature)"
+                        );
+                        continue;
+                    }
+                }
             };
             if let Err(e) = registry.register_with_fail_open(plugin, cfg.fail_open) {
                 tracing::warn!(plugin = %cfg.name, error = %e, "skipping plugin registration");
             }
         }
         registry
+    }
+
+    /// Fast O(n) check for whether any registered plugin declares `hook`.
+    pub fn has_hook(&self, hook: &str) -> bool {
+        self.entries
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .any(|e| e.has_hook(hook))
+    }
+
+    /// Query live health for `name`, returning `None` if no such plugin is registered.
+    pub async fn health(&self, name: &str) -> Option<PluginHealth> {
+        let entry = self.lookup(name)?;
+        Some(entry.plugin.health().await)
     }
 
     /// Register an in-process Rust plugin with `fail_open = true`.
@@ -859,6 +1216,83 @@ impl PluginRegistry {
         join_all(futs).await;
     }
 
+    /// Invoke `on_deleted` on every plugin declaring the matching deletion hook
+    /// (`study.deleted`, `series.deleted`, or `instance.deleted`).
+    pub async fn dispatch_deleted(&self, event: &DeletedEvent) {
+        let hook = match event.scope {
+            DeleteScope::Study => HOOK_STUDY_DELETED,
+            DeleteScope::Series => HOOK_SERIES_DELETED,
+            DeleteScope::Instance => HOOK_INSTANCE_DELETED,
+        };
+        let entries: Vec<RegisteredPlugin> = self
+            .snapshot_entries()
+            .into_iter()
+            .filter(|e| e.has_hook(hook))
+            .collect();
+        let futs = entries.into_iter().map(|entry| async move {
+            match entry.plugin.on_deleted(event).await {
+                Ok(()) => {
+                    entry.stats.deleted_ok.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(err) => {
+                    entry.stats.deleted_err.fetch_add(1, Ordering::Relaxed);
+                    tracing::warn!(
+                        plugin = %entry.plugin.name(),
+                        hook,
+                        error = %err,
+                        "plugin delete hook failed"
+                    );
+                }
+            }
+        });
+        join_all(futs).await;
+    }
+
+    /// Evaluate all plugins declaring `"instance.before_store"` synchronously.
+    /// The first rejection short-circuits and rejects ingest. Failing plugins
+    /// honor `fail_open`.
+    pub async fn evaluate_before_store(
+        &self,
+        meta: &BeforeStoreMeta,
+    ) -> Result<BeforeStoreDecision, String> {
+        let entries: Vec<RegisteredPlugin> = self
+            .snapshot_entries()
+            .into_iter()
+            .filter(|e| e.has_hook(HOOK_INSTANCE_BEFORE_STORE))
+            .collect();
+        for entry in entries {
+            match entry.plugin.on_before_store(meta).await {
+                Ok(BeforeStoreDecision::Accept) => {
+                    entry.stats.before_store_ok.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(rej @ BeforeStoreDecision::Reject { .. }) => {
+                    entry
+                        .stats
+                        .before_store_rejected
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Ok(rej);
+                }
+                Err(err) => {
+                    entry.stats.before_store_err.fetch_add(1, Ordering::Relaxed);
+                    tracing::warn!(
+                        plugin = %entry.plugin.name(),
+                        hook = HOOK_INSTANCE_BEFORE_STORE,
+                        fail_open = entry.fail_open,
+                        error = %err,
+                        "plugin before_store hook failed"
+                    );
+                    if !entry.fail_open {
+                        return Err(format!(
+                            "plugin {:?} before_store failed: {err}",
+                            entry.plugin.name()
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(BeforeStoreDecision::Accept)
+    }
+
     /// Query every plugin declaring `"route.decide"` and collect deduplicated
     /// routing destinations in registration order.
     ///
@@ -921,9 +1355,9 @@ impl PluginRegistry {
         resp
     }
 
-    /// Subscribe to `ingestor.subscribe()` and `ingestor.subscribe_local_stable()`
-    /// synchronously and spawn the background event dispatcher when at least one
-    /// registered plugin subscribes to `instance.stored` or `study.stable`.
+    /// Subscribe to `ingestor.subscribe()`, `ingestor.subscribe_local_stable()`,
+    /// and `ingestor.subscribe_deleted()` synchronously and spawn the background
+    /// event dispatcher when at least one registered plugin subscribes to an async event hook.
     pub fn spawn_event_worker(
         &self,
         ingestor: Arc<Ingestor>,
@@ -932,7 +1366,13 @@ impl PluginRegistry {
         let subscribers: Vec<RegisteredPlugin> = self
             .snapshot_entries()
             .into_iter()
-            .filter(|e| e.has_hook(HOOK_INSTANCE_STORED) || e.has_hook(HOOK_STUDY_STABLE))
+            .filter(|e| {
+                e.has_hook(HOOK_INSTANCE_STORED)
+                    || e.has_hook(HOOK_STUDY_STABLE)
+                    || e.has_hook(HOOK_STUDY_DELETED)
+                    || e.has_hook(HOOK_SERIES_DELETED)
+                    || e.has_hook(HOOK_INSTANCE_DELETED)
+            })
             .collect();
         if subscribers.is_empty() {
             return None;
@@ -941,6 +1381,7 @@ impl PluginRegistry {
         // Subscribe synchronously so events emitted immediately after startup are never missed.
         let mut stored_rx = ingestor.subscribe();
         let mut stable_rx = ingestor.subscribe_local_stable();
+        let mut deleted_rx = ingestor.subscribe_deleted();
 
         Some(tokio::spawn(async move {
             let mut workers = Vec::with_capacity(subscribers.len());
@@ -995,6 +1436,28 @@ impl PluginRegistry {
                                     }
                                 }
                             }
+                            PluginEvent::Deleted(ref deleted) => {
+                                match worker_entry.plugin.on_deleted(deleted).await {
+                                    Ok(()) => {
+                                        worker_entry
+                                            .stats
+                                            .deleted_ok
+                                            .fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    Err(err) => {
+                                        worker_entry
+                                            .stats
+                                            .deleted_err
+                                            .fetch_add(1, Ordering::Relaxed);
+                                        tracing::warn!(
+                                            plugin = %worker_entry.plugin.name(),
+                                            hook = "deleted",
+                                            error = %err,
+                                            "plugin delete hook failed"
+                                        );
+                                    }
+                                }
+                            }
                         }
                     }
                 });
@@ -1004,7 +1467,8 @@ impl PluginRegistry {
 
             let mut stored_open = true;
             let mut stable_open = true;
-            while stored_open || stable_open {
+            let mut deleted_open = true;
+            while stored_open || stable_open || deleted_open {
                 tokio::select! {
                     _ = shutdown.cancelled() => break,
                     res = stored_rx.recv(), if stored_open => match res {
@@ -1049,6 +1513,32 @@ impl PluginRegistry {
                         }
                         Err(RecvError::Closed) => stable_open = false,
                     },
+                    res = deleted_rx.recv(), if deleted_open => match res {
+                        Ok(ev) => {
+                            let hook = match ev.scope {
+                                DeleteScope::Study => HOOK_STUDY_DELETED,
+                                DeleteScope::Series => HOOK_SERIES_DELETED,
+                                DeleteScope::Instance => HOOK_INSTANCE_DELETED,
+                            };
+                            for (entry, tx) in &workers {
+                                if entry.has_hook(hook)
+                                    && let Err(err) = tx.try_send(PluginEvent::Deleted(ev.clone()))
+                                {
+                                    entry.stats.events_dropped.fetch_add(1, Ordering::Relaxed);
+                                    tracing::warn!(
+                                        plugin = %entry.plugin.name(),
+                                        hook,
+                                        error = %err,
+                                        "dropping plugin event"
+                                    );
+                                }
+                            }
+                        }
+                        Err(RecvError::Lagged(n)) => {
+                            tracing::warn!(missed = n, hook = "deleted", "plugin event dispatcher lagged");
+                        }
+                        Err(RecvError::Closed) => deleted_open = false,
+                    },
                 }
             }
 
@@ -1070,6 +1560,25 @@ impl PluginRegistry {
 /// `GET /api/plugins`: list loaded plugins, active hooks, and execution counters.
 pub async fn list_plugins(State(state): State<Arc<AppState>>) -> Response {
     let mut res = Json(state.prod.plugins.list()).into_response();
+    res.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    res
+}
+
+/// `GET /api/plugins/{name}/health`: live plugin health check.
+pub async fn plugin_health(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+) -> Response {
+    let Some(health) = state.prod.plugins.health(&name).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let status = if health.status == "unhealthy" {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        StatusCode::OK
+    };
+    let mut res = (status, Json(health)).into_response();
     res.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     res
@@ -1265,7 +1774,7 @@ X-Sidecar-Version = "1"
         assert!(validate_plugins(&[p]).is_err());
 
         let mut p = valid.clone();
-        p.hooks = vec!["study.deleted".into()];
+        p.hooks = vec!["unknown.hook".into()];
         assert!(validate_plugins(&[p]).is_err());
 
         let mut p = valid.clone();
@@ -1512,6 +2021,7 @@ X-Sidecar-Version = "1"
                 timeout_secs: 5,
                 fail_open: true,
                 headers: BTreeMap::new(),
+                ..PluginConfig::default()
             }],
             ..Config::default()
         };

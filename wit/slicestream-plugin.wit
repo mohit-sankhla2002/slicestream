@@ -1,0 +1,54 @@
+package slicestream:plugin@0.1.0;
+
+interface types {
+    record http-request {
+        method: string,
+        subpath: string,
+        query: string,
+        headers: list<tuple<string, string>>,
+        body: list<u8>,
+        subject: option<string>,
+        roles: list<string>,
+    }
+
+    record http-response {
+        status: u16,
+        headers: list<tuple<string, string>>,
+        body: list<u8>,
+    }
+
+    record before-store-decision {
+        accept: bool,
+        status: u16,
+        reason: option<string>,
+    }
+}
+
+interface handler {
+    use types.{http-request, http-response, before-store-decision};
+
+    /// Called after instantiation with the plugin's JSON configuration string.
+    init: func(config-json: string) -> result<_, string>;
+
+    /// Invoked after a DICOM instance is stored (`event-json` matches the HTTP hook payload).
+    on-instance-stored: func(event-json: string) -> result<_, string>;
+
+    /// Invoked when a study transitions to stable.
+    on-study-stable: func(event-json: string) -> result<_, string>;
+
+    /// Invoked when a study, series, or instance is deleted.
+    on-deleted: func(hook: string, event-json: string) -> result<_, string>;
+
+    /// Synchronous pre-ingest validation / QA filter hook.
+    on-before-store: func(meta-json: string) -> result<before-store-decision, string>;
+
+    /// Dynamic routing decision hook; returns destination peer AE titles or rule names.
+    on-route-decide: func(meta-json: string) -> result<list<string>, string>;
+
+    /// HTTP request forwarded from `ANY /api/plugins/{name}/{*path}`.
+    handle-http: func(req: http-request) -> result<http-response, string>;
+}
+
+world slicestream-plugin {
+    export handler;
+}

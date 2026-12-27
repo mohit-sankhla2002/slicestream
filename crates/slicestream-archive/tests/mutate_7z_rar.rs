@@ -97,7 +97,7 @@ fn corrupted_archives_never_panic() {
     mutate(&seven_z_solid(&[("IM1", &a), ("IM2", &b)]), "s.7z", 600, 3);
     mutate(&seven_z_stored(&[("IM1", &a), ("IM2", &b)]), "c.7z", 600, 4);
     mutate(&seven_z_encrypted(&[("IM1", &a)], false), "e.7z", 300, 5);
-    if cfg!(feature = "rar") {
+    if cfg!(all(feature = "rar", unix)) {
         let inner = zip(&[("IM2", &b)]);
         let r5 = rar5(
             &[

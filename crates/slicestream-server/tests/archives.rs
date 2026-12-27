@@ -697,6 +697,7 @@ async fn process_dir_loose_files_count_toward_limits() {
     e.assert_tmp_empty();
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn process_dir_unreadable_file_fails_alone() {
     use std::os::unix::fs::PermissionsExt;

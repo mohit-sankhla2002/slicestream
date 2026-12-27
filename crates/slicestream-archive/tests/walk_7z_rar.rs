@@ -248,7 +248,7 @@ fn seven_z_hostile_headers_are_refused_without_allocating() {
 
 // ------------------------------------------------------------------ RAR
 
-#[cfg(feature = "rar")]
+#[cfg(all(feature = "rar", unix))]
 #[test]
 fn rar_with_dicom_and_nested_zip() {
     let a = dicom("A");
@@ -281,7 +281,7 @@ fn rar_with_dicom_and_nested_zip() {
     assert_tmp_empty(&e.tmp);
 }
 
-#[cfg(feature = "rar")]
+#[cfg(all(feature = "rar", unix))]
 #[test]
 fn rar_solid_counts_skipped_entries() {
     let a = dicom("A");
@@ -297,7 +297,7 @@ fn rar_solid_counts_skipped_entries() {
     assert_tmp_empty(&e.tmp);
 }
 
-#[cfg(feature = "rar")]
+#[cfg(all(feature = "rar", unix))]
 #[test]
 fn rar_corrupt_entry_fails_only_that_entry() {
     let a = dicom("AAAA");
@@ -315,7 +315,7 @@ fn rar_corrupt_entry_fails_only_that_entry() {
     assert_tmp_empty(&e.tmp);
 }
 
-#[cfg(feature = "rar")]
+#[cfg(all(feature = "rar", unix))]
 #[test]
 fn rar_encryption() {
     let a = dicom("A");
@@ -356,7 +356,7 @@ fn rar_encryption() {
     assert_tmp_empty(&e.tmp);
 }
 
-#[cfg(feature = "rar")]
+#[cfg(all(feature = "rar", unix))]
 #[test]
 fn rar_limits_and_truncation() {
     let a = dicom("A");
@@ -407,7 +407,7 @@ fn rar_limits_and_truncation() {
     assert_tmp_empty(&e.tmp);
 }
 
-#[cfg(feature = "rar")]
+#[cfg(all(feature = "rar", unix))]
 #[test]
 fn zip_inside_rar_inside_7z() {
     let a = dicom("A");
@@ -421,7 +421,7 @@ fn zip_inside_rar_inside_7z() {
     assert_tmp_empty(&e.tmp);
 }
 
-#[cfg(not(feature = "rar"))]
+#[cfg(not(all(feature = "rar", unix)))]
 #[test]
 fn rar_without_feature_reports_not_built_in() {
     let r5 = rar5(&[RarItem::File("IM1", &dicom("A"))], false);
@@ -459,7 +459,7 @@ fn sink_panic_in_7z_propagates() {
     }
 }
 
-#[cfg(feature = "rar")]
+#[cfg(all(feature = "rar", unix))]
 #[test]
 fn rar_leaf_bytes_count_once() {
     let a = dicom("A");
@@ -507,7 +507,7 @@ fn unread_leaf_is_skipped_in_7z() {
     );
 }
 
-#[cfg(feature = "rar")]
+#[cfg(all(feature = "rar", unix))]
 #[test]
 fn unread_leaf_is_skipped_in_rar() {
     let mut a = dicom("A");

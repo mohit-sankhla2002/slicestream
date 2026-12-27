@@ -1,0 +1,16 @@
+api_version = "1"
+name = "qa-filter"
+version = "0.1.0"
+description = "Python pre-store QA validation and study stability counter"
+kind = "exec"
+enabled = false
+command = ["python3", "plugin.py"]
+hooks = ["instance.before_store", "study.stable", "http"]
+timeout_secs = 5
+fail_open = true
+restart_policy = "on_failure"
+max_restarts = 5
+
+[config]
+require_patient_id = false
+blocked_modalities = ["OT"]

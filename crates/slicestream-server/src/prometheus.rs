@@ -265,6 +265,9 @@ pub async fn render(state: &AppState) -> String {
     if let Some(comp) = compression_snapshot(&state.prod) {
         render_compression(&mut e, &comp);
     }
+    if !state.prod.plugins.is_empty() {
+        render_plugins(&mut e, &state.prod.plugins.list());
+    }
 
     render_webhooks(&mut e, &state.prod.prometheus.webhooks);
 
@@ -570,6 +573,70 @@ fn render_audit(e: &mut Exposition, a: &AuditSnapshot) {
         MetricType::Counter,
         a.dropped,
     );
+}
+
+fn render_plugins(e: &mut Exposition, summaries: &[crate::plugins::PluginSummary]) {
+    use MetricType::{Counter, Gauge};
+    e.single(
+        "slicestream_plugins_loaded",
+        "Number of active plugins loaded in the server.",
+        Gauge,
+        summaries.len() as u64,
+    );
+    e.header(
+        "slicestream_plugin_hook_total",
+        "Successful plugin hook executions by plugin and hook.",
+        Counter,
+    );
+    for p in summaries {
+        for (hook, val) in [
+            ("instance.stored", p.stats.instance_stored_ok),
+            ("study.stable", p.stats.study_stable_ok),
+            ("deleted", p.stats.deleted_ok),
+            ("instance.before_store", p.stats.before_store_ok),
+            ("route.decide", p.stats.route_decide_ok),
+            ("http", p.stats.http_requests),
+        ] {
+            e.sample(
+                "slicestream_plugin_hook_total",
+                &[("plugin", &p.name), ("kind", &p.kind), ("hook", hook)],
+                val,
+            );
+        }
+    }
+    e.header(
+        "slicestream_plugin_hook_errors_total",
+        "Failed plugin hook executions by plugin and hook.",
+        Counter,
+    );
+    for p in summaries {
+        for (hook, val) in [
+            ("instance.stored", p.stats.instance_stored_err),
+            ("study.stable", p.stats.study_stable_err),
+            ("deleted", p.stats.deleted_err),
+            ("instance.before_store", p.stats.before_store_err),
+            ("route.decide", p.stats.route_decide_err),
+            ("http", p.stats.http_errors),
+        ] {
+            e.sample(
+                "slicestream_plugin_hook_errors_total",
+                &[("plugin", &p.name), ("kind", &p.kind), ("hook", hook)],
+                val,
+            );
+        }
+    }
+    e.header(
+        "slicestream_plugin_events_dropped_total",
+        "Async plugin events dropped because a plugin queue was full.",
+        Counter,
+    );
+    for p in summaries {
+        e.sample(
+            "slicestream_plugin_events_dropped_total",
+            &[("plugin", &p.name), ("kind", &p.kind)],
+            p.stats.events_dropped,
+        );
+    }
 }
 
 /// Verified compression policy numbers.

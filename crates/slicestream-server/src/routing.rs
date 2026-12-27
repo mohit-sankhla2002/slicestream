@@ -23,6 +23,10 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::AppState;
+use crate::plugins::{HOOK_ROUTE_DECIDE, PluginRegistry, RouteMeta};
+
+/// Rule name recorded on `routing_jobs` enqueued dynamically by `route.decide` plugins.
+pub const PLUGIN_ROUTE_RULE_NAME: &str = "plugin:route.decide";
 
 /// Event trigger name for newly stored instances.
 pub const EVENT_INSTANCE_STORED: &str = "instance.stored";
@@ -297,10 +301,23 @@ pub fn spawn_dispatcher(
     dimse: ScpConfig,
     shutdown: CancellationToken,
 ) -> JoinHandle<()> {
-    spawn_dispatcher_with_backoff(
+    spawn_dispatcher_with_plugins(ingestor, config, dimse, PluginRegistry::new(), shutdown)
+}
+
+/// Variant of [`spawn_dispatcher`] that also consults `plugins` declaring the
+/// `"route.decide"` hook when instances are stored.
+pub fn spawn_dispatcher_with_plugins(
+    ingestor: Arc<Ingestor>,
+    config: RoutingConfig,
+    dimse: ScpConfig,
+    plugins: PluginRegistry,
+    shutdown: CancellationToken,
+) -> JoinHandle<()> {
+    spawn_dispatcher_with_backoff_and_plugins(
         ingestor,
         config,
         dimse,
+        plugins,
         shutdown,
         Duration::from_secs(BASE_BACKOFF_SECS),
         RETRY_POLL_INTERVAL,
@@ -312,6 +329,26 @@ pub fn spawn_dispatcher_with_backoff(
     ingestor: Arc<Ingestor>,
     config: RoutingConfig,
     dimse: ScpConfig,
+    shutdown: CancellationToken,
+    base_backoff: Duration,
+    poll_interval: Duration,
+) -> JoinHandle<()> {
+    spawn_dispatcher_with_backoff_and_plugins(
+        ingestor,
+        config,
+        dimse,
+        PluginRegistry::new(),
+        shutdown,
+        base_backoff,
+        poll_interval,
+    )
+}
+
+fn spawn_dispatcher_with_backoff_and_plugins(
+    ingestor: Arc<Ingestor>,
+    config: RoutingConfig,
+    dimse: ScpConfig,
+    plugins: PluginRegistry,
     shutdown: CancellationToken,
     base_backoff: Duration,
     poll_interval: Duration,
@@ -350,10 +387,15 @@ pub fn spawn_dispatcher_with_backoff(
                 _ = shutdown.cancelled() => break,
                 res = stored_rx.recv(), if stored_open => match res {
                     Ok(ev) => {
-                        if rules.iter().any(|r| r.on == EVENT_INSTANCE_STORED) {
+                        let has_static = rules.iter().any(|r| r.on == EVENT_INSTANCE_STORED);
+                        let has_plugin = plugins.has_hook(HOOK_ROUTE_DECIDE);
+                        if has_static || has_plugin {
                             enqueue_matching_for_instance(
                                 &ingestor,
                                 &rules,
+                                &dimse,
+                                &plugins,
+                                &ev.series_instance_uid,
                                 &ev.sop_instance_uid,
                                 &notify,
                             ).await;
@@ -395,6 +437,9 @@ pub fn spawn_dispatcher_with_backoff(
 async fn enqueue_matching_for_instance(
     ingestor: &Ingestor,
     rules: &[RoutingRule],
+    dimse: &ScpConfig,
+    plugins: &PluginRegistry,
+    series_uid: &str,
     sop_uid: &str,
     notify: &Notify,
 ) {
@@ -433,6 +478,88 @@ async fn enqueue_matching_for_instance(
             }
         }
     }
+
+    if plugins.has_hook(HOOK_ROUTE_DECIDE) {
+        let study_uid = ingestor
+            .index()
+            .retrieve_instances(&RetrieveFilter {
+                sop_uids: vec![sop_uid.to_owned()],
+                ..RetrieveFilter::default()
+            })
+            .await
+            .ok()
+            .and_then(|mut v| v.pop())
+            .map(|i| i.study_uid)
+            .unwrap_or_default();
+        let meta = RouteMeta {
+            study_instance_uid: study_uid,
+            series_instance_uid: series_uid.to_owned(),
+            sop_instance_uid: sop_uid.to_owned(),
+            modality: ctx.modalities.first().cloned(),
+            patient_id: None,
+            source: ctx.calling_aes.first().cloned(),
+        };
+        match plugins.decide_routes(&meta).await {
+            Ok(targets) => {
+                for target in targets {
+                    // Match a configured static rule name first, else a DIMSE peer AE title,
+                    // else an explicit `http://`/`https://` STOW-RS endpoint URL.
+                    let (rule_name, destination, max_attempts) =
+                        if let Some(rule) = rules.iter().find(|r| r.name == target) {
+                            (
+                                rule.name.clone(),
+                                rule.destination_label(),
+                                i64::from(rule.max_retries) + 1,
+                            )
+                        } else if dimse.move_destination(&target).is_some() {
+                            (
+                                PLUGIN_ROUTE_RULE_NAME.to_owned(),
+                                format!("dimse:{target}"),
+                                4,
+                            )
+                        } else if target.starts_with("http://") || target.starts_with("https://") {
+                            (
+                                PLUGIN_ROUTE_RULE_NAME.to_owned(),
+                                format!("stow:{target}"),
+                                4,
+                            )
+                        } else {
+                            tracing::warn!(
+                                target = %target,
+                                sop_uid,
+                                "ignoring unknown route.decide destination from plugin"
+                            );
+                            continue;
+                        };
+                    match ingestor
+                        .index()
+                        .enqueue_routing_job(
+                            &rule_name,
+                            "instance",
+                            sop_uid,
+                            &destination,
+                            max_attempts,
+                        )
+                        .await
+                    {
+                        Ok(_) => enqueued = true,
+                        Err(e) => {
+                            tracing::warn!(
+                                error = %e,
+                                destination = %destination,
+                                sop_uid,
+                                "failed to enqueue plugin-decided routing job"
+                            );
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, sop_uid, "plugin route.decide failed");
+            }
+        }
+    }
+
     if enqueued {
         notify.notify_one();
     }
@@ -529,7 +656,36 @@ async fn run_worker(
         }
 
         for job in jobs {
-            let Some(rule) = rules.iter().find(|r| r.name == job.rule_name) else {
+            let dynamic_rule;
+            let rule = if let Some(rule) = rules.iter().find(|r| r.name == job.rule_name) {
+                rule
+            } else if job.rule_name == PLUGIN_ROUTE_RULE_NAME {
+                if let Some(peer) = job.destination.strip_prefix("dimse:") {
+                    dynamic_rule = RoutingRule {
+                        name: job.rule_name.clone(),
+                        peer: Some(peer.to_owned()),
+                        ..RoutingRule::default()
+                    };
+                    &dynamic_rule
+                } else if let Some(url) = job.destination.strip_prefix("stow:") {
+                    dynamic_rule = RoutingRule {
+                        name: job.rule_name.clone(),
+                        stow_url: Some(url.to_owned()),
+                        ..RoutingRule::default()
+                    };
+                    &dynamic_rule
+                } else {
+                    let _ = ingestor
+                        .index()
+                        .fail_routing_job(
+                            job.id,
+                            &format!("invalid plugin routing destination {:?}", job.destination),
+                            None,
+                        )
+                        .await;
+                    continue;
+                }
+            } else {
                 let _ = ingestor
                     .index()
                     .fail_routing_job(

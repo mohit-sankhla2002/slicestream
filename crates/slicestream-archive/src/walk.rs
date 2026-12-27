@@ -289,9 +289,9 @@ impl Walker<'_> {
             Kind::Tar => self.tar(BufReader::new(file), path, depth, true),
             Kind::Gzip => self.gzip(file, path, depth),
             Kind::SevenZ => self.seven_z(file, path, depth),
-            #[cfg(feature = "rar")]
+            #[cfg(all(feature = "rar", unix))]
             Kind::Rar => self.rar(disk, path, depth),
-            #[cfg(not(feature = "rar"))]
+            #[cfg(not(all(feature = "rar", unix)))]
             Kind::Rar => {
                 let _ = disk;
                 Err(Fail::Container("RAR support not built in".into()))
@@ -747,7 +747,7 @@ impl Walker<'_> {
     /// streaming its data into a spool in `tmp_dir`. UnRAR itself never
     /// writes a file. Non-solid archives fail per entry; in a solid archive
     /// a failed entry fails the rest of the archive.
-    #[cfg(feature = "rar")]
+    #[cfg(all(feature = "rar", unix))]
     fn rar(&mut self, disk: &Path, path: &str, depth: u32) -> Result<(), Fail> {
         use crate::rar::{Mode, Op, Rar};
 
@@ -866,7 +866,7 @@ impl Walker<'_> {
 
     /// One entry already decoded into `spool`: classify it, then skip it,
     /// hand it to the sink, or walk it in place as a nested container.
-    #[cfg(feature = "rar")]
+    #[cfg(all(feature = "rar", unix))]
     fn entry_file(&mut self, spool: &NamedTempFile, path: &str, depth: u32) -> Result<(), Fail> {
         self.count_entry()?;
         let mut file = reopen(spool)?;

@@ -1,0 +1,12 @@
+api_version = "1"
+name = "audit-notifier"
+version = "0.1.0"
+description = "Node.js / TypeScript lifecycle tracker for stored and deleted DICOM objects"
+kind = "exec"
+enabled = false
+command = ["node", "plugin.mjs"]
+hooks = ["instance.stored", "study.deleted", "series.deleted", "instance.deleted", "http"]
+timeout_secs = 5
+fail_open = true
+restart_policy = "on_failure"
+max_restarts = 5

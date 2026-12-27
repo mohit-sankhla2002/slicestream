@@ -528,6 +528,28 @@ fn build_rest_paths() -> Value {
                 }
             }
         },
+        "/api/plugins/{name}/health": {
+            "parameters": [
+                path_param("name", "Registered plugin name.")
+            ],
+            "get": {
+                "tags": ["Plugins"],
+                "summary": "Check live health status of a loaded plugin (http, exec, or wasm).",
+                "security": [{}, { "bearerAuth": [] }],
+                "responses": {
+                    "200": json_ok(
+                        "Plugin is healthy or degraded.",
+                        json!({ "$ref": "#/components/schemas/PluginHealth" })
+                    ),
+                    "401": { "description": "Missing or invalid Bearer token when [auth] is enabled." },
+                    "404": { "description": "Plugin not found." },
+                    "503": json_ok(
+                        "Plugin is unhealthy.",
+                        json!({ "$ref": "#/components/schemas/PluginHealth" })
+                    )
+                }
+            }
+        },
         "/api/plugins/{name}/{path}": {
             "parameters": [
                 path_param("name", "Registered plugin name."),
@@ -1143,11 +1165,31 @@ fn build_schemas() -> Value {
                     "type": "array",
                     "items": {
                         "type": "string",
-                        "enum": ["instance.stored", "study.stable", "route.decide", "http"]
+                        "enum": [
+                            "instance.stored",
+                            "study.stable",
+                            "study.deleted",
+                            "series.deleted",
+                            "instance.deleted",
+                            "instance.before_store",
+                            "route.decide",
+                            "http"
+                        ]
                     }
                 },
                 "fail_open": { "type": "boolean" },
                 "stats": { "$ref": "#/components/schemas/PluginStatsSnapshot" }
+            }
+        },
+        "PluginHealth": {
+            "type": "object",
+            "required": ["name", "kind", "status", "restarts"],
+            "properties": {
+                "name": { "type": "string" },
+                "kind": { "type": "string" },
+                "status": { "type": "string", "enum": ["healthy", "degraded", "unhealthy"] },
+                "detail": { "type": "string" },
+                "restarts": { "type": "integer", "format": "uint64" }
             }
         },
         "AnonymizeOptions": {
@@ -1284,6 +1326,7 @@ mod tests {
             "/api/metrics/history",
             "/api/console/series",
             "/api/plugins",
+            "/api/plugins/{name}/health",
             "/api/plugins/{name}/{path}",
             "/api/routing/jobs",
             "/api/peers/{ae_title}/echo",
@@ -1346,6 +1389,7 @@ mod tests {
             "DeletedEvent",
             "WebhookEnvelope",
             "PluginSummary",
+            "PluginHealth",
             "PluginStatsSnapshot",
             "AnonymizeOptions",
             "ModifyRequest",
@@ -1377,13 +1421,18 @@ mod tests {
     #[test]
     fn docs_openapi_json_matches_spec() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/openapi.json");
+        let spec = openapi_spec();
+        if std::env::var_os("UPDATE_OPENAPI").is_some() {
+            let pretty = serde_json::to_string_pretty(&spec).expect("serialize openapi spec");
+            std::fs::write(&path, format!("{pretty}\n"))
+                .unwrap_or_else(|e| panic!("failed to write {}: {e}", path.display()));
+        }
         let content = std::fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
         let on_disk: Value = serde_json::from_str(&content)
             .unwrap_or_else(|e| panic!("failed to parse {}: {e}", path.display()));
         assert_eq!(
-            on_disk,
-            openapi_spec(),
+            on_disk, spec,
             "docs/openapi.json has drifted from openapi::openapi_spec()"
         );
     }

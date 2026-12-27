@@ -174,12 +174,8 @@ impl Index {
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
         let ts = now();
 
-        let (study_id, study_uid, series_rows, inst_rows): (
-            i64,
-            String,
-            Vec<(i64, String)>,
-            Vec<(i64, String, String)>,
-        ) = match target {
+        type DeleteTargetPlan = (i64, String, Vec<(i64, String)>, Vec<(i64, String, String)>);
+        let (study_id, study_uid, series_rows, inst_rows): DeleteTargetPlan = match target {
             DeleteTarget::Study(uid) => {
                 let Some(study_id): Option<i64> =
                     sqlx::query_scalar("SELECT id FROM studies WHERE study_instance_uid = ?1")
@@ -409,12 +405,8 @@ impl Index {
         let mut tx = pool.begin().await?;
         let ts = now();
 
-        let (study_id, study_uid, series_rows, inst_rows): (
-            i64,
-            String,
-            Vec<(i64, String)>,
-            Vec<(i64, String, String)>,
-        ) = match target {
+        type DeleteTargetPlan = (i64, String, Vec<(i64, String)>, Vec<(i64, String, String)>);
+        let (study_id, study_uid, series_rows, inst_rows): DeleteTargetPlan = match target {
             DeleteTarget::Study(uid) => {
                 let Some(study_id): Option<i64> = sqlx::query_scalar(
                     "SELECT id FROM studies WHERE study_instance_uid = $1 FOR UPDATE",

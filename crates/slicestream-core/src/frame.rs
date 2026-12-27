@@ -114,10 +114,8 @@ pub enum FrameLocation {
 }
 
 /// Read one frame from `path` with positioned reads. A short read is `Error::Io`.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub fn read_frame_at(path: &Path, loc: &FrameLocation) -> Result<Bytes> {
-    use std::os::unix::fs::FileExt;
-
     let io = |source| Error::Io {
         path: path.to_path_buf(),
         source,
@@ -126,7 +124,7 @@ pub fn read_frame_at(path: &Path, loc: &FrameLocation) -> Result<Bytes> {
     let read = |offset: u64, len: u64| -> Result<Vec<u8>> {
         let len = usize::try_from(len).map_err(|_| Error::Unsupported("frame too large".into()))?;
         let mut buf = vec![0u8; len];
-        file.read_exact_at(&mut buf, offset).map_err(io)?;
+        read_exact_at_file(&file, &mut buf, offset).map_err(io)?;
         Ok(buf)
     };
     match loc {
@@ -151,6 +149,38 @@ pub fn read_frame_at(path: &Path, loc: &FrameLocation) -> Result<Bytes> {
             Ok(Bytes::from(out))
         }
     }
+}
+
+#[cfg(unix)]
+fn read_exact_at_file(file: &std::fs::File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.read_exact_at(buf, offset)
+}
+
+#[cfg(windows)]
+fn read_exact_at_file(
+    file: &std::fs::File,
+    mut buf: &mut [u8],
+    mut offset: u64,
+) -> std::io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !buf.is_empty() {
+        match file.seek_read(buf, offset) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "failed to fill whole buffer",
+                ));
+            }
+            Ok(n) => {
+                buf = &mut buf[n..];
+                offset += n as u64;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 /// Copy bits `[bit_start, bit_start + bit_len)` of `src` into a new buffer.

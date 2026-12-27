@@ -22,6 +22,7 @@ use slicestream_server::archive_ingest::{
     EntryOutcome, EntryResult, Progress, UploadSource, process_dir, process_upload,
 };
 use slicestream_server::config::Config;
+use slicestream_server::plugin_cli::{PluginCommand, run_plugin_command};
 use slicestream_server::start;
 use slicestream_store::{IngestError, Ingestor};
 use tokio_util::sync::CancellationToken;
@@ -50,6 +51,11 @@ enum Command {
         #[arg(long)]
         recursive: bool,
     },
+    /// Manage installed plugins (`list`, `inspect`, `install`, `enable`, `disable`, `remove`, `new`).
+    Plugin {
+        #[command(subcommand)]
+        command: PluginCommand,
+    },
 }
 
 #[tokio::main]
@@ -63,6 +69,10 @@ async fn main() -> anyhow::Result<ExitCode> {
     match cli.command.unwrap_or(Command::Serve) {
         Command::Serve => serve(config).await,
         Command::Import { path, recursive } => import(config, path, recursive).await,
+        Command::Plugin { command } => {
+            run_plugin_command(&config, command).await?;
+            Ok(ExitCode::SUCCESS)
+        }
     }
 }
 

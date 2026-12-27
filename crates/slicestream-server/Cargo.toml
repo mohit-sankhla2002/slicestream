@@ -11,10 +11,12 @@ keywords.workspace = true
 categories.workspace = true
 
 [features]
-default = ["rar"]
+default = ["rar", "wasm-plugins"]
 # RAR reading through the bundled UnRAR library (freeware licence, not
 # OSI-approved). Turn off for a purely OSI build.
 rar = ["slicestream-archive/rar"]
+# Sandboxed WASI Preview 2 (Component Model) plugin runtime (`kind = "wasm"`).
+wasm-plugins = ["dep:slicestream-plugin-wasm"]
 
 [dependencies]
 slicestream-archive = { path = "../slicestream-archive", version = "0.1.0", default-features = false }
@@ -51,6 +53,10 @@ reqwest = { version = "0.12.28", default-features = false, features = ["rustls-t
 sysinfo = { version = "0.38", default-features = false, features = ["system"] }
 fs4 = "1.1.0"
 slicestream-dimse = { version = "0.1.0", path = "../slicestream-dimse" }
+slicestream-plugin-wasm = { version = "0.1.0", path = "../slicestream-plugin-wasm", optional = true }
+zip = { version = "9.5.1", default-features = false, features = ["deflate-flate2"] }
+tar = "0.4.46"
+flate2 = "1.1.11"
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 # `TCP_NOTSENT_LOWAT` on accepted sockets (safe API only).

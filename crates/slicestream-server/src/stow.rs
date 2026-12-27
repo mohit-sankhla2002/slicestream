@@ -23,6 +23,9 @@ use subtle::ConstantTimeEq;
 use crate::AppState;
 use crate::config::HttpConfig;
 use crate::dicomweb::request_base_url;
+use crate::plugins::{
+    BeforeStoreDecision, BeforeStoreMeta, HOOK_INSTANCE_BEFORE_STORE, PluginRegistry,
+};
 
 const APPLICATION_DICOM: &str = "application/dicom";
 const DICOM_JSON: &str = "application/dicom+json";
@@ -163,10 +166,11 @@ pub async fn stow_inner(
                     .await
                     .expect("semaphore not closed");
                 let ingestor = Arc::clone(&state.ingestor);
+                let plugins = state.prod.plugins.clone();
                 let study_owned = study.clone();
                 pending.push(PendingPart::Inflight(tokio::spawn(async move {
                     let _permit = permit;
-                    finish_and_ingest(ingestor, temp, study_owned, remote).await
+                    finish_and_ingest(ingestor, plugins, temp, study_owned, remote).await
                 })));
             }
             Ok(Err(failed)) => pending.push(PendingPart::Immediate(failed)),
@@ -252,9 +256,85 @@ async fn spool_part(
     }
 }
 
-/// Flush/fsync `temp` and ingest it into storage.
+/// Inspect a spooled DICOM file's header (skipping pixel data) and run
+/// `instance.before_store` plugins when any are registered.
+async fn check_before_store(
+    plugins: &PluginRegistry,
+    spooled: &slicestream_store::SpooledBlob,
+    source: &str,
+) -> Result<BeforeStoreDecision, (u16, String)> {
+    if !plugins.has_hook(HOOK_INSTANCE_BEFORE_STORE) {
+        return Ok(BeforeStoreDecision::Accept);
+    }
+    let path = spooled.path().to_path_buf();
+    let source_owned = source.to_owned();
+    let meta = tokio::task::spawn_blocking(move || read_before_store_meta(&path, source_owned))
+        .await
+        .unwrap_or_else(|_| BeforeStoreMeta {
+            sop_instance_uid: None,
+            series_instance_uid: None,
+            study_instance_uid: None,
+            sop_class_uid: None,
+            transfer_syntax_uid: None,
+            modality: None,
+            patient_id: None,
+            study_description: None,
+            source: Some(source.to_owned()),
+            calling_ae: None,
+        });
+    match plugins.evaluate_before_store(&meta).await {
+        Ok(decision) => Ok(decision),
+        Err(err) => Err((502, err)),
+    }
+}
+
+fn read_before_store_meta(path: &std::path::Path, source: String) -> BeforeStoreMeta {
+    let get_str = |obj: &dicom_object::FileDicomObject<dicom_object::InMemDicomObject>,
+                   group: u16,
+                   elem: u16|
+     -> Option<String> {
+        obj.element_opt(dicom_core::Tag(group, elem))
+            .ok()
+            .flatten()
+            .and_then(|e| e.to_str().ok())
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    };
+    match dicom_object::OpenFileOptions::new()
+        .read_until(dicom_core::Tag(0x7fe0, 0x0010))
+        .open_file(path)
+    {
+        Ok(obj) => BeforeStoreMeta {
+            sop_instance_uid: get_str(&obj, 0x0008, 0x0018),
+            series_instance_uid: get_str(&obj, 0x0020, 0x000E),
+            study_instance_uid: get_str(&obj, 0x0020, 0x000D),
+            sop_class_uid: get_str(&obj, 0x0008, 0x0016),
+            transfer_syntax_uid: Some(obj.meta().transfer_syntax.trim().to_owned()),
+            modality: get_str(&obj, 0x0008, 0x0060),
+            patient_id: get_str(&obj, 0x0010, 0x0020),
+            study_description: get_str(&obj, 0x0008, 0x1030),
+            source: Some(source),
+            calling_ae: None,
+        },
+        Err(_) => BeforeStoreMeta {
+            sop_instance_uid: None,
+            series_instance_uid: None,
+            study_instance_uid: None,
+            sop_class_uid: None,
+            transfer_syntax_uid: None,
+            modality: None,
+            patient_id: None,
+            study_description: None,
+            source: Some(source),
+            calling_ae: None,
+        },
+    }
+}
+
+/// Flush/fsync `temp`, evaluate pre-store plugin hooks, and ingest into storage.
 async fn finish_and_ingest(
     ingestor: Arc<slicestream_store::Ingestor>,
+    plugins: PluginRegistry,
     temp: TempBlob,
     study: Option<String>,
     remote: Option<SocketAddr>,
@@ -267,6 +347,17 @@ async fn finish_and_ingest(
             return PartResult::from_error(&e);
         }
     };
+    match check_before_store(&plugins, &spooled, "stow").await {
+        Ok(BeforeStoreDecision::Accept) => {}
+        Ok(BeforeStoreDecision::Reject { reason, .. }) => {
+            tracing::info!(reason = %reason, "STOW-RS part rejected by before_store plugin");
+            return PartResult::failed(REASON_CANNOT_UNDERSTAND);
+        }
+        Err((_, err)) => {
+            tracing::warn!(error = %err, "STOW-RS part rejected by fail-closed before_store plugin");
+            return PartResult::failed(REASON_OUT_OF_RESOURCES);
+        }
+    }
     let expect = Expectations {
         study_instance_uid: study,
         ..Expectations::default()
@@ -480,6 +571,25 @@ pub async fn post_instance(
         Ok(s) => s,
         Err(e) => return ingest_error_response(&IngestError::from(e)),
     };
+    match check_before_store(&state.prod.plugins, &spooled, "api").await {
+        Ok(BeforeStoreDecision::Accept) => {}
+        Ok(BeforeStoreDecision::Reject { status, reason }) => {
+            let code = StatusCode::from_u16(status).unwrap_or(StatusCode::UNPROCESSABLE_ENTITY);
+            return (
+                code,
+                Json(json!({ "error": reason, "status": code.as_u16() })),
+            )
+                .into_response();
+        }
+        Err((status, reason)) => {
+            let code = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+            return (
+                code,
+                Json(json!({ "error": reason, "status": code.as_u16() })),
+            )
+                .into_response();
+        }
+    }
     let source = IngestSource::Http {
         remote: remote_addr(&ext),
     };

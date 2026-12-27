@@ -349,6 +349,7 @@ async fn too_large_maps_to_a700() {
     assert!(files_under(&root.join("tmp")).is_empty());
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn storage_failure_maps_to_a700() {
     use std::os::unix::fs::PermissionsExt;

@@ -42,7 +42,10 @@ pub struct Config {
     /// `[compression]`: verified frame compression policy and telemetry.
     #[serde(default)]
     pub compression: crate::compression::CompressionConfig,
-    /// `[[plugins]]`: extensible out-of-process HTTP/sidecar plugins.
+    /// `[plugin_manager]`: drop-in plugin directory discovery and CLI management.
+    #[serde(default)]
+    pub plugin_manager: crate::plugin_manifest::PluginManagerConfig,
+    /// `[[plugins]]`: extensible plugins (`http`, `exec`, `wasm`).
     #[serde(default)]
     pub plugins: Vec<crate::plugins::PluginConfig>,
     /// `[routing]`: event-driven auto-routing rules (DIMSE peer and DICOMweb STOW-RS).
@@ -184,6 +187,30 @@ pub struct HttpConfig {
     /// `https://pacs.example.org` behind a reverse proxy). Unset:
     /// `http://<Host header>`.
     pub public_url: Option<String>,
+}
+
+impl HttpConfig {
+    /// Resolve `web_dir` so unpacked release archives (Linux, macOS, Windows)
+    /// find their bundled `web/` folder automatically when the default `"web"`
+    /// path is not present in the current working directory.
+    pub fn resolved_web_dir(&self) -> PathBuf {
+        if self.web_dir.exists() || self.web_dir != Path::new("web") {
+            return self.web_dir.clone();
+        }
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(exe_dir) = exe.parent()
+        {
+            for candidate in [
+                exe_dir.join("web"),
+                exe_dir.join("../share/slicestream/web"),
+            ] {
+                if candidate.is_dir() {
+                    return candidate;
+                }
+            }
+        }
+        self.web_dir.clone()
+    }
 }
 
 impl Default for HttpConfig {

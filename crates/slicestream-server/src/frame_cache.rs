@@ -85,6 +85,7 @@ pub enum FrameVariant {
         /// Optional explicit VOI window `(center.to_bits(), width.to_bits())`.
         window: Option<(u64, u64)>,
         /// Optional viewport `(vw, vh, preserve_aspect, crop_bits)`.
+        #[allow(clippy::type_complexity)]
         viewport: Option<(u32, u32, bool, Option<(u64, u64, u64, u64)>)>,
     },
 }

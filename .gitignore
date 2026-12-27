@@ -6,5 +6,8 @@
 /.superpowers
 /storage
 vendor/openjph-core/target
+plugins/examples/*/target
+/dist
 __pycache__/
 *.pyc
+.DS_Store

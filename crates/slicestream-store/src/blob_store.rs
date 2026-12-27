@@ -1064,7 +1064,34 @@ fn pread_exact_sync(path: &Path, offset: u64, len: u64) -> io::Result<Bytes> {
     Ok(Bytes::from(buf))
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn pread_exact_sync(path: &Path, mut offset: u64, len: u64) -> io::Result<Bytes> {
+    use std::os::windows::fs::FileExt;
+    let len_usize = usize::try_from(len)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "range length overflows usize"))?;
+    let file = fs::File::open(path)?;
+    let mut buf = vec![0u8; len_usize];
+    let mut rem = buf.as_mut_slice();
+    while !rem.is_empty() {
+        match file.seek_read(rem, offset) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "failed to fill whole buffer",
+                ));
+            }
+            Ok(n) => {
+                rem = &mut rem[n..];
+                offset += n as u64;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(Bytes::from(buf))
+}
+
+#[cfg(not(any(unix, windows)))]
 fn pread_exact_sync(path: &Path, offset: u64, len: u64) -> io::Result<Bytes> {
     use std::io::{Read, Seek, SeekFrom};
     let len_usize = usize::try_from(len)
