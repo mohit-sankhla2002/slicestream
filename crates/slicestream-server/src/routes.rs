@@ -6,11 +6,12 @@ use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use futures_util::{Stream, stream};
 use serde::Deserialize;
+use slicestream_store::{DeleteResult, Scope};
 use tokio::sync::broadcast::error::RecvError;
 
 use crate::AppState;
@@ -157,6 +158,109 @@ pub async fn get_study(State(state): State<Arc<AppState>>, Path(uid): Path<Strin
         Ok(None) => StatusCode::NOT_FOUND.into_response(),
         Err(e) => internal_error(&anyhow::Error::new(e)),
     }
+}
+
+async fn finish_delete_response(
+    state: &AppState,
+    res: Result<DeleteResult, slicestream_store::IngestError>,
+) -> Response {
+    match res {
+        Ok(r) if r.is_empty() => StatusCode::NOT_FOUND.into_response(),
+        Ok(r) => {
+            for series_uid in &r.series_uids {
+                state.catalog.invalidate_series(series_uid).await;
+            }
+            for sop_uid in &r.sop_uids {
+                state.prod.frame_cache.invalidate_instance(sop_uid);
+            }
+            no_store(Json(r).into_response())
+        }
+        Err(e) => internal_error(&anyhow::Error::new(e)),
+    }
+}
+
+/// `DELETE /api/studies/{uid}`: delete a study and enqueue its blobs for GC.
+pub async fn delete_study(
+    State(state): State<Arc<AppState>>,
+    Path(uid): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if !crate::stow::authorized(&state.http, &headers) {
+        return crate::stow::unauthorized();
+    }
+    let res = state.ingestor.delete_study(&uid).await;
+    finish_delete_response(&state, res).await
+}
+
+/// `DELETE /api/series/{uid}`: delete a series and enqueue its blobs for GC.
+pub async fn delete_series(
+    State(state): State<Arc<AppState>>,
+    Path(uid): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if !crate::stow::authorized(&state.http, &headers) {
+        return crate::stow::unauthorized();
+    }
+    let res = state.ingestor.delete_series(&uid).await;
+    finish_delete_response(&state, res).await
+}
+
+/// `DELETE /api/instances/{sop}`: delete an instance and enqueue its blobs for GC.
+pub async fn delete_instance(
+    State(state): State<Arc<AppState>>,
+    Path(sop): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if !crate::stow::authorized(&state.http, &headers) {
+        return crate::stow::unauthorized();
+    }
+    let res = state.ingestor.delete_instance(&sop).await;
+    finish_delete_response(&state, res).await
+}
+
+/// `DELETE /dicom-web/studies/{study}`: delete a study via DICOMweb.
+pub async fn delete_dicomweb_study(
+    State(state): State<Arc<AppState>>,
+    Path(study): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if !crate::stow::authorized(&state.http, &headers) {
+        return crate::stow::unauthorized();
+    }
+    let res = state.ingestor.delete_scope(&Scope::Study(study)).await;
+    finish_delete_response(&state, res).await
+}
+
+/// `DELETE /dicom-web/studies/{study}/series/{series}`: delete a series via DICOMweb.
+pub async fn delete_dicomweb_series(
+    State(state): State<Arc<AppState>>,
+    Path((study, series)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    if !crate::stow::authorized(&state.http, &headers) {
+        return crate::stow::unauthorized();
+    }
+    let res = state
+        .ingestor
+        .delete_scope(&Scope::Series(study, series))
+        .await;
+    finish_delete_response(&state, res).await
+}
+
+/// `DELETE /dicom-web/studies/{study}/series/{series}/instances/{instance}`: delete an instance via DICOMweb.
+pub async fn delete_dicomweb_instance(
+    State(state): State<Arc<AppState>>,
+    Path((study, series, instance)): Path<(String, String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    if !crate::stow::authorized(&state.http, &headers) {
+        return crate::stow::unauthorized();
+    }
+    let res = state
+        .ingestor
+        .delete_scope(&Scope::Instance(study, series, instance))
+        .await;
+    finish_delete_response(&state, res).await
 }
 
 /// `GET /api/events/studies`: Server-Sent Events stream of study stability transitions.
@@ -392,5 +496,155 @@ mod tests {
         let body = res.into_body().collect().await.unwrap().to_bytes();
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(json, serde_json::json!({ "status": "ready" }));
+    }
+
+    #[tokio::test]
+    async fn delete_rest_and_dicomweb_routes_and_stow_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        phantom::write_phantom(&src, 3, 16).unwrap();
+
+        let ingestor = Ingestor::open(StorageConfig {
+            root: dir.path().join("store"),
+            ..StorageConfig::default()
+        })
+        .await
+        .unwrap();
+        let mut stored = Vec::new();
+        for i in 1..=3 {
+            stored.push(
+                ingestor
+                    .import_file(&src.join(format!("IM{i:05}.dcm")))
+                    .await
+                    .unwrap(),
+            );
+        }
+        let study_uid = stored[0].study_instance_uid.clone();
+        let series_uid = stored[0].series_instance_uid.clone();
+
+        let catalog = SeriesCatalog::new(Arc::clone(&ingestor));
+        // Warm catalog cache so we verify synchronous invalidation on DELETE.
+        assert!(catalog.get(&series_uid).await.unwrap().is_some());
+
+        let state = Arc::new(AppState {
+            catalog,
+            ingestor: Arc::clone(&ingestor),
+            scheduler: SchedulerConfig::default(),
+            http: HttpConfig {
+                stow_token: Some("secret-tok".into()),
+                ..HttpConfig::default()
+            },
+            dicomweb: DicomwebConfig::default(),
+            htj2k: Htj2kConfig::default(),
+            metrics: None,
+            gauges: Arc::new(metrics::Gauges::default()),
+            archives: None,
+            prod: Default::default(),
+        });
+        let router = app(Arc::clone(&state));
+
+        // Missing stow_token -> 401.
+        let unauth = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(axum::http::Method::DELETE)
+                    .uri(format!("/api/instances/{}", stored[0].sop_instance_uid))
+                    .header(header::HOST, "localhost")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // DELETE /api/instances/{sop} with token -> 200.
+        let del1 = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(axum::http::Method::DELETE)
+                    .uri(format!("/api/instances/{}", stored[0].sop_instance_uid))
+                    .header(header::HOST, "localhost")
+                    .header(header::AUTHORIZATION, "Bearer secret-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del1.status(), StatusCode::OK);
+        let body = del1.into_body().collect().await.unwrap().to_bytes();
+        let parsed: slicestream_store::DeleteResult = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed.deleted_instances, 1);
+        assert_eq!(parsed.deleted_series, 0);
+
+        // DELETE /dicom-web/studies/{study}/series/{series}/instances/{instance} -> 200.
+        let del2 = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(axum::http::Method::DELETE)
+                    .uri(format!(
+                        "/dicom-web/studies/{study_uid}/series/{series_uid}/instances/{}",
+                        stored[1].sop_instance_uid
+                    ))
+                    .header(header::HOST, "localhost")
+                    .header(header::AUTHORIZATION, "Bearer secret-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del2.status(), StatusCode::OK);
+
+        // DELETE /dicom-web/studies/{study} deletes last instance + prunes series & study.
+        let del3 = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(axum::http::Method::DELETE)
+                    .uri(format!("/dicom-web/studies/{study_uid}"))
+                    .header(header::HOST, "localhost")
+                    .header(header::AUTHORIZATION, "Bearer secret-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del3.status(), StatusCode::OK);
+        let body = del3.into_body().collect().await.unwrap().to_bytes();
+        let parsed: slicestream_store::DeleteResult = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed.deleted_instances, 1);
+        assert_eq!(parsed.deleted_series, 1);
+        assert_eq!(parsed.deleted_studies, 1);
+
+        // Catalog cache must be invalidated immediately -> GET /api/series/{uid} returns 404.
+        let after = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/series/{series_uid}"))
+                    .header(header::HOST, "localhost")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(after.status(), StatusCode::NOT_FOUND);
+
+        // Deleting an already-deleted study returns 404.
+        let missing = router
+            .oneshot(
+                Request::builder()
+                    .method(axum::http::Method::DELETE)
+                    .uri(format!("/api/studies/{study_uid}"))
+                    .header(header::HOST, "localhost")
+                    .header(header::AUTHORIZATION, "Bearer secret-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
     }
 }

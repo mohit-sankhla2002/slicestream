@@ -87,11 +87,17 @@ impl BlobKind {
         }
     }
 
+    /// Parse a [`BlobKind`] from its extension string (`"dcm"`, `"nii"`,
+    /// `"nii.gz"`, or `"j2cs"`).
+    pub fn from_ext(ext: &str) -> Option<BlobKind> {
+        BlobKind::ALL.into_iter().find(|k| k.ext() == ext)
+    }
+
     /// Parse a committed blob's file name: exactly `<64 lowercase hex>.<ext>`,
     /// i.e. a name [`FsBlobStore::path_of`] could have produced.
     pub(crate) fn parse_file_name(name: &str) -> Option<(BlobHash, BlobKind)> {
         let (stem, ext) = name.split_once('.')?;
-        let kind = BlobKind::ALL.into_iter().find(|k| k.ext() == ext)?;
+        let kind = BlobKind::from_ext(ext)?;
         let hash = BlobHash::from_hex(stem)?;
         (hash.to_hex() == stem).then_some((hash, kind))
     }

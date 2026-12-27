@@ -26,10 +26,10 @@ use tokio::sync::{Mutex, broadcast};
 use tracing::{error, warn};
 
 use crate::{
-    BlobHash, BlobKind, BlobStore, DuplicatePolicy, HeaderError, Index, InstanceHeader,
-    InstanceRecord, InstanceScan, NiftiMeta, ScanLimits, SpoolError, SpooledBlob, StorageBackend,
-    StorageConfig, StudyStableEvent, TempBlob, TieredCache, UpsertOutcome, scan_instance,
-    scan_instance_with,
+    BlobHash, BlobKind, BlobStore, DeletedEvent, DuplicatePolicy, HeaderError, Index,
+    InstanceHeader, InstanceRecord, InstanceScan, NiftiMeta, ScanLimits, SpoolError, SpooledBlob,
+    StorageBackend, StorageConfig, StudyStableEvent, TempBlob, TieredCache, UpsertOutcome,
+    scan_instance, scan_instance_with,
 };
 
 /// Capacity of the [`StoredEvent`] broadcast channel.
@@ -47,7 +47,7 @@ const SCAN_FAILED: &str = "the scan failed";
 const SCAN_NOT_RECORDED: &str = "the scan could not be recorded";
 /// PostgreSQL `LISTEN/NOTIFY` channel used for cross-replica cache and SSE
 /// invalidation events.
-const PG_EVENTS_CHANNEL: &str = "slicestream_events";
+pub(crate) const PG_EVENTS_CHANNEL: &str = "slicestream_events";
 
 /// Whether `e`, from writing one row's scan, is caused by that row's data
 /// (too big, refused by a constraint, an unencodable value), so that writing
@@ -379,10 +379,11 @@ pub(crate) struct Shared {
     pub(crate) index: Index,
     on_duplicate: DuplicatePolicy,
     events: broadcast::Sender<StoredEvent>,
+    pub(crate) deleted_events: broadcast::Sender<DeletedEvent>,
     stable_events: broadcast::Sender<StudyStableEvent>,
     local_stable_events: broadcast::Sender<StudyStableEvent>,
     remote_changes: broadcast::Sender<String>,
-    replica_id: String,
+    pub(crate) replica_id: String,
     stats: crate::stats::Stats,
     /// Monotonic counter bumped whenever an existing instance's blob or scan
     /// data changes (overwrite, background scan, or remote PG invalidation).
@@ -809,6 +810,7 @@ impl Ingestor {
     ) -> Result<Arc<Ingestor>, IngestError> {
         let index = Index::open_from_config(&cfg).await?;
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
+        let (deleted_events, _) = broadcast::channel(EVENT_CAPACITY);
         let (stable_events, _) = broadcast::channel(EVENT_CAPACITY);
         let (local_stable_events, _) = broadcast::channel(EVENT_CAPACITY);
         let (remote_changes, _) = broadcast::channel(EVENT_CAPACITY);
@@ -819,6 +821,7 @@ impl Ingestor {
             index,
             on_duplicate: cfg.on_duplicate,
             events,
+            deleted_events,
             stable_events,
             local_stable_events,
             remote_changes,
@@ -849,6 +852,11 @@ impl Ingestor {
 
     pub fn subscribe(&self) -> broadcast::Receiver<StoredEvent> {
         self.shared.events.subscribe()
+    }
+
+    /// Subscribe to locally executed study, series, and instance deletions.
+    pub fn subscribe_deleted(&self) -> broadcast::Receiver<DeletedEvent> {
+        self.shared.deleted_events.subscribe()
     }
 
     pub fn subscribe_stable(&self) -> broadcast::Receiver<StudyStableEvent> {

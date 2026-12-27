@@ -13,7 +13,7 @@ use axum::extract::DefaultBodyLimit;
 use axum::handler::HandlerWithoutStateExt;
 use axum::http::{HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
-use axum::routing::{any, get, post};
+use axum::routing::{any, delete, get, post};
 use axum::serve::ListenerExt;
 use slicestream_core::SchedulerConfig;
 use slicestream_dimse::StoreScp;
@@ -46,7 +46,7 @@ pub mod stream;
 pub mod webhooks;
 
 pub use catalog::SeriesCatalog;
-use config::{Config, DicomwebConfig, Htj2kConfig, Htj2kMode, HttpConfig};
+use config::{Config, DicomwebConfig, Htj2kConfig, Htj2kMode, HttpConfig, RetentionConfig};
 
 #[cfg(test)]
 #[allow(dead_code)]
@@ -80,11 +80,16 @@ pub fn app(state: Arc<AppState>) -> Router {
         .route("/dicom-web/studies/{study}", post(stow::stow_study))
         .route("/api/instances", post(stow::post_instance));
     if !state.dicomweb.enabled {
-        // The DICOMweb GET routes are not mounted. Where STOW-RS shares
-        // their path, GET answers 404 like any absent route (not 405).
+        // The DICOMweb GET routes are not mounted. Where STOW-RS or DELETE
+        // shares their path, GET answers 404 like any absent route (not 405).
         ingest = ingest
             .route("/dicom-web/studies", get(not_found))
-            .route("/dicom-web/studies/{study}", get(not_found));
+            .route("/dicom-web/studies/{study}", get(not_found))
+            .route("/dicom-web/studies/{study}/series/{series}", get(not_found))
+            .route(
+                "/dicom-web/studies/{study}/series/{series}/instances/{instance}",
+                get(not_found),
+            );
     }
     let ingest = ingest.layer(DefaultBodyLimit::disable());
 
@@ -96,6 +101,26 @@ pub fn app(state: Arc<AppState>) -> Router {
             post(anonymize::anonymize_study),
         )
         .route("/api/studies/{study}/modify", post(anonymize::modify_study));
+
+    // Mutating deletion endpoints: never get CORS, merged before `read` so
+    // shared paths keep read CORS + OPTIONS preflight while DELETE stays
+    // strictly same-origin / server-to-server.
+    let deletes = Router::new()
+        .route("/api/studies/{uid}", delete(routes::delete_study))
+        .route("/api/series/{uid}", delete(routes::delete_series))
+        .route("/api/instances/{sop}", delete(routes::delete_instance))
+        .route(
+            "/dicom-web/studies/{study}",
+            delete(routes::delete_dicomweb_study),
+        )
+        .route(
+            "/dicom-web/studies/{study}/series/{series}",
+            delete(routes::delete_dicomweb_series),
+        )
+        .route(
+            "/dicom-web/studies/{study}/series/{series}/instances/{instance}",
+            delete(routes::delete_dicomweb_instance),
+        );
 
     // CORS only for the read API and only for configured origins. Ingest
     // routes and static files never get CORS, so cross-origin pages cannot
@@ -168,6 +193,7 @@ pub fn app(state: Arc<AppState>) -> Router {
         // CORS.
         .merge(ingest)
         .merge(study_transforms)
+        .merge(deletes)
         .merge(read)
         .merge(health)
         .merge(console)
@@ -357,6 +383,11 @@ pub async fn start(config: Config, shutdown: CancellationToken) -> anyhow::Resul
             shutdown.clone(),
         )
     });
+    let retention_gc = tokio::spawn(retention_and_gc_worker(
+        Arc::clone(&ingestor),
+        config.retention,
+        shutdown.clone(),
+    ));
     if config.dicomweb.enabled && !config.auth.enabled && !http_addr.ip().is_loopback() {
         tracing::warn!(
             "DICOMweb read routes are unauthenticated: anyone who can reach {http_addr} can read patient data (see SECURITY.md)"
@@ -480,7 +511,16 @@ pub async fn start(config: Config, shutdown: CancellationToken) -> anyhow::Resul
             let _ = h.await;
         }
         let workers = async {
-            let (backfill, copier, stability, webhooks, plugin_worker, compressor, pg_listener) = tokio::join!(
+            let (
+                backfill,
+                copier,
+                stability,
+                webhooks,
+                plugin_worker,
+                compressor,
+                pg_listener,
+                retention_gc,
+            ) = tokio::join!(
                 backfill,
                 async {
                     match copier {
@@ -518,6 +558,7 @@ pub async fn start(config: Config, shutdown: CancellationToken) -> anyhow::Resul
                         None => Ok(None),
                     }
                 },
+                retention_gc,
             );
             drop((
                 backfill,
@@ -527,6 +568,7 @@ pub async fn start(config: Config, shutdown: CancellationToken) -> anyhow::Resul
                 plugin_worker,
                 compressor,
                 pg_listener,
+                retention_gc,
             ));
         };
         if tokio::time::timeout(HTTP_SHUTDOWN_GRACE, workers)
@@ -706,6 +748,94 @@ async fn study_stability_worker(
     }
 }
 
+/// Periodically enforces study retention policies (when `[retention] enabled = true`)
+/// and garbage-collects expired blob tombstones from `deleted_blobs` (always, so
+/// manual DELETE requests also reclaim storage safely after `gc_grace_secs`).
+async fn retention_and_gc_worker(
+    ingestor: Arc<Ingestor>,
+    config: RetentionConfig,
+    shutdown: CancellationToken,
+) {
+    let check_interval = Duration::from_secs(config.check_interval_secs.max(1));
+    let grace = Duration::from_secs(config.gc_grace_secs);
+    while !shutdown.is_cancelled() {
+        tokio::select! {
+            _ = shutdown.cancelled() => break,
+            _ = tokio::time::sleep(check_interval) => {}
+        }
+        if shutdown.is_cancelled() {
+            break;
+        }
+        run_retention_and_gc_once(&ingestor, &config, grace, &shutdown).await;
+    }
+}
+
+async fn run_retention_and_gc_once(
+    ingestor: &Ingestor,
+    config: &RetentionConfig,
+    grace: Duration,
+    shutdown: &CancellationToken,
+) {
+    if config.enabled && (config.max_study_age_days.is_some() || config.max_storage_bytes.is_some())
+    {
+        let max_age = config
+            .max_study_age_days
+            .map(|days| Duration::from_secs(days.saturating_mul(86_400)));
+        match ingestor
+            .find_studies_for_retention(max_age, config.max_storage_bytes, 64)
+            .await
+        {
+            Ok(candidates) => {
+                for cand in candidates {
+                    if shutdown.is_cancelled() {
+                        break;
+                    }
+                    match ingestor.delete_study(&cand.study_instance_uid).await {
+                        Ok(res) if !res.is_empty() => {
+                            tracing::info!(
+                                study = %cand.study_instance_uid,
+                                updated_at = %cand.updated_at,
+                                size_bytes = cand.size_bytes,
+                                deleted_instances = res.deleted_instances,
+                                "retention policy evicted study"
+                            );
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            tracing::warn!(
+                                study = %cand.study_instance_uid,
+                                error = %e,
+                                "retention policy failed to delete study"
+                            );
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "retention candidate query failed");
+            }
+        }
+    }
+
+    // Drain reclaimable tombstones in batches until empty or cancelled.
+    loop {
+        if shutdown.is_cancelled() {
+            break;
+        }
+        match ingestor.gc_deleted_blobs(grace, 256).await {
+            Ok(report) => {
+                if report.examined < 256 {
+                    break;
+                }
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "deleted blob GC sweep failed");
+                break;
+            }
+        }
+    }
+}
+
 /// PostgreSQL `LISTEN/NOTIFY` channel shared across replicas.
 const PG_EVENTS_CHANNEL: &str = "slicestream_events";
 
@@ -719,6 +849,36 @@ enum PgClusterEvent {
         study_uid: String,
         series_uid: String,
         sop_uid: String,
+    },
+    InstanceDeleted {
+        #[serde(default)]
+        origin: Option<String>,
+        #[serde(default)]
+        series_uid: Option<String>,
+        #[serde(default)]
+        sop_uid: Option<String>,
+        #[serde(default)]
+        series_uids: Vec<String>,
+        #[serde(default)]
+        sop_uids: Vec<String>,
+    },
+    SeriesDeleted {
+        #[serde(default)]
+        origin: Option<String>,
+        #[serde(default)]
+        series_uid: Option<String>,
+        #[serde(default)]
+        series_uids: Vec<String>,
+        #[serde(default)]
+        sop_uids: Vec<String>,
+    },
+    StudyDeleted {
+        #[serde(default)]
+        origin: Option<String>,
+        #[serde(default)]
+        series_uids: Vec<String>,
+        #[serde(default)]
+        sop_uids: Vec<String>,
     },
     StudyStable {
         #[serde(default)]
@@ -788,6 +948,54 @@ async fn handle_pg_event(
             ingestor.bump_content_version();
             ingestor.broadcast_remote_change(series_uid);
         }
+        PgClusterEvent::InstanceDeleted {
+            origin,
+            series_uid,
+            sop_uid,
+            mut series_uids,
+            mut sop_uids,
+        } => {
+            if origin.as_deref() == Some(ingestor.replica_id()) {
+                return;
+            }
+            if let Some(se) = series_uid
+                && !series_uids.contains(&se)
+            {
+                series_uids.push(se);
+            }
+            if let Some(sop) = sop_uid
+                && !sop_uids.contains(&sop)
+            {
+                sop_uids.push(sop);
+            }
+            invalidate_remote_deleted(ingestor, catalog, frame_cache, series_uids, sop_uids).await;
+        }
+        PgClusterEvent::SeriesDeleted {
+            origin,
+            series_uid,
+            mut series_uids,
+            sop_uids,
+        } => {
+            if origin.as_deref() == Some(ingestor.replica_id()) {
+                return;
+            }
+            if let Some(se) = series_uid
+                && !series_uids.contains(&se)
+            {
+                series_uids.push(se);
+            }
+            invalidate_remote_deleted(ingestor, catalog, frame_cache, series_uids, sop_uids).await;
+        }
+        PgClusterEvent::StudyDeleted {
+            origin,
+            series_uids,
+            sop_uids,
+        } => {
+            if origin.as_deref() == Some(ingestor.replica_id()) {
+                return;
+            }
+            invalidate_remote_deleted(ingestor, catalog, frame_cache, series_uids, sop_uids).await;
+        }
         PgClusterEvent::StudyStable {
             origin,
             study_instance_uid,
@@ -813,6 +1021,29 @@ async fn handle_pg_event(
                 stable_at,
             });
         }
+    }
+}
+
+async fn invalidate_remote_deleted(
+    ingestor: &Ingestor,
+    catalog: &SeriesCatalog,
+    frame_cache: &frame_cache::FrameCache,
+    series_uids: Vec<String>,
+    sop_uids: Vec<String>,
+) {
+    if series_uids.is_empty() {
+        catalog.invalidate_all().await;
+    } else {
+        for se in &series_uids {
+            catalog.invalidate_series(se).await;
+        }
+    }
+    for sop in &sop_uids {
+        frame_cache.invalidate_instance(sop);
+    }
+    ingestor.bump_content_version();
+    for se in series_uids {
+        ingestor.broadcast_remote_change(se);
     }
 }
 
@@ -1183,6 +1414,77 @@ mod tests {
         assert!(
             webhook_stable.try_recv().is_err(),
             "local webhook channel must not receive remote study_stable echoes"
+        );
+
+        // Remote study_deleted invalidates frame_cache, bumps content_version,
+        // and broadcasts remote series changes.
+        let key2 = frame_cache::FrameKey::new([2u8; 32], 0, frame_cache::FrameVariant::Stored);
+        assert!(frame_cache.insert(
+            key2.clone(),
+            Some("1.2.3.4.9"),
+            axum::body::Bytes::from_static(b"px2")
+        ));
+        let v_before = ingestor.content_version();
+        let del_payload = serde_json::json!({
+            "kind": "study_deleted",
+            "origin": "other-replica",
+            "study_uid": "1.2.3",
+            "series_uids": ["1.2.3.4"],
+            "sop_uids": ["1.2.3.4.9"],
+        })
+        .to_string();
+        handle_pg_event(&ingestor, &catalog, &frame_cache, &del_payload).await;
+        assert!(frame_cache.get(&key2).is_none());
+        assert!(ingestor.content_version() > v_before);
+        assert_eq!(remote_changes.try_recv().unwrap(), "1.2.3.4");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn retention_worker_evicts_expired_study_and_reclaims_blobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        phantom::write_phantom(&src, 1, 16).unwrap();
+        let ingestor = Ingestor::open(slicestream_store::StorageConfig {
+            root: dir.path().join("store"),
+            ..slicestream_store::StorageConfig::default()
+        })
+        .await
+        .unwrap();
+        let stored = ingestor
+            .import_file(&src.join("IM00001.dcm"))
+            .await
+            .unwrap();
+
+        // Backdate study to 2020 so max_study_age_days = 1 evicts it.
+        let pool = index_pool(&dir.path().join("store")).await;
+        sqlx::query("UPDATE studies SET updated_at = '2020-01-01T00:00:00.000Z'")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let cfg = RetentionConfig {
+            enabled: true,
+            max_study_age_days: Some(1),
+            max_storage_bytes: None,
+            check_interval_secs: 1,
+            gc_grace_secs: 0,
+        };
+        let shutdown = CancellationToken::new();
+        run_retention_and_gc_once(&ingestor, &cfg, Duration::ZERO, &shutdown).await;
+
+        assert!(
+            ingestor
+                .index()
+                .study_status(&stored.study_instance_uid)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            !ingestor
+                .blobs()
+                .path_of(&stored.blob, slicestream_store::BlobKind::Dicom)
+                .exists()
         );
     }
 }
