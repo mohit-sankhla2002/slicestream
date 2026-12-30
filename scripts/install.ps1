@@ -68,6 +68,8 @@ try {
 
     Write-Host ""
     Write-Host "SliceStream $Version installed to $InstallDir"
+    Write-Host "Bundled plugins: $(Join-Path $InstallDir 'plugins')"
+    Write-Host "Polyglot SDKs (Python, JS/TS, Java): $(Join-Path $InstallDir 'sdk')"
     Write-Host "Run: slicestream-server.exe serve"
 }
 finally {

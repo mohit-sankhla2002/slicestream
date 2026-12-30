@@ -32,6 +32,9 @@ command = ["./slicestream-plugin-orthanc-compat"]
 [targets."x86_64-pc-windows-msvc"]
 command = ["./slicestream-plugin-orthanc-compat.exe"]
 
+[targets."aarch64-pc-windows-msvc"]
+command = ["./slicestream-plugin-orthanc-compat.exe"]
+
 [config]
 max_changes = 10000
 # api_token = ""              # set a SliceStream static token if [auth] is enabled

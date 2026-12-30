@@ -68,6 +68,24 @@ if [[ -n "$WASM_PLUGIN_DIR" && -f "${WASM_PLUGIN_DIR}/plugin.wasm" ]]; then
   cp "${WASM_PLUGIN_DIR}/plugin.toml" "${PKG_DIR}/plugins/modality-router/plugin.toml"
 fi
 
+# Bundle zero-dependency Python, JavaScript/TypeScript, and Java SDKs directly in every OS pack.
+if [[ -d sdk ]]; then
+  mkdir -p "${PKG_DIR}/sdk"
+  cp -a sdk/python "${PKG_DIR}/sdk/python"
+  cp -a sdk/typescript "${PKG_DIR}/sdk/typescript"
+  cp -a sdk/java "${PKG_DIR}/sdk/java"
+  rm -rf "${PKG_DIR}/sdk/python/tests" "${PKG_DIR}/sdk/typescript/tests" "${PKG_DIR}/sdk/java/src/test"
+  find "${PKG_DIR}/sdk" -type d -name '__pycache__' -exec rm -rf {} +
+fi
+
+# Bundle ready-to-run polyglot example plugins (Python, Node.js/TS, Java).
+for example in qa-filter-python audit-notifier-ts event-logger-java; do
+  if [[ -d "plugins/examples/${example}" ]]; then
+    mkdir -p "${PKG_DIR}/plugins/examples"
+    cp -a "plugins/examples/${example}" "${PKG_DIR}/plugins/examples/${example}"
+  fi
+done
+
 OUT_FILE="${OUT_DIR}/${ARCHIVE_NAME}.tar.gz"
 tar -C "$STAGE_DIR" -czf "$OUT_FILE" "$ARCHIVE_NAME"
 echo "Packaged ${OUT_FILE}"

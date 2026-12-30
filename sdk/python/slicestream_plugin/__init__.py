@@ -258,7 +258,11 @@ class SliceStreamPlugin:
             def do_DELETE(self) -> None:
                 self._dispatch("DELETE")
 
-        return ThreadingHTTPServer((bind_host, bind_port), _Handler)
+        class _Server(ThreadingHTTPServer):
+            daemon_threads = True
+            allow_reuse_address = True
+
+        return _Server((bind_host, bind_port), _Handler)
 
     def run(self, host: str | None = None, port: int | None = None) -> None:
         server = self.make_server(host=host, port=port)

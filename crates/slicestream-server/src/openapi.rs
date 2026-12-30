@@ -470,6 +470,31 @@ fn build_rest_paths() -> Value {
                 }
             }
         },
+        "/api/sdks": {
+            "get": {
+                "tags": ["Plugins"],
+                "summary": "List all 11 lifecycle events, WebSocket endpoints, and direct download URLs for the embedded zero-dependency Python, JavaScript/TypeScript, and Java SDKs.",
+                "security": [{}, { "bearerAuth": [] }],
+                "responses": {
+                    "200": json_ok("Embedded SDK catalog and WebSocket endpoint directory.", json!({ "type": "object" }))
+                }
+            }
+        },
+        "/api/sdks/{lang}/{file}": {
+            "get": {
+                "tags": ["Plugins"],
+                "summary": "Download an embedded SliceStream SDK source file (python, javascript, or java) directly from the server.",
+                "security": [{}, { "bearerAuth": [] }],
+                "parameters": [
+                    path_param("lang", "SDK language: python, javascript, or java."),
+                    path_param("file", "SDK filename listed by GET /api/sdks.")
+                ],
+                "responses": {
+                    "200": { "description": "Raw SDK source file." },
+                    "404": { "description": "Unknown SDK language or filename." }
+                }
+            }
+        },
         "/api/instances": {
             "post": {
                 "tags": ["Ingest"],
@@ -1407,6 +1432,8 @@ mod tests {
             "/api/events/studies",
             "/api/events/ws",
             "/api/events/history",
+            "/api/sdks",
+            "/api/sdks/{lang}/{file}",
             "/api/instances",
             "/api/instances/{sop}",
             "/api/archives",

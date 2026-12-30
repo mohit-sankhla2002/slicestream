@@ -94,11 +94,17 @@ if [ -d "${SRC_DIR}/plugins" ]; then
   mkdir -p "${INSTALL_SHARE}/plugins"
   cp -R "${SRC_DIR}/plugins/"* "${INSTALL_SHARE}/plugins/"
 fi
+if [ -d "${SRC_DIR}/sdk" ]; then
+  rm -rf "${INSTALL_SHARE}/sdk"
+  cp -R "${SRC_DIR}/sdk" "${INSTALL_SHARE}/sdk"
+fi
 install -m 0755 "${SRC_DIR}/slicestream-server" "${INSTALL_BIN}/slicestream-server"
 
 echo ""
 echo "SliceStream ${VERSION} installed to ${INSTALL_BIN}/slicestream-server"
 echo "Viewer assets installed to ${INSTALL_SHARE}/web"
+echo "Bundled plugins installed to ${INSTALL_SHARE}/plugins"
+echo "Polyglot SDKs (Python, JS/TS, Java) installed to ${INSTALL_SHARE}/sdk"
 case ":${PATH}:" in
   *":${INSTALL_BIN}:"*) ;;
   *) echo "Add to PATH: export PATH=\"${INSTALL_BIN}:\$PATH\"" ;;

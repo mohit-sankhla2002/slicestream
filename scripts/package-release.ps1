@@ -62,6 +62,36 @@ try {
         Copy-Item -LiteralPath (Join-Path $WasmPluginDir "plugin.toml") -Destination (Join-Path $PluginDest "plugin.toml")
     }
 
+    # Bundle zero-dependency Python, JavaScript/TypeScript, and Java SDKs directly in every Windows pack.
+    if (Test-Path -LiteralPath "sdk" -PathType Container) {
+        $SdkDest = Join-Path $PkgDir "sdk"
+        New-Item -ItemType Directory -Path $SdkDest -Force | Out-Null
+        foreach ($lang in @("python", "typescript", "java")) {
+            $LangSrc = Join-Path "sdk" $lang
+            if (Test-Path -LiteralPath $LangSrc -PathType Container) {
+                Copy-Item -Path $LangSrc -Destination (Join-Path $SdkDest $lang) -Recurse
+            }
+        }
+        foreach ($testDir in @("sdk/python/tests", "sdk/typescript/tests", "sdk/java/src/test")) {
+            $TargetTest = Join-Path $PkgDir $testDir
+            if (Test-Path -LiteralPath $TargetTest) {
+                Remove-Item -LiteralPath $TargetTest -Recurse -Force
+            }
+        }
+        Get-ChildItem -Path $SdkDest -Directory -Recurse -Filter "__pycache__" -ErrorAction SilentlyContinue |
+            Remove-Item -Recurse -Force
+    }
+
+    # Bundle ready-to-run polyglot example plugins (Python, Node.js/TS, Java).
+    foreach ($example in @("qa-filter-python", "audit-notifier-ts", "event-logger-java")) {
+        $ExSrc = Join-Path "plugins/examples" $example
+        if (Test-Path -LiteralPath $ExSrc -PathType Container) {
+            $ExDestParent = Join-Path $PkgDir "plugins/examples"
+            New-Item -ItemType Directory -Path $ExDestParent -Force | Out-Null
+            Copy-Item -Path $ExSrc -Destination (Join-Path $ExDestParent $example) -Recurse
+        }
+    }
+
     $OutFile = Join-Path $OutDir "$ArchiveName.zip"
     if (Test-Path -LiteralPath $OutFile) {
         Remove-Item -LiteralPath $OutFile -Force

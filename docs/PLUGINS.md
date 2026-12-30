@@ -54,7 +54,21 @@ SliceStream exposes a single persistent, full-duplex WebSocket at **`ws://<host>
 
 Any `exec` or `http` plugin declaring `"http"` in `hooks` can expose its own WebSocket endpoints under `/http/...` and SliceStream transparently tunnels `Upgrade: websocket` connections at `ws://<host>:8080/api/plugins/{name}/{*path}` (including `X-Slicestream-Signature`, `X-Slicestream-Subject`, and `X-Slicestream-Roles` headers). For example, the bundled `event-bridge` plugin exposes `ws://<host>:8080/api/plugins/event-bridge/ws`.
 
-## Polyglot SDKs (Zero External Runtime Dependencies)
+## Polyglot SDKs (Zero External Runtime Dependencies — Bundled Directly in SliceStream)
+
+Every SliceStream download (**Linux `.tar.gz`**, **macOS `.tar.gz`**, **Windows `.zip`**, and **Docker image**) ships with the Python, JavaScript/TypeScript, and Java SDKs **both on disk (`sdk/`) AND embedded inside the `slicestream-server` binary itself**:
+
+- **Download directly from any running SliceStream server (Windows, Linux, macOS, Docker):**
+  ```bash
+  curl http://localhost:8080/api/sdks
+  curl -O http://localhost:8080/api/sdks/python/slicestream_plugin.py
+  curl -O http://localhost:8080/api/sdks/javascript/index.mjs
+  curl -O http://localhost:8080/api/sdks/java/SliceStreamWebSocketClient.java
+  ```
+- **Or extract offline straight from the binary:**
+  ```bash
+  slicestream-server plugin sdk all --out ./slicestream-sdk
+  ```
 
 ### Python (Python 3.10+, zero `pip` deps) — `sdk/python/slicestream_plugin`
 ```python

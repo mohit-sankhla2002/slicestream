@@ -16,12 +16,13 @@ ARG RUST_VERSION=1.88
 FROM rust:${RUST_VERSION}-bookworm AS builder
 WORKDIR /src
 
-# Only what the workspace build needs, so edits to docs/, web/, clients/
-# and friends do not invalidate this layer.
+# Only what the workspace build needs (including `sdk/` embedded into
+# `slicestream-server` via `include_str!` for direct `/api/sdks` downloads).
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY vendor ./vendor
 COPY wit ./wit
+COPY sdk ./sdk
 
 # `target/` lives in a cache mount, so binaries have to be copied out
 # within the same RUN.
@@ -36,12 +37,18 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
  && install -D -m 0755 target/release/slicestream-plugin-event-bridge /out/usr/share/slicestream/plugins/event-bridge/slicestream-plugin-event-bridge \
  && install -D -m 0755 target/release/slicestream-plugin-orthanc-compat /out/usr/share/slicestream/plugins/orthanc-compat/slicestream-plugin-orthanc-compat
 
-# Demo viewer / test console assets ([http] web_dir) and bundled plugin manifests.
+# Demo viewer / test console assets ([http] web_dir), bundled plugin manifests,
+# and polyglot SDKs (Python, JavaScript/TypeScript, Java).
 COPY web ./web
 COPY plugins/bundled ./plugins/bundled
 RUN mkdir -p /out/usr/share/slicestream /out/var/lib/slicestream \
  && cp -a web /out/usr/share/slicestream/web \
  && rm -rf /out/usr/share/slicestream/web/tests \
+ && cp -a sdk /out/usr/share/slicestream/sdk \
+ && rm -rf /out/usr/share/slicestream/sdk/python/tests \
+           /out/usr/share/slicestream/sdk/typescript/tests \
+           /out/usr/share/slicestream/sdk/java/src/test \
+ && find /out/usr/share/slicestream/sdk -type d -name '__pycache__' -exec rm -rf {} + \
  && cp plugins/bundled/event-bridge/plugin.toml /out/usr/share/slicestream/plugins/event-bridge/plugin.toml \
  && cp plugins/bundled/orthanc-compat/plugin.toml /out/usr/share/slicestream/plugins/orthanc-compat/plugin.toml
 
@@ -55,6 +62,7 @@ LABEL org.opencontainers.image.title="slicestream" \
 COPY --from=builder /out/usr/local/bin/slicestream-server /usr/local/bin/slicestream-server
 COPY --from=builder /out/usr/share/slicestream/web /usr/share/slicestream/web
 COPY --from=builder /out/usr/share/slicestream/plugins /usr/share/slicestream/plugins
+COPY --from=builder /out/usr/share/slicestream/sdk /usr/share/slicestream/sdk
 # Storage root, owned by the runtime user so a fresh named volume inherits
 # writable ownership.
 COPY --from=builder --chown=65532:65532 /out/var/lib/slicestream /var/lib/slicestream

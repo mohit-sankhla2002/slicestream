@@ -362,3 +362,91 @@ fn scaffold_java_generates_valid_manifest_and_source() {
     assert!(manifest.contains("study.anonymized"));
     assert!(manifest.contains("java"));
 }
+
+#[tokio::test]
+async fn embedded_sdks_are_downloadable_over_http_and_exportable_offline() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = base_config(dir.path().join("store"));
+    let shutdown = CancellationToken::new();
+    let running = slicestream_server::start(cfg, shutdown.clone())
+        .await
+        .unwrap();
+    let addr = running.http_addr;
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1. GET /api/sdks lists all 11 events, WebSockets, and Python/JS/Java downloads
+    let cat_bytes = http
+        .get(format!("http://{addr}/api/sdks"))
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let cat: Value = serde_json::from_slice(&cat_bytes).unwrap();
+    assert_eq!(cat["events"].as_array().unwrap().len(), 11);
+    assert_eq!(cat["websockets"]["gateway"], "/api/events/ws");
+    assert!(cat["sdks"]["python"].is_object());
+    assert!(cat["sdks"]["javascript"].is_object());
+    assert!(cat["sdks"]["java"].is_object());
+
+    // 2. Directly download each embedded language SDK file over HTTP
+    for (url, marker) in [
+        (
+            "/api/sdks/python/slicestream_plugin.py",
+            "class SliceStreamWebSocketClient",
+        ),
+        (
+            "/api/sdks/javascript/index.mjs",
+            "export class SliceStreamWebSocketClient",
+        ),
+        (
+            "/api/sdks/javascript/index.d.ts",
+            "export class SliceStreamWebSocketClient",
+        ),
+        (
+            "/api/sdks/java/SliceStreamPlugin.java",
+            "public class SliceStreamPlugin",
+        ),
+        (
+            "/api/sdks/java/SliceStreamWebSocketClient.java",
+            "public class SliceStreamWebSocketClient",
+        ),
+        (
+            "/api/sdks/java/HmacSigner.java",
+            "public final class HmacSigner",
+        ),
+        (
+            "/api/sdks/java/pom.xml",
+            "<artifactId>slicestream-plugin-sdk</artifactId>",
+        ),
+    ] {
+        let resp = http
+            .get(format!("http://{addr}{url}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200, "failed downloading {url}");
+        let body = resp.text().await.unwrap();
+        assert!(body.contains(marker), "{url} missing {marker}");
+    }
+
+    // 3. Offline CLI export writes all 3 language SDKs cleanly
+    let export_dir = dir.path().join("exported-sdk");
+    let written = slicestream_server::sdks::export_sdks("all", &export_dir).unwrap();
+    assert_eq!(written.len(), 7);
+    assert!(
+        export_dir
+            .join("python/slicestream_plugin/__init__.py")
+            .is_file()
+    );
+    assert!(export_dir.join("typescript/index.mjs").is_file());
+    assert!(
+        export_dir
+            .join("java/src/main/java/io/slicestream/plugin/SliceStreamWebSocketClient.java")
+            .is_file()
+    );
+
+    shutdown.cancel();
+    let _ = running.task.await;
+}

@@ -374,14 +374,16 @@ async fn plugin_cli_scaffold_install_toggle_remove_and_checksum() {
 
 #[tokio::test]
 async fn exec_plugin_supervises_python_qa_filter_end_to_end() {
-    let py_ok = std::process::Command::new("python3")
-        .arg("--version")
-        .output()
-        .is_ok_and(|o| o.status.success());
-    if !py_ok {
-        eprintln!("skipping exec python test: python3 not available");
+    let py_cmd = ["python3", "python"].into_iter().find(|bin| {
+        std::process::Command::new(bin)
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    });
+    let Some(py_cmd) = py_cmd else {
+        eprintln!("skipping exec python test: python3/python not available");
         return;
-    }
+    };
 
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let plugin_dir = repo_root.join("plugins/examples/qa-filter-python");
@@ -391,7 +393,7 @@ async fn exec_plugin_supervises_python_qa_filter_end_to_end() {
         name: "qa-filter".into(),
         kind: PluginKind::Exec,
         enabled: true,
-        command: vec!["python3".into(), "plugin.py".into()],
+        command: vec![py_cmd.into(), "plugin.py".into()],
         working_dir: Some(plugin_dir),
         hooks: vec![HOOK_INSTANCE_BEFORE_STORE.into(), HOOK_HTTP.into()],
         timeout_secs: 5,

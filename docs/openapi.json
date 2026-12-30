@@ -1828,6 +1828,74 @@
         ]
       }
     },
+    "/api/sdks": {
+      "get": {
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Embedded SDK catalog and WebSocket endpoint directory."
+          }
+        },
+        "security": [
+          {},
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "List all 11 lifecycle events, WebSocket endpoints, and direct download URLs for the embedded zero-dependency Python, JavaScript/TypeScript, and Java SDKs.",
+        "tags": [
+          "Plugins"
+        ]
+      }
+    },
+    "/api/sdks/{lang}/{file}": {
+      "get": {
+        "parameters": [
+          {
+            "description": "SDK language: python, javascript, or java.",
+            "in": "path",
+            "name": "lang",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "SDK filename listed by GET /api/sdks.",
+            "in": "path",
+            "name": "file",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Raw SDK source file."
+          },
+          "404": {
+            "description": "Unknown SDK language or filename."
+          }
+        },
+        "security": [
+          {},
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Download an embedded SliceStream SDK source file (python, javascript, or java) directly from the server.",
+        "tags": [
+          "Plugins"
+        ]
+      }
+    },
     "/api/series": {
       "get": {
         "responses": {

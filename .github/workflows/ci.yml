@@ -143,24 +143,34 @@ jobs:
       - run: cargo test -p slicestream-server --test plugins_hybrid -- --nocapture
 
   plugin-sdks:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
-      - run: PYTHONPATH=sdk/python python3 -m unittest discover -s sdk/python/tests -v
+      - name: Run Python SDK tests (${{ matrix.os }})
+        shell: bash
+        run: PYTHONPATH=sdk/python python -m unittest discover -s sdk/python/tests -v
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - run: node --test 'sdk/typescript/tests/*.test.mjs'
+      - name: Run JavaScript/TypeScript SDK tests (${{ matrix.os }})
+        shell: bash
+        run: node --test 'sdk/typescript/tests/*.test.mjs'
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '21'
-      - run: |
-          mkdir -p /tmp/ss-java-sdk
-          javac -d /tmp/ss-java-sdk \
+      - name: Run Java SDK tests (${{ matrix.os }})
+        shell: bash
+        run: |
+          mkdir -p target-java-sdk
+          javac -d target-java-sdk \
             sdk/java/src/main/java/io/slicestream/plugin/*.java \
             sdk/java/src/test/java/io/slicestream/plugin/*.java
-          java -cp /tmp/ss-java-sdk io.slicestream.plugin.SliceStreamSdkTest
+          java -cp target-java-sdk io.slicestream.plugin.SliceStreamSdkTest

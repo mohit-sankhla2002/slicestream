@@ -13,6 +13,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.function.BiFunction;
 import java.util.function.Function;
@@ -104,6 +105,7 @@ public class SliceStreamPlugin {
     private volatile BiFunction<String, String, String> wildcardEventHandler;
     private final Map<String, Function<HttpContext, HttpResult>> routes = new ConcurrentHashMap<>();
     private volatile HttpServer server;
+    private volatile ExecutorService executor;
 
     public SliceStreamPlugin() {
         this(
@@ -169,9 +171,15 @@ public class SliceStreamPlugin {
 
     public int start(String host, int port) throws IOException {
         HttpServer srv = HttpServer.create(new InetSocketAddress(host, port), 0);
-        srv.setExecutor(Executors.newCachedThreadPool());
+        ExecutorService exec = Executors.newCachedThreadPool(r -> {
+            Thread t = new Thread(r, "slicestream-plugin-worker");
+            t.setDaemon(true);
+            return t;
+        });
+        srv.setExecutor(exec);
         srv.createContext("/", this::handleExchange);
         srv.start();
+        this.executor = exec;
         this.server = srv;
         return srv.getAddress().getPort();
     }
@@ -194,6 +202,11 @@ public class SliceStreamPlugin {
         if (srv != null) {
             srv.stop(0);
             this.server = null;
+        }
+        ExecutorService exec = this.executor;
+        if (exec != null) {
+            exec.shutdownNow();
+            this.executor = null;
         }
     }
 

@@ -178,8 +178,12 @@ export class SliceStreamPlugin {
       }
 
       if (method === "POST" && pathname === "/_shutdown") {
+        res.setHeader("connection", "close");
         sendJson(200, { stopping: true });
         server.close();
+        if (typeof server.closeAllConnections === "function") {
+          setImmediate(() => server.closeAllConnections());
+        }
         return;
       }
 

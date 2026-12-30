@@ -5,7 +5,23 @@
  * - Exposes `GET /api/plugins/audit-notifier/summary`
  */
 
-import { SliceStreamPlugin } from "../../../sdk/typescript/index.mjs";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const sdkCandidates = [
+  process.env.SLICESTREAM_SDK_DIR
+    ? path.join(process.env.SLICESTREAM_SDK_DIR, "typescript", "index.mjs")
+    : null,
+  path.resolve(here, "../../sdk/typescript/index.mjs"),
+  path.resolve(here, "../../../sdk/typescript/index.mjs"),
+].filter(Boolean);
+const sdkPath = sdkCandidates.find((p) => fs.existsSync(p));
+if (!sdkPath) {
+  throw new Error(`SliceStream TypeScript SDK not found in: ${sdkCandidates.join(", ")}`);
+}
+const { SliceStreamPlugin } = await import(pathToFileURL(sdkPath).href);
 
 const stats = {
   stored: 0,

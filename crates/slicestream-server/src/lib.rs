@@ -50,6 +50,7 @@ mod progressive;
 pub mod prometheus;
 pub mod routes;
 pub mod routing;
+pub mod sdks;
 pub mod stow;
 pub mod stream;
 pub mod webhooks;
@@ -152,6 +153,8 @@ pub fn app(state: Arc<AppState>) -> Router {
         .route("/api/events/studies", get(routes::study_events))
         .route("/api/events/ws", get(events::ws_events))
         .route("/api/events/history", get(events::get_events_history))
+        .route("/api/sdks", get(sdks::list_sdks))
+        .route("/api/sdks/{lang}/{file}", get(sdks::download_sdk_file))
         .route("/openapi.json", get(openapi::get_openapi));
     if state.dicomweb.enabled {
         read = read.merge(dicomweb::routes());

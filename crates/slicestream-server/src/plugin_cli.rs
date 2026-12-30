@@ -82,6 +82,16 @@ pub enum PluginCommand {
         #[arg(long)]
         out: Option<PathBuf>,
     },
+    /// Export the bundled zero-dependency Python, JavaScript/TypeScript, and Java SDKs
+    /// directly from the `slicestream-server` binary (works offline on Windows, Linux, and macOS).
+    Sdk {
+        /// Language to export: `all` (default), `python`, `javascript`, or `java`.
+        #[arg(default_value = "all")]
+        lang: String,
+        /// Output directory (defaults to `./slicestream-sdk`).
+        #[arg(long, default_value = "slicestream-sdk")]
+        out: PathBuf,
+    },
 }
 
 fn validate_plugin_dir_name(name: &str) -> anyhow::Result<()> {
@@ -162,6 +172,18 @@ pub async fn run_plugin_command(config: &Config, cmd: PluginCommand) -> anyhow::
                 name,
                 dest.display()
             );
+            Ok(())
+        }
+        PluginCommand::Sdk { lang, out } => {
+            let files = crate::sdks::export_sdks(&lang, &out)?;
+            println!(
+                "exported {} SDK file(s) ({lang}) to {}:",
+                files.len(),
+                out.display()
+            );
+            for f in files {
+                println!("  - {f}");
+            }
             Ok(())
         }
     }
@@ -795,9 +817,15 @@ description = "SliceStream Python plugin"
 kind = "exec"
 enabled = true
 command = ["python3", "plugin.py"]
-hooks = ["instance.before_store", "instance.stored", "http"]
+hooks = ["instance.before_store", "instance.stored", "study.anonymized", "http"]
 timeout_secs = 5
 fail_open = true
+
+[targets."x86_64-pc-windows-msvc"]
+command = ["python", "plugin.py"]
+
+[targets."aarch64-pc-windows-msvc"]
+command = ["python", "plugin.py"]
 "#
         ),
     )?;

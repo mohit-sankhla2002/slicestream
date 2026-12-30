@@ -7,13 +7,21 @@
 
 from __future__ import annotations
 
+import os
 import pathlib
 import sys
 
-# Allow running directly from the repository checkout without pip install.
-SDK_DIR = pathlib.Path(__file__).resolve().parents[3] / "sdk" / "python"
-if SDK_DIR.is_dir() and str(SDK_DIR) not in sys.path:
-    sys.path.insert(0, str(SDK_DIR))
+# Locate the bundled Python SDK whether running from a git checkout, an unpacked
+# Windows/Linux/macOS release pack, or an explicit SLICESTREAM_SDK_DIR env var.
+_HERE = pathlib.Path(__file__).resolve()
+for _candidate in (
+    pathlib.Path(os.environ["SLICESTREAM_SDK_DIR"]) / "python" if os.environ.get("SLICESTREAM_SDK_DIR") else None,
+    _HERE.parents[2] / "sdk" / "python",
+    _HERE.parents[3] / "sdk" / "python",
+):
+    if _candidate is not None and _candidate.is_dir() and str(_candidate) not in sys.path:
+        sys.path.insert(0, str(_candidate))
+        break
 
 from slicestream_plugin import SliceStreamPlugin
 

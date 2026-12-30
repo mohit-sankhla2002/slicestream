@@ -38,6 +38,9 @@ command = ["./slicestream-plugin-event-bridge"]
 [targets."x86_64-pc-windows-msvc"]
 command = ["./slicestream-plugin-event-bridge.exe"]
 
+[targets."aarch64-pc-windows-msvc"]
+command = ["./slicestream-plugin-event-bridge.exe"]
+
 [config]
 max_events = 10000
 # journal_path = "events.jsonl"
