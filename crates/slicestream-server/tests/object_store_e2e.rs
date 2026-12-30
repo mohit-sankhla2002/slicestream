@@ -662,6 +662,8 @@ async fn full_dicomweb_api_ws_and_progressive_htj2k_over_object_store() {
         .await
         .unwrap();
     pool.close().await;
+    // Notify the in-memory instance metadata cache that SQLite was mutated externally.
+    h.ingestor.bump_content_version();
 
     let img_blob = rows[0].blob;
     let cached_img_path = h.ingestor.blobs().path_of(&img_blob, BlobKind::Dicom);

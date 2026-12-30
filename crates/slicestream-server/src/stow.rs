@@ -120,7 +120,7 @@ const STOW_PIPELINE_CONCURRENCY: usize = 8;
 
 enum PendingPart {
     Immediate(PartResult),
-    Inflight(tokio::task::JoinHandle<PartResult>),
+    Prepared(tokio::task::JoinHandle<Result<slicestream_store::SpooledBlob, PartResult>>),
 }
 
 /// Shared STOW-RS implementation. `study`, if given, must match every part's
@@ -152,7 +152,7 @@ pub async fn stow_inner(
             Err(e) => {
                 // Drain in-flight parts cleanly before reporting the framing error.
                 for item in pending {
-                    if let PendingPart::Inflight(h) = item {
+                    if let PendingPart::Prepared(h) = item {
                         let _ = h.await;
                     }
                 }
@@ -165,18 +165,16 @@ pub async fn stow_inner(
                     .acquire_owned()
                     .await
                     .expect("semaphore not closed");
-                let ingestor = Arc::clone(&state.ingestor);
                 let plugins = state.prod.plugins.clone();
-                let study_owned = study.clone();
-                pending.push(PendingPart::Inflight(tokio::spawn(async move {
+                pending.push(PendingPart::Prepared(tokio::spawn(async move {
                     let _permit = permit;
-                    finish_and_ingest(ingestor, plugins, temp, study_owned, remote).await
+                    finish_and_check(plugins, temp).await
                 })));
             }
             Ok(Err(failed)) => pending.push(PendingPart::Immediate(failed)),
             Err(e) => {
                 for item in pending {
-                    if let PendingPart::Inflight(h) = item {
+                    if let PendingPart::Prepared(h) = item {
                         let _ = h.await;
                     }
                 }
@@ -189,10 +187,28 @@ pub async fn stow_inner(
     for item in pending {
         match item {
             PendingPart::Immediate(r) => results.push(r),
-            PendingPart::Inflight(h) => match h.await {
-                Ok(r) => results.push(r),
+            PendingPart::Prepared(h) => match h.await {
+                Ok(Ok(spooled)) => {
+                    let expect = Expectations {
+                        study_instance_uid: study.clone(),
+                        ..Expectations::default()
+                    };
+                    let res = match state
+                        .ingestor
+                        .ingest(spooled, IngestSource::Http { remote }, expect)
+                        .await
+                    {
+                        Ok(stored) => PartResult::Stored(stored),
+                        Err(e) => {
+                            log_ingest_error(&e.error);
+                            PartResult::from_failure(&e)
+                        }
+                    };
+                    results.push(res);
+                }
+                Ok(Err(failed)) => results.push(failed),
                 Err(e) => {
-                    tracing::error!(error = %e, "STOW-RS ingest task panicked");
+                    tracing::error!(error = %e, "STOW-RS spool task panicked");
                     results.push(PartResult::failed(REASON_OUT_OF_RESOURCES));
                 }
             },
@@ -331,45 +347,29 @@ fn read_before_store_meta(path: &std::path::Path, source: String) -> BeforeStore
     }
 }
 
-/// Flush/fsync `temp`, evaluate pre-store plugin hooks, and ingest into storage.
-async fn finish_and_ingest(
-    ingestor: Arc<slicestream_store::Ingestor>,
+/// Flush/fsync `temp` and evaluate pre-store plugin hooks concurrently before
+/// committing into the index in multipart arrival order.
+async fn finish_and_check(
     plugins: PluginRegistry,
     temp: TempBlob,
-    study: Option<String>,
-    remote: Option<SocketAddr>,
-) -> PartResult {
+) -> Result<slicestream_store::SpooledBlob, PartResult> {
     let spooled = match temp.finish().await {
         Ok(s) => s,
         Err(e) => {
             let e = IngestError::from(e);
             tracing::error!(error = %e, "spool finish failed");
-            return PartResult::from_error(&e);
+            return Err(PartResult::from_error(&e));
         }
     };
     match check_before_store(&plugins, &spooled, "stow").await {
-        Ok(BeforeStoreDecision::Accept) => {}
+        Ok(BeforeStoreDecision::Accept) => Ok(spooled),
         Ok(BeforeStoreDecision::Reject { reason, .. }) => {
             tracing::info!(reason = %reason, "STOW-RS part rejected by before_store plugin");
-            return PartResult::failed(REASON_CANNOT_UNDERSTAND);
+            Err(PartResult::failed(REASON_CANNOT_UNDERSTAND))
         }
         Err((_, err)) => {
             tracing::warn!(error = %err, "STOW-RS part rejected by fail-closed before_store plugin");
-            return PartResult::failed(REASON_OUT_OF_RESOURCES);
-        }
-    }
-    let expect = Expectations {
-        study_instance_uid: study,
-        ..Expectations::default()
-    };
-    match ingestor
-        .ingest(spooled, IngestSource::Http { remote }, expect)
-        .await
-    {
-        Ok(stored) => PartResult::Stored(stored),
-        Err(e) => {
-            log_ingest_error(&e.error);
-            PartResult::from_failure(&e)
+            Err(PartResult::failed(REASON_OUT_OF_RESOURCES))
         }
     }
 }
