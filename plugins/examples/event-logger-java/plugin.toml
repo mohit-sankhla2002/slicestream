@@ -1,0 +1,23 @@
+api_version = "1"
+name = "event-logger-java"
+version = "0.1.0"
+description = "Zero-dependency Java 11+ plugin capturing all 11 SliceStream lifecycle events"
+kind = "exec"
+enabled = false
+command = ["java", "EventLoggerPlugin.java"]
+hooks = [
+  "instance.stored",
+  "study.stable",
+  "study.deleted",
+  "series.deleted",
+  "instance.deleted",
+  "study.anonymized",
+  "study.modified",
+  "routing.completed",
+  "routing.failed",
+  "archive.completed",
+  "archive.failed",
+  "http",
+]
+timeout_secs = 5
+fail_open = true

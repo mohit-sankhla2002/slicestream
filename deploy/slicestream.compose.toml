@@ -30,8 +30,8 @@ enabled = true
 dir = "/var/lib/slicestream/plugins"
 auto_discover = true
 
-# Event capture bridge: Orthanc-compatible /changes, live SSE /events, JSONL journal,
-# and optional outbound HTTP push fan-out.
+# Event capture bridge: live WebSocket /ws, Orthanc-compatible /changes, live SSE /events,
+# JSONL journal, and optional outbound HTTP push fan-out across all 11 lifecycle events.
 [[plugins]]
 name = "event-bridge"
 kind = "exec"
@@ -43,6 +43,12 @@ hooks = [
   "study.deleted",
   "series.deleted",
   "instance.deleted",
+  "study.anonymized",
+  "study.modified",
+  "routing.completed",
+  "routing.failed",
+  "archive.completed",
+  "archive.failed",
   "http",
 ]
 timeout_secs = 5

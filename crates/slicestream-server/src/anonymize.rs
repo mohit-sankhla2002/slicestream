@@ -252,6 +252,10 @@ async fn run_study_transform(
         );
     }
 
+    let event_name = match mode.as_ref() {
+        TransformMode::Anonymize(_) => "study.anonymized",
+        TransformMode::Modify(_) => "study.modified",
+    };
     let response = StudyTransformResponse {
         source_study_uid: study,
         study_instance_uid: created_study_uid.unwrap_or(fallback_study_uid),
@@ -259,6 +263,16 @@ async fn run_study_transform(
         instances_created,
         failed,
     };
+    state.prod.events.publish(
+        event_name,
+        json!({
+            "source_study_uid": response.source_study_uid,
+            "study_instance_uid": response.study_instance_uid,
+            "series_uids": response.series_uids,
+            "instances_created": response.instances_created,
+            "failed": response.failed,
+        }),
+    );
     (StatusCode::CREATED, Json(response)).into_response()
 }
 

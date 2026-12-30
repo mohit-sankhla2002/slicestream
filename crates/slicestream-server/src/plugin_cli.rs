@@ -27,6 +27,8 @@ pub enum ScaffoldLang {
     Python,
     /// Zero-dependency Node 22+ TypeScript/ESM plugin (`exec` or `http`).
     Typescript,
+    /// Zero-dependency Java 11+ plugin (`exec` or `http`).
+    Java,
 }
 
 /// Subcommands under `slicestream-server plugin`.
@@ -155,6 +157,7 @@ pub async fn run_plugin_command(config: &Config, cmd: PluginCommand) -> anyhow::
                     ScaffoldLang::RustExec => "rust-exec",
                     ScaffoldLang::Python => "python",
                     ScaffoldLang::Typescript => "typescript",
+                    ScaffoldLang::Java => "java",
                 },
                 name,
                 dest.display()
@@ -620,6 +623,7 @@ pub fn scaffold_plugin(name: &str, lang: ScaffoldLang, dest: &Path) -> anyhow::R
         ScaffoldLang::RustExec => scaffold_rust_exec(name, dest),
         ScaffoldLang::Python => scaffold_python(name, dest),
         ScaffoldLang::Typescript => scaffold_typescript(name, dest),
+        ScaffoldLang::Java => scaffold_java(name, dest),
     }
 }
 
@@ -926,6 +930,118 @@ server.listen(port, host, () => {{
   const addr = server.address();
   process.stdout.write(JSON.stringify({{ ready: true, port: addr.port }}) + "\n");
 }});
+"#
+        ),
+    )?;
+    Ok(())
+}
+
+fn scaffold_java(name: &str, dest: &Path) -> anyhow::Result<()> {
+    write_text(
+        &dest.join("plugin.toml"),
+        &format!(
+            r#"api_version = "1"
+name = "{name}"
+version = "0.1.0"
+description = "SliceStream Java 11+ plugin"
+kind = "exec"
+enabled = true
+command = ["java", "Plugin.java"]
+hooks = [
+  "instance.stored",
+  "study.stable",
+  "study.deleted",
+  "study.anonymized",
+  "http",
+]
+timeout_secs = 5
+fail_open = true
+"#
+        ),
+    )?;
+    write_text(
+        &dest.join("Plugin.java"),
+        &format!(
+            r#"import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpServer;
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
+import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.concurrent.Executors;
+
+/**
+ * Minimal zero-dependency Java 11+ SliceStream plugin ({name}).
+ * Run directly with: java Plugin.java
+ */
+public class Plugin {{
+    private static final String SECRET = System.getenv().getOrDefault("SLICESTREAM_PLUGIN_SECRET", "");
+
+    private static boolean verifySignature(byte[] body, String header) {{
+        if (SECRET.isEmpty()) return true;
+        if (header == null || header.isEmpty()) return false;
+        try {{
+            Mac mac = Mac.getInstance("HmacSHA256");
+            mac.init(new SecretKeySpec(SECRET.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+            byte[] digest = mac.doFinal(body);
+            StringBuilder sb = new StringBuilder("sha256=");
+            for (byte b : digest) sb.append(String.format("%02x", b));
+            return MessageDigest.isEqual(
+                sb.toString().getBytes(StandardCharsets.UTF_8),
+                header.trim().getBytes(StandardCharsets.UTF_8)
+            );
+        }} catch (Exception e) {{
+            return false;
+        }}
+    }}
+
+    private static void sendJson(HttpExchange ex, int status, String json) throws IOException {{
+        byte[] out = json.getBytes(StandardCharsets.UTF_8);
+        ex.getResponseHeaders().set("Content-Type", "application/json");
+        ex.sendResponseHeaders(status, out.length);
+        ex.getResponseBody().write(out);
+        ex.close();
+    }}
+
+    public static void main(String[] args) throws Exception {{
+        String host = System.getenv().getOrDefault("SLICESTREAM_PLUGIN_HOST", "127.0.0.1");
+        int port = Integer.parseInt(System.getenv().getOrDefault("SLICESTREAM_PLUGIN_PORT", "0"));
+        HttpServer server = HttpServer.create(new InetSocketAddress(host, port), 0);
+        server.setExecutor(Executors.newCachedThreadPool());
+
+        server.createContext("/", ex -> {{
+            String path = ex.getRequestURI().getPath();
+            String method = ex.getRequestMethod();
+            if ("GET".equals(method) && "/healthz".equals(path)) {{
+                sendJson(ex, 200, "{{\"status\":\"ok\",\"plugin\":\"{name}\"}}");
+                return;
+            }}
+            byte[] body = ex.getRequestBody().readAllBytes();
+            if (!verifySignature(body, ex.getRequestHeaders().getFirst("X-Slicestream-Signature"))) {{
+                sendJson(ex, 401, "{{\"error\":\"invalid signature\"}}");
+                return;
+            }}
+            if ("POST".equals(method) && "/_shutdown".equals(path)) {{
+                sendJson(ex, 200, "{{\"stopping\":true}}");
+                new Thread(() -> {{ server.stop(0); System.exit(0); }}).start();
+                return;
+            }}
+            if (path.startsWith("/hooks/")) {{
+                System.err.println("[{name}] hook " + path + ": " + new String(body, StandardCharsets.UTF_8));
+                sendJson(ex, 200, "{{\"ok\":true}}");
+                return;
+            }}
+            sendJson(ex, 200, "{{\"plugin\":\"{name}\",\"path\":\"" + path + "\"}}");
+        }});
+
+        server.start();
+        int boundPort = server.getAddress().getPort();
+        System.out.println("{{\"ready\":true,\"port\":" + boundPort + "}}");
+        System.out.flush();
+    }}
+}}
 "#
         ),
     )?;

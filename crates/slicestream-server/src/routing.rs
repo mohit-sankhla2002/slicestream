@@ -23,6 +23,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::AppState;
+use crate::events::EventBus;
 use crate::plugins::{HOOK_ROUTE_DECIDE, PluginRegistry, RouteMeta};
 
 /// Rule name recorded on `routing_jobs` enqueued dynamically by `route.decide` plugins.
@@ -313,11 +314,32 @@ pub fn spawn_dispatcher_with_plugins(
     plugins: PluginRegistry,
     shutdown: CancellationToken,
 ) -> JoinHandle<()> {
+    spawn_dispatcher_with_plugins_and_events(
+        ingestor,
+        config,
+        dimse,
+        plugins,
+        EventBus::new(),
+        shutdown,
+    )
+}
+
+/// Variant of [`spawn_dispatcher_with_plugins`] that also publishes
+/// `routing.completed` and `routing.failed` events onto `events`.
+pub fn spawn_dispatcher_with_plugins_and_events(
+    ingestor: Arc<Ingestor>,
+    config: RoutingConfig,
+    dimse: ScpConfig,
+    plugins: PluginRegistry,
+    events: EventBus,
+    shutdown: CancellationToken,
+) -> JoinHandle<()> {
     spawn_dispatcher_with_backoff_and_plugins(
         ingestor,
         config,
         dimse,
         plugins,
+        events,
         shutdown,
         Duration::from_secs(BASE_BACKOFF_SECS),
         RETRY_POLL_INTERVAL,
@@ -338,17 +360,20 @@ pub fn spawn_dispatcher_with_backoff(
         config,
         dimse,
         PluginRegistry::new(),
+        EventBus::new(),
         shutdown,
         base_backoff,
         poll_interval,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_dispatcher_with_backoff_and_plugins(
     ingestor: Arc<Ingestor>,
     config: RoutingConfig,
     dimse: ScpConfig,
     plugins: PluginRegistry,
+    events: EventBus,
     shutdown: CancellationToken,
     base_backoff: Duration,
     poll_interval: Duration,
@@ -365,6 +390,7 @@ fn spawn_dispatcher_with_backoff_and_plugins(
         let worker_rules = Arc::clone(&rules);
         let worker_dimse = Arc::clone(&dimse);
         let worker_notify = Arc::clone(&notify);
+        let worker_events = events.clone();
         let worker_shutdown = shutdown.clone();
 
         let worker = tokio::spawn(async move {
@@ -373,6 +399,7 @@ fn spawn_dispatcher_with_backoff_and_plugins(
                 worker_rules,
                 worker_dimse,
                 worker_notify,
+                worker_events,
                 worker_shutdown,
                 base_backoff,
                 poll_interval,
@@ -611,11 +638,13 @@ async fn enqueue_matching_for_study(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_worker(
     ingestor: Arc<Ingestor>,
     rules: Arc<Vec<RoutingRule>>,
     dimse: Arc<ScpConfig>,
     notify: Arc<Notify>,
+    events: EventBus,
     shutdown: CancellationToken,
     base_backoff: Duration,
     poll_interval: Duration,
@@ -675,25 +704,44 @@ async fn run_worker(
                     };
                     &dynamic_rule
                 } else {
+                    let reason =
+                        format!("invalid plugin routing destination {:?}", job.destination);
                     let _ = ingestor
                         .index()
-                        .fail_routing_job(
-                            job.id,
-                            &format!("invalid plugin routing destination {:?}", job.destination),
-                            None,
-                        )
+                        .fail_routing_job(job.id, &reason, None)
                         .await;
+                    events.publish(
+                        "routing.failed",
+                        serde_json::json!({
+                            "job_id": job.id,
+                            "rule_name": job.rule_name,
+                            "target_type": job.target_type,
+                            "target_uid": job.target_uid,
+                            "destination": job.destination,
+                            "attempts": job.attempts,
+                            "error": reason,
+                        }),
+                    );
                     continue;
                 }
             } else {
+                let reason = format!("routing rule {:?} no longer configured", job.rule_name);
                 let _ = ingestor
                     .index()
-                    .fail_routing_job(
-                        job.id,
-                        &format!("routing rule {:?} no longer configured", job.rule_name),
-                        None,
-                    )
+                    .fail_routing_job(job.id, &reason, None)
                     .await;
+                events.publish(
+                    "routing.failed",
+                    serde_json::json!({
+                        "job_id": job.id,
+                        "rule_name": job.rule_name,
+                        "target_type": job.target_type,
+                        "target_uid": job.target_uid,
+                        "destination": job.destination,
+                        "attempts": job.attempts,
+                        "error": reason,
+                    }),
+                );
                 continue;
             };
 
@@ -721,6 +769,17 @@ async fn run_worker(
                     if let Err(e) = ingestor.index().complete_routing_job(job.id).await {
                         tracing::warn!(error = %e, job_id = job.id, "failed to mark routing job completed");
                     }
+                    events.publish(
+                        "routing.completed",
+                        serde_json::json!({
+                            "job_id": job.id,
+                            "rule_name": job.rule_name,
+                            "target_type": job.target_type,
+                            "target_uid": job.target_uid,
+                            "destination": job.destination,
+                            "attempts": job.attempts,
+                        }),
+                    );
                 }
                 Err(err) => {
                     let retry_at = if job.attempts < job.max_attempts {
@@ -753,6 +812,20 @@ async fn run_worker(
                         .await
                     {
                         tracing::warn!(error = %e, job_id = job.id, "failed to record routing job failure");
+                    }
+                    if retry_at.is_none() {
+                        events.publish(
+                            "routing.failed",
+                            serde_json::json!({
+                                "job_id": job.id,
+                                "rule_name": job.rule_name,
+                                "target_type": job.target_type,
+                                "target_uid": job.target_uid,
+                                "destination": job.destination,
+                                "attempts": job.attempts,
+                                "error": err,
+                            }),
+                        );
                     }
                 }
             }

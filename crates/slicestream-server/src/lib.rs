@@ -33,6 +33,7 @@ pub mod catalog;
 pub mod compression;
 pub mod config;
 pub mod dicomweb;
+pub mod events;
 pub mod frame_cache;
 pub mod hosts;
 pub mod linking;
@@ -149,6 +150,8 @@ pub fn app(state: Arc<AppState>) -> Router {
             get(archive_download::download_study_archive),
         )
         .route("/api/events/studies", get(routes::study_events))
+        .route("/api/events/ws", get(events::ws_events))
+        .route("/api/events/history", get(events::get_events_history))
         .route("/openapi.json", get(openapi::get_openapi));
     if state.dicomweb.enabled {
         read = read.merge(dicomweb::routes());
@@ -410,9 +413,12 @@ pub async fn start(config: Config, shutdown: CancellationToken) -> anyhow::Resul
             prod.prometheus.webhook_stats(),
         )
     });
+    let event_bridge = prod
+        .events
+        .spawn_store_bridge(Arc::clone(&ingestor), shutdown.clone());
     let plugin_worker = prod
         .plugins
-        .spawn_event_worker(Arc::clone(&ingestor), shutdown.clone());
+        .spawn_event_worker_with_bus(prod.events.clone(), shutdown.clone());
     let compressor = config.compression.enabled.then(|| {
         compression::spawn_worker(
             Arc::clone(&ingestor),
@@ -429,11 +435,12 @@ pub async fn start(config: Config, shutdown: CancellationToken) -> anyhow::Resul
     let routing_worker = (config.routing.enabled
         && (!config.routing.rules.is_empty() || has_route_plugins))
         .then(|| {
-            routing::spawn_dispatcher_with_plugins(
+            routing::spawn_dispatcher_with_plugins_and_events(
                 Arc::clone(&ingestor),
                 config.routing,
                 dimse_cfg_for_routing,
                 prod.plugins.clone(),
+                prod.events.clone(),
                 shutdown.clone(),
             )
         });
@@ -479,9 +486,10 @@ pub async fn start(config: Config, shutdown: CancellationToken) -> anyhow::Resul
         None => (None, None),
     };
     let archives = config.archives.enabled.then(|| {
-        archive_jobs::ArchiveJobs::new(
+        archive_jobs::ArchiveJobs::new_with_events(
             Arc::clone(&ingestor),
             config.archives.clone(),
+            prod.events.clone(),
             shutdown.clone(),
         )
     });
@@ -565,6 +573,7 @@ pub async fn start(config: Config, shutdown: CancellationToken) -> anyhow::Resul
                 copier,
                 stability,
                 webhooks,
+                event_bridge,
                 plugin_worker,
                 compressor,
                 routing_worker,
@@ -590,6 +599,7 @@ pub async fn start(config: Config, shutdown: CancellationToken) -> anyhow::Resul
                         None => Ok(None),
                     }
                 },
+                event_bridge,
                 async {
                     match plugin_worker {
                         Some(p) => p.await.map(Some),
@@ -621,6 +631,7 @@ pub async fn start(config: Config, shutdown: CancellationToken) -> anyhow::Resul
                 copier,
                 stability,
                 webhooks,
+                event_bridge,
                 plugin_worker,
                 compressor,
                 routing_worker,

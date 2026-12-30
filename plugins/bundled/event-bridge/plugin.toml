@@ -1,7 +1,7 @@
 api_version = "1"
 name = "event-bridge"
 version = "0.1.0"
-description = "Universal SliceStream event capture plugin: Orthanc-compatible /changes feed, live SSE /events stream, JSONL journal, and outbound HTTP webhook fan-out"
+description = "Universal SliceStream event capture plugin: live WebSocket /ws, Orthanc-compatible /changes feed, live SSE /events stream, JSONL journal, and outbound HTTP webhook fan-out"
 kind = "exec"
 enabled = false
 hooks = [
@@ -10,6 +10,12 @@ hooks = [
   "study.deleted",
   "series.deleted",
   "instance.deleted",
+  "study.anonymized",
+  "study.modified",
+  "routing.completed",
+  "routing.failed",
+  "archive.completed",
+  "archive.failed",
   "http",
 ]
 timeout_secs = 5

@@ -426,6 +426,50 @@ fn build_rest_paths() -> Value {
                 }
             }
         },
+        "/api/events/ws": {
+            "get": {
+                "tags": ["Events & WebSockets"],
+                "summary": "Full-duplex WebSocket gateway for all 11 real-time SliceStream lifecycle events (with ?since= replay and live subscribe) plus full-access RBAC-enforced API RPC (op: request).",
+                "security": [{}, { "bearerAuth": [] }],
+                "parameters": [
+                    query_param("since", json!({ "type": "integer", "minimum": 0 }), "Replay buffered events strictly after this sequence number on connect."),
+                    query_param("events", json!({ "type": "string" }), "Comma-separated list of event names to subscribe to (default: all)."),
+                    query_param("study_uid", json!({ "type": "string" }), "Filter events to a single StudyInstanceUID."),
+                    query_param("access_token", json!({ "type": "string" }), "Bearer token query parameter for browser WebSocket clients when [auth] is enabled.")
+                ],
+                "responses": {
+                    "101": { "description": "WebSocket upgrade accepted." },
+                    "401": { "description": "Missing or invalid Bearer token when [auth] is enabled." }
+                }
+            }
+        },
+        "/api/events/history": {
+            "get": {
+                "tags": ["Events & WebSockets"],
+                "summary": "Query buffered SliceStream lifecycle events with sequence pagination and event/study filtering.",
+                "security": [{}, { "bearerAuth": [] }],
+                "parameters": [
+                    query_param("since", json!({ "type": "integer", "minimum": 0 }), "Return events strictly after this sequence number (default 0)."),
+                    query_param("limit", json!({ "type": "integer", "minimum": 1, "maximum": 1000 }), "Maximum events to return (default 100)."),
+                    query_param("event", json!({ "type": "string" }), "Optional comma-separated event filter."),
+                    query_param("study_uid", json!({ "type": "string" }), "Optional StudyInstanceUID filter.")
+                ],
+                "responses": {
+                    "200": json_ok(
+                        "Buffered SliceStream events.",
+                        json!({
+                            "type": "object",
+                            "required": ["events", "done", "last"],
+                            "properties": {
+                                "events": { "type": "array", "items": { "$ref": "#/components/schemas/ServerEvent" } },
+                                "done": { "type": "boolean" },
+                                "last": { "type": "integer", "minimum": 0 }
+                            }
+                        })
+                    )
+                }
+            }
+        },
         "/api/instances": {
             "post": {
                 "tags": ["Ingest"],
@@ -1171,6 +1215,12 @@ fn build_schemas() -> Value {
                             "study.deleted",
                             "series.deleted",
                             "instance.deleted",
+                            "study.anonymized",
+                            "study.modified",
+                            "routing.completed",
+                            "routing.failed",
+                            "archive.completed",
+                            "archive.failed",
                             "instance.before_store",
                             "route.decide",
                             "http"
@@ -1283,6 +1333,43 @@ fn build_schemas() -> Value {
                 "failedUids": { "type": "array", "items": { "type": "string" } }
             }
         },
+        "ServerEvent": {
+            "type": "object",
+            "required": ["seq", "event", "timestamp", "orthanc", "data"],
+            "properties": {
+                "seq": { "type": "integer", "minimum": 1 },
+                "event": {
+                    "type": "string",
+                    "enum": [
+                        "instance.stored",
+                        "study.stable",
+                        "study.deleted",
+                        "series.deleted",
+                        "instance.deleted",
+                        "study.anonymized",
+                        "study.modified",
+                        "routing.completed",
+                        "routing.failed",
+                        "archive.completed",
+                        "archive.failed"
+                    ]
+                },
+                "timestamp": { "type": "integer", "minimum": 0 },
+                "orthanc": {
+                    "type": "object",
+                    "required": ["Seq", "ChangeType", "ResourceType", "ID", "Path", "Date"],
+                    "properties": {
+                        "Seq": { "type": "integer", "minimum": 1 },
+                        "ChangeType": { "type": "string" },
+                        "ResourceType": { "type": "string" },
+                        "ID": { "type": "string" },
+                        "Path": { "type": "string" },
+                        "Date": { "type": "string" }
+                    }
+                },
+                "data": { "type": "object" }
+            }
+        },
         "ErrorResponse": {
             "type": "object",
             "required": ["error", "status"],
@@ -1318,6 +1405,8 @@ mod tests {
             "/api/studies/{study}/anonymize",
             "/api/studies/{study}/modify",
             "/api/events/studies",
+            "/api/events/ws",
+            "/api/events/history",
             "/api/instances",
             "/api/instances/{sop}",
             "/api/archives",
@@ -1398,6 +1487,7 @@ mod tests {
             "PeerEchoResponse",
             "PeerStoreRequest",
             "PeerStoreResponse",
+            "ServerEvent",
         ] {
             assert!(schemas.contains_key(schema), "missing schema {schema}");
         }

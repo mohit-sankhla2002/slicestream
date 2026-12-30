@@ -234,6 +234,18 @@ impl AuthConfig {
     }
 }
 
+/// Authenticated bearer token attached only to WebSocket stream requests
+/// (after `?access_token=` has been stripped from the URI) so WebSocket RPC
+/// sub-requests inherit the exact caller credentials and RBAC rules.
+#[derive(Clone)]
+pub(crate) struct VerifiedToken(pub String);
+
+impl std::fmt::Debug for VerifiedToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("VerifiedToken(<redacted>)")
+    }
+}
+
 /// Access level; each role includes the ones below it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Role {
@@ -282,11 +294,15 @@ fn under(path: &str, prefix: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
-/// The WebSocket stream route `/api/series/{uid}/stream`, the only one that
-/// accepts `?access_token=`.
+/// WebSocket stream routes that accept `?access_token=` because browsers
+/// cannot attach custom `Authorization` headers during a WebSocket handshake.
 pub fn is_stream_route(path: &str) -> bool {
     let segs: Vec<&str> = path.trim_start_matches('/').split('/').collect();
-    matches!(segs.as_slice(), ["api", "series", uid, "stream"] if !uid.is_empty())
+    matches!(
+        segs.as_slice(),
+        ["api", "series", uid, "stream"] if !uid.is_empty()
+    ) || matches!(segs.as_slice(), ["api", "events", "ws"])
+        || matches!(segs.as_slice(), ["api", "plugins", name, "ws"] if !name.is_empty())
 }
 
 /// Whether `path` is `/api/studies/{study}/anonymize` or `/api/studies/{study}/modify`.
@@ -1076,6 +1092,9 @@ pub async fn auth_middleware(auth: AuthState, mut req: Request, next: Next) -> R
         return forbidden(&principal, need);
     }
     req.extensions_mut().insert(principal.clone());
+    if is_stream_route(&path) {
+        req.extensions_mut().insert(VerifiedToken(token));
+    }
     let mut resp = next.run(req).await;
     resp.extensions_mut().insert(principal);
     resp

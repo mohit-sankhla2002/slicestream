@@ -154,3 +154,13 @@ jobs:
         with:
           node-version: 22
       - run: node --test 'sdk/typescript/tests/*.test.mjs'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - run: |
+          mkdir -p /tmp/ss-java-sdk
+          javac -d /tmp/ss-java-sdk \
+            sdk/java/src/main/java/io/slicestream/plugin/*.java \
+            sdk/java/src/test/java/io/slicestream/plugin/*.java
+          java -cp /tmp/ss-java-sdk io.slicestream.plugin.SliceStreamSdkTest

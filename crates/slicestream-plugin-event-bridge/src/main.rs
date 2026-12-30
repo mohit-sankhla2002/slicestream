@@ -28,13 +28,15 @@ use std::time::Duration;
 use axum::Json;
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::{Query, State};
+use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use chrono::Utc;
 use futures_util::stream::{self, Stream};
+use futures_util::{SinkExt, StreamExt};
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
@@ -273,6 +275,21 @@ fn map_orthanc_fields(
             let path = format!("/instances/{id}");
             ("Deleted", "Instance", id, path)
         }
+        "study.anonymized" | "study.modified" => {
+            let id = str_field("study_instance_uid");
+            let path = format!("/studies/{id}");
+            ("UpdatedAttachment", "Study", id, path)
+        }
+        "routing.completed" | "routing.failed" => {
+            let id = str_field("target_uid");
+            let path = format!("/routing/{id}");
+            ("JobSuccess", "System", id, path)
+        }
+        "archive.completed" | "archive.failed" => {
+            let id = str_field("job_id");
+            let path = format!("/archives/{id}");
+            ("JobSuccess", "System", id, path)
+        }
         _ => ("Custom", "System", String::new(), "/".to_owned()),
     }
 }
@@ -404,7 +421,7 @@ struct HookEnvelope {
 
 async fn handle_hook(
     state: Arc<BridgeState>,
-    default_event: &'static str,
+    default_event: &str,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -697,55 +714,259 @@ async fn get_events_sse(
         .into_response()
 }
 
+#[derive(Deserialize)]
+struct WsQuery {
+    #[serde(default)]
+    since: Option<u64>,
+    #[serde(default)]
+    events: Option<String>,
+    #[serde(default)]
+    event: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+enum BridgeWsCommand {
+    Ping,
+    Subscribe {
+        #[serde(default)]
+        events: Vec<String>,
+        #[serde(default)]
+        since: Option<u64>,
+    },
+    Unsubscribe,
+    Changes {
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default)]
+        since: u64,
+        #[serde(default = "default_limit")]
+        limit: usize,
+    },
+    History {
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default)]
+        since: u64,
+        #[serde(default = "default_limit")]
+        limit: usize,
+        #[serde(default)]
+        event: Option<String>,
+    },
+}
+
+fn ws_matches(ev: &CapturedEvent, filter: Option<&[String]>) -> bool {
+    match filter {
+        Some(list) if !list.is_empty() => list.iter().any(|f| f == "*" || f == &ev.event),
+        _ => true,
+    }
+}
+
+fn ws_event_frame(ev: &CapturedEvent) -> serde_json::Value {
+    serde_json::json!({
+        "type": "event",
+        "seq": ev.seq,
+        "event": ev.event,
+        "timestamp": ev.timestamp,
+        "orthanc": ev.to_orthanc_change(),
+        "data": ev.data,
+    })
+}
+
+/// `GET /http/ws?since=0&events=...`: live bidirectional WebSocket feed
+/// (mounted at `ws://<host>/api/plugins/event-bridge/ws`).
+async fn get_events_ws(
+    ws: WebSocketUpgrade,
+    State(state): State<Arc<BridgeState>>,
+    headers: HeaderMap,
+    Query(q): Query<WsQuery>,
+) -> Response {
+    if !verify_signature(&state.secret, &headers, &[]) {
+        return (StatusCode::UNAUTHORIZED, "invalid signature").into_response();
+    }
+    let filter: Option<Vec<String>> = q.events.or(q.event).map(|raw| {
+        raw.split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect()
+    });
+    let since = q.since;
+    ws.on_upgrade(move |socket| run_bridge_ws(socket, state, filter, since))
+}
+
+async fn run_bridge_ws(
+    socket: WebSocket,
+    state: Arc<BridgeState>,
+    mut filter: Option<Vec<String>>,
+    initial_since: Option<u64>,
+) {
+    let (mut tx, mut rx) = socket.split();
+    let mut sub = state.tx.subscribe();
+    let mut subscribed = true;
+    let mut last_sent_seq = 0u64;
+
+    let last_seq = state
+        .store
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .next_seq
+        .saturating_sub(1);
+    let hello = serde_json::json!({
+        "type": "hello",
+        "plugin": state.name,
+        "last_seq": last_seq,
+    });
+    if tx
+        .send(WsMessage::Text(hello.to_string().into()))
+        .await
+        .is_err()
+    {
+        return;
+    }
+
+    if let Some(since) = initial_since {
+        let backlog: Vec<CapturedEvent> = {
+            let guard = state.store.read().unwrap_or_else(|p| p.into_inner());
+            guard
+                .events
+                .iter()
+                .filter(|ev| ev.seq > since && ws_matches(ev, filter.as_deref()))
+                .cloned()
+                .collect()
+        };
+        for ev in backlog {
+            last_sent_seq = last_sent_seq.max(ev.seq);
+            let frame = ws_event_frame(&ev);
+            if tx
+                .send(WsMessage::Text(frame.to_string().into()))
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+    }
+
+    loop {
+        tokio::select! {
+            ev_res = sub.recv() => match ev_res {
+                Ok(ev) => {
+                    if !subscribed || ev.seq <= last_sent_seq || !ws_matches(&ev, filter.as_deref()) {
+                        continue;
+                    }
+                    last_sent_seq = ev.seq;
+                    let frame = ws_event_frame(&ev);
+                    if tx.send(WsMessage::Text(frame.to_string().into())).await.is_err() {
+                        break;
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(missed)) => {
+                    let warn = serde_json::json!({ "type": "warning", "code": "lagged", "missed": missed });
+                    if tx.send(WsMessage::Text(warn.to_string().into())).await.is_err() {
+                        break;
+                    }
+                }
+                Err(broadcast::error::RecvError::Closed) => break,
+            },
+            msg = rx.next() => match msg {
+                Some(Ok(WsMessage::Text(text))) => {
+                    match serde_json::from_str::<BridgeWsCommand>(&text) {
+                        Ok(BridgeWsCommand::Ping) => {
+                            let last = state.store.read().unwrap_or_else(|p| p.into_inner()).next_seq.saturating_sub(1);
+                            let pong = serde_json::json!({ "type": "pong", "last_seq": last });
+                            if tx.send(WsMessage::Text(pong.to_string().into())).await.is_err() {
+                                break;
+                            }
+                        }
+                        Ok(BridgeWsCommand::Subscribe { events, since }) => {
+                            subscribed = true;
+                            filter = (!events.is_empty()).then_some(events);
+                            let ack = serde_json::json!({ "type": "subscribed", "events": filter });
+                            if tx.send(WsMessage::Text(ack.to_string().into())).await.is_err() {
+                                break;
+                            }
+                            if let Some(s) = since {
+                                let backlog: Vec<CapturedEvent> = {
+                                    let guard = state.store.read().unwrap_or_else(|p| p.into_inner());
+                                    guard.events.iter().filter(|ev| ev.seq > s && ws_matches(ev, filter.as_deref())).cloned().collect()
+                                };
+                                for ev in backlog {
+                                    last_sent_seq = last_sent_seq.max(ev.seq);
+                                    if tx.send(WsMessage::Text(ws_event_frame(&ev).to_string().into())).await.is_err() {
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                        Ok(BridgeWsCommand::Unsubscribe) => {
+                            subscribed = false;
+                            if tx.send(WsMessage::Text(r#"{"type":"unsubscribed"}"#.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                        Ok(BridgeWsCommand::Changes { id, since, limit }) => {
+                            let (events, done, last) = {
+                                let guard = state.store.read().unwrap_or_else(|p| p.into_inner());
+                                guard.since(since, limit.clamp(1, 1000), None)
+                            };
+                            let changes: Vec<serde_json::Value> = events.iter().map(CapturedEvent::to_orthanc_change).collect();
+                            let resp = serde_json::json!({ "type": "changes", "id": id, "Changes": changes, "Done": done, "Last": last });
+                            if tx.send(WsMessage::Text(resp.to_string().into())).await.is_err() {
+                                break;
+                            }
+                        }
+                        Ok(BridgeWsCommand::History { id, since, limit, event }) => {
+                            let (events, done, last) = {
+                                let guard = state.store.read().unwrap_or_else(|p| p.into_inner());
+                                guard.since(since, limit.clamp(1, 1000), event.as_deref())
+                            };
+                            let resp = serde_json::json!({ "type": "history", "id": id, "events": events, "done": done, "last": last });
+                            if tx.send(WsMessage::Text(resp.to_string().into())).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            let err = serde_json::json!({ "type": "error", "error": format!("invalid command JSON: {e}") });
+                            if tx.send(WsMessage::Text(err.to_string().into())).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                Some(Ok(WsMessage::Ping(p))) => {
+                    if tx.send(WsMessage::Pong(p)).await.is_err() {
+                        break;
+                    }
+                }
+                Some(Ok(WsMessage::Close(_))) | None | Some(Err(_)) => break,
+                _ => {}
+            }
+        }
+    }
+}
+
+async fn handle_dynamic_hook(
+    State(st): State<Arc<BridgeState>>,
+    Path(hook): Path<String>,
+    h: HeaderMap,
+    b: Bytes,
+) -> Response {
+    let canonical = hook.replace('-', ".");
+    handle_hook(st, &canonical, h, b).await
+}
+
 fn build_router(state: Arc<BridgeState>) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/_shutdown", post(shutdown_handler))
-        .route(
-            "/hooks/instance-stored",
-            post(
-                |State(st): State<Arc<BridgeState>>, h: HeaderMap, b: Bytes| {
-                    handle_hook(st, "instance.stored", h, b)
-                },
-            ),
-        )
-        .route(
-            "/hooks/study-stable",
-            post(
-                |State(st): State<Arc<BridgeState>>, h: HeaderMap, b: Bytes| {
-                    handle_hook(st, "study.stable", h, b)
-                },
-            ),
-        )
-        .route(
-            "/hooks/study-deleted",
-            post(
-                |State(st): State<Arc<BridgeState>>, h: HeaderMap, b: Bytes| {
-                    handle_hook(st, "study.deleted", h, b)
-                },
-            ),
-        )
-        .route(
-            "/hooks/series-deleted",
-            post(
-                |State(st): State<Arc<BridgeState>>, h: HeaderMap, b: Bytes| {
-                    handle_hook(st, "series.deleted", h, b)
-                },
-            ),
-        )
-        .route(
-            "/hooks/instance-deleted",
-            post(
-                |State(st): State<Arc<BridgeState>>, h: HeaderMap, b: Bytes| {
-                    handle_hook(st, "instance.deleted", h, b)
-                },
-            ),
-        )
+        .route("/hooks/{hook}", post(handle_dynamic_hook))
         .route("/http", get(get_stats))
         .route("/http/stats", get(get_stats))
         .route("/http/changes", get(get_changes))
         .route("/http/history", get(get_history))
         .route("/http/events", get(get_events_sse))
+        .route("/http/ws", get(get_events_ws))
         .route("/http/replay", post(post_replay))
         .with_state(state)
 }

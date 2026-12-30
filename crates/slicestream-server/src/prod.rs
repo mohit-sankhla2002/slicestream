@@ -51,6 +51,8 @@ pub struct ProdState {
     pub compression: crate::compression::CompressionPolicy,
     /// Extensible plugin hook registry (`[[plugins]]`).
     pub plugins: crate::plugins::PluginRegistry,
+    /// Unified real-time lifecycle event bus (`/api/events/ws`, `/api/events/history`).
+    pub events: crate::events::EventBus,
     /// DIMSE configuration (`[dimse]`), used by outbound SCU endpoints (`/api/peers/*`).
     pub dimse: slicestream_dimse::ScpConfig,
 }
@@ -113,6 +115,7 @@ impl ProdState {
                 shutdown,
                 api_base_url,
             ),
+            events: crate::events::EventBus::new(),
             dimse: config.dimse.clone(),
         })
     }

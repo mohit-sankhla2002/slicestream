@@ -8,7 +8,13 @@ import unittest
 import urllib.error
 import urllib.request
 
-from slicestream_plugin import SliceStreamPlugin, sign_payload, verify_signature
+from slicestream_plugin import (
+    ALL_EVENTS,
+    SliceStreamPlugin,
+    SliceStreamWebSocketClient,
+    sign_payload,
+    verify_signature,
+)
 
 
 class TestPythonPluginSdk(unittest.TestCase):
@@ -109,6 +115,60 @@ class TestPythonPluginSdk(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+    def test_new_events_and_websocket_url_builder(self) -> None:
+        self.assertIn("study.anonymized", ALL_EVENTS)
+        self.assertIn("routing.completed", ALL_EVENTS)
+        self.assertIn("archive.completed", ALL_EVENTS)
+        self.assertEqual(len(ALL_EVENTS), 11)
+
+        secret = "ev-secret"
+        plugin = SliceStreamPlugin(name="ev-test", secret=secret)
+        captured: list[tuple[str, dict]] = []
+
+        @plugin.on_study_anonymized
+        def on_anon(data: dict) -> None:
+            captured.append(("study.anonymized", data))
+
+        @plugin.on_event("*")
+        def on_any(name: str, data: dict) -> None:
+            captured.append((name, data))
+
+        server = plugin.make_server(host="127.0.0.1", port=0)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            for path, ev in [
+                ("/hooks/study-anonymized", "study.anonymized"),
+                ("/hooks/routing-completed", "routing.completed"),
+            ]:
+                raw = json.dumps({"event": ev, "data": {"id": "42"}}).encode()
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}{path}",
+                    data=raw,
+                    method="POST",
+                    headers={
+                        "Content-Type": "application/json",
+                        "X-Slicestream-Signature": sign_payload(secret, raw),
+                    },
+                )
+                with urllib.request.urlopen(req) as resp:
+                    self.assertEqual(resp.status, 200)
+            self.assertEqual([c[0] for c in captured], ["study.anonymized", "routing.completed"])
+        finally:
+            server.shutdown()
+            server.server_close()
+
+        ws = SliceStreamWebSocketClient(
+            "http://localhost:8080",
+            since=10,
+            events=["instance.stored", "study.anonymized"],
+            study_uid="1.2.3",
+        )
+        self.assertTrue(ws.url.startswith("ws://localhost:8080/api/events/ws?"))
+        self.assertIn("since=10", ws.url)
+        self.assertIn("study_uid=1.2.3", ws.url)
 
 
 if __name__ == "__main__":

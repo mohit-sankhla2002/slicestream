@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <groupId>io.slicestream</groupId>
+    <artifactId>slicestream-plugin-sdk</artifactId>
+    <version>0.1.0</version>
+    <packaging>jar</packaging>
+
+    <name>SliceStream Java Plugin &amp; WebSocket SDK</name>
+    <description>Zero-dependency JDK 11+ SDK for SliceStream exec/http plugins and full-access WebSocket clients.</description>
+
+    <properties>
+        <maven.compiler.release>11</maven.compiler.release>
+        <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+    </properties>
+
+    <!-- Zero external runtime dependencies: uses JDK 11+ HttpServer, java.net.http.WebSocket, and javax.crypto.Mac -->
+</project>

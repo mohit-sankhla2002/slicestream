@@ -18,18 +18,23 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, bail};
 use axum::Json;
 use axum::body::Body;
-use axum::extract::{Path, Request, State};
-use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
+use axum::extract::ws::{Message as AxumWsMessage, WebSocket as AxumWebSocket, WebSocketUpgrade};
+use axum::extract::{FromRequestParts, Path, Request, State};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use futures_util::future::join_all;
+use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use slicestream_store::{DeleteScope, DeletedEvent, Ingestor, StoredEvent, StudyStableEvent};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
+use tokio_tungstenite::tungstenite::Message as TungMessage;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_util::sync::CancellationToken;
 
 use crate::AppState;
+use crate::events::{ALL_EVENTS, EventBus, ServerEvent};
 use crate::prod::Principal;
 use crate::webhooks::sign_payload;
 
@@ -43,20 +48,38 @@ pub const HOOK_STUDY_DELETED: &str = "study.deleted";
 pub const HOOK_SERIES_DELETED: &str = "series.deleted";
 /// Hook fired when an instance is deleted.
 pub const HOOK_INSTANCE_DELETED: &str = "instance.deleted";
+/// Hook fired when a study is anonymized via `POST /api/studies/{study}/anonymize`.
+pub const HOOK_STUDY_ANONYMIZED: &str = "study.anonymized";
+/// Hook fired when a study is modified via `POST /api/studies/{study}/modify`.
+pub const HOOK_STUDY_MODIFIED: &str = "study.modified";
+/// Hook fired when an auto-routing job finishes successfully.
+pub const HOOK_ROUTING_COMPLETED: &str = "routing.completed";
+/// Hook fired when an auto-routing job exhausts retries and fails.
+pub const HOOK_ROUTING_FAILED: &str = "routing.failed";
+/// Hook fired when an archive upload job completes.
+pub const HOOK_ARCHIVE_COMPLETED: &str = "archive.completed";
+/// Hook fired when an archive upload job fails or is aborted.
+pub const HOOK_ARCHIVE_FAILED: &str = "archive.failed";
 /// Synchronous pre-ingest validation / QA filter hook.
 pub const HOOK_INSTANCE_BEFORE_STORE: &str = "instance.before_store";
 /// Hook queried to decide outbound routing destinations for a DICOM object.
 pub const HOOK_ROUTE_DECIDE: &str = "route.decide";
-/// Hook enabling HTTP forwarding on `ANY /api/plugins/{name}/{*path}`.
+/// Hook enabling HTTP and WebSocket forwarding on `ANY /api/plugins/{name}/{*path}`.
 pub const HOOK_HTTP: &str = "http";
 
 /// Every hook name recognized in `[[plugins]]` and `plugin.toml`.
-pub const KNOWN_HOOKS: [&str; 8] = [
+pub const KNOWN_HOOKS: [&str; 14] = [
     HOOK_INSTANCE_STORED,
     HOOK_STUDY_STABLE,
     HOOK_STUDY_DELETED,
     HOOK_SERIES_DELETED,
     HOOK_INSTANCE_DELETED,
+    HOOK_STUDY_ANONYMIZED,
+    HOOK_STUDY_MODIFIED,
+    HOOK_ROUTING_COMPLETED,
+    HOOK_ROUTING_FAILED,
+    HOOK_ARCHIVE_COMPLETED,
+    HOOK_ARCHIVE_FAILED,
     HOOK_INSTANCE_BEFORE_STORE,
     HOOK_ROUTE_DECIDE,
     HOOK_HTTP,
@@ -375,6 +398,16 @@ pub struct RouteMeta {
     pub source: Option<String>,
 }
 
+/// Upstream WebSocket connection target returned by [`Plugin::ws_target`]
+/// when a plugin supports bidirectional WebSocket tunneling over
+/// `GET /api/plugins/{name}/{*path}`.
+#[derive(Debug, Clone)]
+pub struct PluginWsTarget {
+    pub url: String,
+    pub secret: Option<String>,
+    pub custom_headers: Vec<(HeaderName, HeaderValue)>,
+}
+
 /// Extension trait implemented by in-process Rust plugins, [`HttpPlugin`],
 /// [`crate::plugin_exec::ExecPlugin`], and [`crate::plugin_wasm::WasmPlugin`].
 pub trait Plugin: Send + Sync {
@@ -410,6 +443,90 @@ pub trait Plugin: Send + Sync {
     /// Invoked when a study, series, or instance is deleted.
     fn on_deleted<'a>(&'a self, _event: &'a DeletedEvent) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async { Ok(()) })
+    }
+
+    /// Generic lifecycle hook for newer events (`study.anonymized`, `study.modified`,
+    /// `routing.completed`, `routing.failed`, `archive.completed`, `archive.failed`,
+    /// and enriched JSON events).
+    fn on_event<'a>(
+        &'a self,
+        _event: &'a str,
+        _data: &'a serde_json::Value,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Unified dispatch entry point invoked by the [`EventBus`] plugin worker.
+    ///
+    /// Default implementation routes the 5 original store events to the typed
+    /// trait methods (preserving compatibility with in-process Rust and WASM
+    /// plugins) and routes all newer events to [`Self::on_event`].
+    fn on_server_event<'a>(&'a self, event: &'a ServerEvent) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            match event.event.as_str() {
+                HOOK_INSTANCE_STORED => {
+                    let stored = StoredEvent {
+                        series_instance_uid: event
+                            .data
+                            .get("series_instance_uid")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("")
+                            .to_owned(),
+                        sop_instance_uid: event
+                            .data
+                            .get("sop_instance_uid")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("")
+                            .to_owned(),
+                    };
+                    self.on_instance_stored(&stored).await
+                }
+                HOOK_STUDY_STABLE => {
+                    let s = |k: &str| {
+                        event
+                            .data
+                            .get(k)
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned)
+                    };
+                    let stable = StudyStableEvent {
+                        study_instance_uid: s("study_instance_uid").unwrap_or_default(),
+                        patient_id: s("patient_id").unwrap_or_default(),
+                        patient_name: s("patient_name"),
+                        study_date: s("study_date"),
+                        study_description: s("study_description"),
+                        series_count: event
+                            .data
+                            .get("series_count")
+                            .and_then(serde_json::Value::as_i64)
+                            .unwrap_or(0),
+                        instance_count: event
+                            .data
+                            .get("instance_count")
+                            .and_then(serde_json::Value::as_i64)
+                            .unwrap_or(0),
+                        stable_at: s("stable_at").unwrap_or_default(),
+                    };
+                    self.on_study_stable(&stable).await
+                }
+                HOOK_STUDY_DELETED | HOOK_SERIES_DELETED | HOOK_INSTANCE_DELETED => {
+                    let deleted: DeletedEvent = serde_json::from_value(event.data.clone())
+                        .map_err(|e| format!("deserialize deleted event: {e}"))?;
+                    self.on_deleted(&deleted).await
+                }
+                other => self.on_event(other, &event.data).await,
+            }
+        })
+    }
+
+    /// Resolve an upstream WebSocket URL when a caller upgrades
+    /// `GET /api/plugins/{name}/{*path}` with `Upgrade: websocket`.
+    fn ws_target<'a>(
+        &'a self,
+        _subpath: &'a str,
+        _query: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Option<PluginWsTarget>, String>> {
+        Box::pin(async { Ok(None) })
     }
 
     /// Synchronous pre-ingest filter/QA hook.
@@ -513,8 +630,8 @@ impl HttpPlugin {
 
     async fn post_hook_json(
         &self,
-        hook: &'static str,
-        endpoint_suffix: &'static str,
+        hook: &str,
+        endpoint_suffix: &str,
         data: serde_json::Value,
     ) -> Result<reqwest::Response, String> {
         let timestamp = SystemTime::now()
@@ -662,6 +779,58 @@ impl Plugin for HttpPlugin {
                 serde_json::to_value(event).map_err(|e| format!("serialize deleted event: {e}"))?;
             self.post_hook_json(hook, suffix, data).await?;
             Ok(())
+        })
+    }
+
+    fn on_event<'a>(
+        &'a self,
+        event: &'a str,
+        data: &'a serde_json::Value,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            let suffix = format!("/hooks/{}", event.replace('.', "-"));
+            self.post_hook_json(event, &suffix, data.clone()).await?;
+            Ok(())
+        })
+    }
+
+    fn on_server_event<'a>(&'a self, event: &'a ServerEvent) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move { self.on_event(&event.event, &event.data).await })
+    }
+
+    fn ws_target<'a>(
+        &'a self,
+        subpath: &'a str,
+        query: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Option<PluginWsTarget>, String>> {
+        Box::pin(async move {
+            let ws_base = if let Some(rest) = self.base_url.strip_prefix("https://") {
+                format!("wss://{rest}")
+            } else if let Some(rest) = self.base_url.strip_prefix("http://") {
+                format!("ws://{rest}")
+            } else {
+                return Err(format!(
+                    "plugin {:?} base URL {:?} cannot be upgraded to WebSocket",
+                    self.name, self.base_url
+                ));
+            };
+            let trimmed = subpath.trim_start_matches('/');
+            let mut url = if trimmed.is_empty() {
+                format!("{ws_base}/http")
+            } else {
+                format!("{ws_base}/http/{trimmed}")
+            };
+            if let Some(q) = query
+                && !q.is_empty()
+            {
+                url.push('?');
+                url.push_str(q);
+            }
+            Ok(Some(PluginWsTarget {
+                url,
+                secret: self.secret.clone(),
+                custom_headers: self.custom_headers.clone(),
+            }))
         })
     }
 
@@ -879,6 +1048,8 @@ pub struct PluginStats {
     pub study_stable_err: AtomicU64,
     pub deleted_ok: AtomicU64,
     pub deleted_err: AtomicU64,
+    pub other_events_ok: AtomicU64,
+    pub other_events_err: AtomicU64,
     pub before_store_ok: AtomicU64,
     pub before_store_rejected: AtomicU64,
     pub before_store_err: AtomicU64,
@@ -901,6 +1072,10 @@ pub struct PluginStatsSnapshot {
     #[serde(default)]
     pub deleted_err: u64,
     #[serde(default)]
+    pub other_events_ok: u64,
+    #[serde(default)]
+    pub other_events_err: u64,
+    #[serde(default)]
     pub before_store_ok: u64,
     #[serde(default)]
     pub before_store_rejected: u64,
@@ -922,6 +1097,8 @@ impl PluginStats {
             study_stable_err: self.study_stable_err.load(Ordering::Relaxed),
             deleted_ok: self.deleted_ok.load(Ordering::Relaxed),
             deleted_err: self.deleted_err.load(Ordering::Relaxed),
+            other_events_ok: self.other_events_ok.load(Ordering::Relaxed),
+            other_events_err: self.other_events_err.load(Ordering::Relaxed),
             before_store_ok: self.before_store_ok.load(Ordering::Relaxed),
             before_store_rejected: self.before_store_rejected.load(Ordering::Relaxed),
             before_store_err: self.before_store_err.load(Ordering::Relaxed),
@@ -1321,8 +1498,8 @@ impl PluginRegistry {
         Ok(out)
     }
 
-    /// Forward an HTTP request to plugin `name` if it is registered and exposes
-    /// the `"http"` hook.
+    /// Forward an HTTP or WebSocket upgrade request to plugin `name` if it is
+    /// registered and exposes the `"http"` hook.
     pub async fn handle_http(&self, name: &str, subpath: &str, req: Request) -> Response {
         let Some(entry) = self.lookup(name) else {
             return StatusCode::NOT_FOUND.into_response();
@@ -1331,11 +1508,265 @@ impl PluginRegistry {
             return (StatusCode::NOT_FOUND, "plugin does not expose an http hook").into_response();
         }
         entry.stats.http_requests.fetch_add(1, Ordering::Relaxed);
+        if is_websocket_upgrade(req.headers(), req.method()) {
+            let resp = self.handle_websocket(&entry, subpath, req).await;
+            if resp.status().is_server_error() {
+                entry.stats.http_errors.fetch_add(1, Ordering::Relaxed);
+            }
+            return resp;
+        }
         let resp = entry.plugin.handle_http(subpath, req).await;
         if resp.status().is_server_error() {
             entry.stats.http_errors.fetch_add(1, Ordering::Relaxed);
         }
         resp
+    }
+
+    async fn handle_websocket(
+        &self,
+        entry: &RegisteredPlugin,
+        subpath: &str,
+        req: Request,
+    ) -> Response {
+        let (mut parts, _body) = req.into_parts();
+        let ws = match WebSocketUpgrade::from_request_parts(&mut parts, &()).await {
+            Ok(ws) => ws,
+            Err(err) => return err.into_response(),
+        };
+        let target = match entry.plugin.ws_target(subpath, parts.uri.query()).await {
+            Ok(Some(t)) => t,
+            Ok(None) => {
+                return (
+                    StatusCode::NOT_IMPLEMENTED,
+                    "plugin does not support WebSocket tunneling",
+                )
+                    .into_response();
+            }
+            Err(msg) => return (StatusCode::SERVICE_UNAVAILABLE, msg).into_response(),
+        };
+
+        let mut upstream_req = match target.url.as_str().into_client_request() {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!(plugin = %entry.plugin.name(), error = %e, "invalid plugin WS URL");
+                return (StatusCode::BAD_GATEWAY, "invalid plugin WebSocket target")
+                    .into_response();
+            }
+        };
+        for (name, value) in &target.custom_headers {
+            upstream_req.headers_mut().insert(name, value.clone());
+        }
+        if let Ok(v) = HeaderValue::from_str(entry.plugin.name()) {
+            upstream_req
+                .headers_mut()
+                .insert(HeaderName::from_static("x-slicestream-plugin"), v);
+        }
+        upstream_req.headers_mut().insert(
+            HeaderName::from_static("x-slicestream-hook"),
+            HeaderValue::from_static(HOOK_HTTP),
+        );
+        if let Some(p) = parts.extensions.get::<Principal>() {
+            if let Ok(v) = HeaderValue::from_str(&p.subject) {
+                upstream_req
+                    .headers_mut()
+                    .insert(HeaderName::from_static("x-slicestream-subject"), v);
+            }
+            if !p.roles.is_empty()
+                && let Ok(v) = HeaderValue::from_str(&p.roles.join(","))
+            {
+                upstream_req
+                    .headers_mut()
+                    .insert(HeaderName::from_static("x-slicestream-roles"), v);
+            }
+        }
+        if let Some(secret) = target.secret.as_deref()
+            && let Ok(v) = HeaderValue::from_str(&sign_payload(secret, b""))
+        {
+            upstream_req
+                .headers_mut()
+                .insert(HeaderName::from_static("x-slicestream-signature"), v);
+        }
+
+        let connect_res = tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio_tungstenite::connect_async(upstream_req),
+        )
+        .await;
+        let upstream_ws = match connect_res {
+            Ok(Ok((socket, _resp))) => socket,
+            Ok(Err(e)) => {
+                tracing::warn!(
+                    plugin = %entry.plugin.name(),
+                    error = %e,
+                    "plugin upstream WebSocket connect failed"
+                );
+                return (StatusCode::BAD_GATEWAY, "plugin WebSocket upstream error")
+                    .into_response();
+            }
+            Err(_) => {
+                tracing::warn!(
+                    plugin = %entry.plugin.name(),
+                    "plugin upstream WebSocket connect timed out"
+                );
+                return (StatusCode::GATEWAY_TIMEOUT, "plugin WebSocket timed out").into_response();
+            }
+        };
+
+        ws.on_upgrade(move |client_ws| bridge_websockets(client_ws, upstream_ws))
+    }
+
+    /// Subscribe to the unified [`EventBus`] synchronously and spawn per-plugin
+    /// background workers delivering all 11 canonical lifecycle events.
+    pub fn spawn_event_worker_with_bus(
+        &self,
+        events: EventBus,
+        shutdown: CancellationToken,
+    ) -> Option<JoinHandle<()>> {
+        let subscribers: Vec<RegisteredPlugin> = self
+            .snapshot_entries()
+            .into_iter()
+            .filter(|e| ALL_EVENTS.iter().any(|h| e.has_hook(h)))
+            .collect();
+        if subscribers.is_empty() {
+            return None;
+        }
+
+        let mut rx = events.subscribe();
+        Some(tokio::spawn(async move {
+            let mut workers = Vec::with_capacity(subscribers.len());
+            let mut handles = Vec::with_capacity(subscribers.len());
+            for entry in subscribers {
+                let (tx, mut erx) = mpsc::channel::<ServerEvent>(PLUGIN_QUEUE_CAP);
+                let worker_entry = entry.clone();
+                let handle = tokio::spawn(async move {
+                    while let Some(ev) = erx.recv().await {
+                        let res = worker_entry.plugin.on_server_event(&ev).await;
+                        match (ev.event.as_str(), res) {
+                            (HOOK_INSTANCE_STORED, Ok(())) => {
+                                worker_entry
+                                    .stats
+                                    .instance_stored_ok
+                                    .fetch_add(1, Ordering::Relaxed);
+                            }
+                            (HOOK_INSTANCE_STORED, Err(err)) => {
+                                worker_entry
+                                    .stats
+                                    .instance_stored_err
+                                    .fetch_add(1, Ordering::Relaxed);
+                                tracing::warn!(
+                                    plugin = %worker_entry.plugin.name(),
+                                    hook = HOOK_INSTANCE_STORED,
+                                    error = %err,
+                                    "plugin hook failed"
+                                );
+                            }
+                            (HOOK_STUDY_STABLE, Ok(())) => {
+                                worker_entry
+                                    .stats
+                                    .study_stable_ok
+                                    .fetch_add(1, Ordering::Relaxed);
+                            }
+                            (HOOK_STUDY_STABLE, Err(err)) => {
+                                worker_entry
+                                    .stats
+                                    .study_stable_err
+                                    .fetch_add(1, Ordering::Relaxed);
+                                tracing::warn!(
+                                    plugin = %worker_entry.plugin.name(),
+                                    hook = HOOK_STUDY_STABLE,
+                                    error = %err,
+                                    "plugin hook failed"
+                                );
+                            }
+                            (
+                                HOOK_STUDY_DELETED | HOOK_SERIES_DELETED | HOOK_INSTANCE_DELETED,
+                                Ok(()),
+                            ) => {
+                                worker_entry
+                                    .stats
+                                    .deleted_ok
+                                    .fetch_add(1, Ordering::Relaxed);
+                            }
+                            (
+                                hook @ (HOOK_STUDY_DELETED
+                                | HOOK_SERIES_DELETED
+                                | HOOK_INSTANCE_DELETED),
+                                Err(err),
+                            ) => {
+                                worker_entry
+                                    .stats
+                                    .deleted_err
+                                    .fetch_add(1, Ordering::Relaxed);
+                                tracing::warn!(
+                                    plugin = %worker_entry.plugin.name(),
+                                    hook,
+                                    error = %err,
+                                    "plugin delete hook failed"
+                                );
+                            }
+                            (_, Ok(())) => {
+                                worker_entry
+                                    .stats
+                                    .other_events_ok
+                                    .fetch_add(1, Ordering::Relaxed);
+                            }
+                            (hook, Err(err)) => {
+                                worker_entry
+                                    .stats
+                                    .other_events_err
+                                    .fetch_add(1, Ordering::Relaxed);
+                                tracing::warn!(
+                                    plugin = %worker_entry.plugin.name(),
+                                    hook,
+                                    error = %err,
+                                    "plugin lifecycle hook failed"
+                                );
+                            }
+                        }
+                    }
+                });
+                workers.push((entry, tx));
+                handles.push(handle);
+            }
+
+            loop {
+                tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    res = rx.recv() => match res {
+                        Ok(ev) => {
+                            for (entry, tx) in &workers {
+                                if entry.has_hook(&ev.event)
+                                    && let Err(err) = tx.try_send(ev.clone())
+                                {
+                                    entry.stats.events_dropped.fetch_add(1, Ordering::Relaxed);
+                                    tracing::warn!(
+                                        plugin = %entry.plugin.name(),
+                                        hook = %ev.event,
+                                        error = %err,
+                                        "dropping plugin event"
+                                    );
+                                }
+                            }
+                        }
+                        Err(RecvError::Lagged(n)) => {
+                            tracing::warn!(missed = n, "plugin event bus dispatcher lagged");
+                        }
+                        Err(RecvError::Closed) => break,
+                    }
+                }
+            }
+
+            drop(workers);
+            if tokio::time::timeout(DRAIN_TIMEOUT, join_all(&mut handles))
+                .await
+                .is_err()
+            {
+                tracing::warn!("plugin event drain grace period over; aborting remaining tasks");
+                for h in handles {
+                    h.abort();
+                }
+            }
+        }))
     }
 
     /// Subscribe to `ingestor.subscribe()`, `ingestor.subscribe_local_stable()`,
@@ -1583,6 +2014,92 @@ pub async fn forward_plugin_http(
     req: Request,
 ) -> Response {
     state.prod.plugins.handle_http(&name, &path, req).await
+}
+
+fn is_websocket_upgrade(headers: &HeaderMap, method: &Method) -> bool {
+    if *method != Method::GET {
+        return false;
+    }
+    let upgrade_ws = headers
+        .get(header::UPGRADE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+    let conn_upgrade = headers
+        .get(header::CONNECTION)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            v.split(',')
+                .any(|t| t.trim().eq_ignore_ascii_case("upgrade"))
+        });
+    upgrade_ws && conn_upgrade
+}
+
+async fn bridge_websockets(
+    client_ws: AxumWebSocket,
+    upstream_ws: tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+) {
+    let (mut client_tx, mut client_rx) = client_ws.split();
+    let (mut up_tx, mut up_rx) = upstream_ws.split();
+
+    loop {
+        tokio::select! {
+            c = client_rx.next() => match c {
+                Some(Ok(AxumWsMessage::Text(t))) => {
+                    if up_tx.send(TungMessage::Text(t.as_str().into())).await.is_err() {
+                        break;
+                    }
+                }
+                Some(Ok(AxumWsMessage::Binary(b))) => {
+                    if up_tx.send(TungMessage::Binary(b)).await.is_err() {
+                        break;
+                    }
+                }
+                Some(Ok(AxumWsMessage::Ping(p))) => {
+                    if up_tx.send(TungMessage::Ping(p)).await.is_err() {
+                        break;
+                    }
+                }
+                Some(Ok(AxumWsMessage::Pong(p))) => {
+                    if up_tx.send(TungMessage::Pong(p)).await.is_err() {
+                        break;
+                    }
+                }
+                Some(Ok(AxumWsMessage::Close(_))) | None | Some(Err(_)) => {
+                    let _ = up_tx.send(TungMessage::Close(None)).await;
+                    break;
+                }
+            },
+            u = up_rx.next() => match u {
+                Some(Ok(TungMessage::Text(t))) => {
+                    if client_tx.send(AxumWsMessage::Text(t.as_str().into())).await.is_err() {
+                        break;
+                    }
+                }
+                Some(Ok(TungMessage::Binary(b))) => {
+                    if client_tx.send(AxumWsMessage::Binary(b)).await.is_err() {
+                        break;
+                    }
+                }
+                Some(Ok(TungMessage::Ping(p))) => {
+                    if client_tx.send(AxumWsMessage::Ping(p)).await.is_err() {
+                        break;
+                    }
+                }
+                Some(Ok(TungMessage::Pong(p))) => {
+                    if client_tx.send(AxumWsMessage::Pong(p)).await.is_err() {
+                        break;
+                    }
+                }
+                Some(Ok(TungMessage::Close(_))) | None | Some(Err(_)) => {
+                    let _ = client_tx.send(AxumWsMessage::Close(None)).await;
+                    break;
+                }
+                Some(Ok(TungMessage::Frame(_))) => {}
+            }
+        }
+    }
 }
 
 #[cfg(test)]

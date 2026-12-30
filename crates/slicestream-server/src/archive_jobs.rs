@@ -28,6 +28,7 @@ use crate::archive_ingest::{
     process_upload,
 };
 use crate::config::ArchivesConfig;
+use crate::events::EventBus;
 use crate::stow::{authorized, remote_addr, unauthorized};
 
 /// Entry results kept per job (newest last).
@@ -45,6 +46,7 @@ pub struct ArchiveJobs {
     running: Arc<Semaphore>,
     inner: Mutex<Inner>,
     tasks: TaskTracker,
+    events: EventBus,
     shutdown: CancellationToken,
 }
 
@@ -137,12 +139,24 @@ impl ArchiveJobs {
         cfg: ArchivesConfig,
         shutdown: CancellationToken,
     ) -> Arc<Self> {
+        Self::new_with_events(ingestor, cfg, EventBus::new(), shutdown)
+    }
+
+    /// Construct an archive job manager that publishes `archive.completed` and
+    /// `archive.failed` events onto `events`.
+    pub fn new_with_events(
+        ingestor: Arc<Ingestor>,
+        cfg: ArchivesConfig,
+        events: EventBus,
+        shutdown: CancellationToken,
+    ) -> Arc<Self> {
         Arc::new(Self {
             ingestor,
             running: Arc::new(Semaphore::new(cfg.max_concurrent_jobs.max(1))),
             cfg,
             inner: Mutex::new(Inner::default()),
             tasks: TaskTracker::new(),
+            events,
             shutdown,
         })
     }
@@ -198,14 +212,20 @@ impl ArchiveJobs {
         let jobs = Arc::clone(self);
         let job_id = id.clone();
         self.tasks.spawn(async move {
-            jobs.run(&job, file, remote).await;
+            jobs.run(&job_id, &job, file, remote).await;
             jobs.finished(job_id);
             drop(slot);
         });
         id
     }
 
-    async fn run(&self, job: &Arc<Job>, file: SpooledBlob, remote: Option<SocketAddr>) {
+    async fn run(
+        &self,
+        job_id: &str,
+        job: &Arc<Job>,
+        file: SpooledBlob,
+        remote: Option<SocketAddr>,
+    ) {
         let permit = tokio::select! {
             biased;
             _ = self.shutdown.cancelled() => None,
@@ -224,6 +244,16 @@ impl ArchiveJobs {
             let mut s = job.state();
             s.status = "aborted";
             s.reason = Some(SHUTDOWN_REASON.to_owned());
+            self.events.publish(
+                "archive.failed",
+                json!({
+                    "job_id": job_id,
+                    "upload_id": job.upload_id,
+                    "name": job.name,
+                    "status": "aborted",
+                    "reason": SHUTDOWN_REASON,
+                }),
+            );
             return;
         };
         job.state().status = "running";
@@ -243,6 +273,24 @@ impl ArchiveJobs {
             status = out.status,
             reason = out.reason.as_deref().unwrap_or(""),
             "archive upload finished"
+        );
+        let event_name = if out.status == "done" {
+            "archive.completed"
+        } else {
+            "archive.failed"
+        };
+        self.events.publish(
+            event_name,
+            json!({
+                "job_id": job_id,
+                "upload_id": out.upload_id,
+                "name": job.name,
+                "status": out.status,
+                "reason": out.reason,
+                "counts": out.counts,
+                "entries_seen": out.entries_seen,
+                "bytes_expanded": out.bytes_expanded,
+            }),
         );
         let mut s = job.state();
         s.status = out.status;

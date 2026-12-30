@@ -609,6 +609,12 @@
                 "study.deleted",
                 "series.deleted",
                 "instance.deleted",
+                "study.anonymized",
+                "study.modified",
+                "routing.completed",
+                "routing.failed",
+                "archive.completed",
+                "archive.failed",
                 "instance.before_store",
                 "route.decide",
                 "http"
@@ -736,6 +742,77 @@
           "uid",
           "sliceCount",
           "first"
+        ],
+        "type": "object"
+      },
+      "ServerEvent": {
+        "properties": {
+          "data": {
+            "type": "object"
+          },
+          "event": {
+            "enum": [
+              "instance.stored",
+              "study.stable",
+              "study.deleted",
+              "series.deleted",
+              "instance.deleted",
+              "study.anonymized",
+              "study.modified",
+              "routing.completed",
+              "routing.failed",
+              "archive.completed",
+              "archive.failed"
+            ],
+            "type": "string"
+          },
+          "orthanc": {
+            "properties": {
+              "ChangeType": {
+                "type": "string"
+              },
+              "Date": {
+                "type": "string"
+              },
+              "ID": {
+                "type": "string"
+              },
+              "Path": {
+                "type": "string"
+              },
+              "ResourceType": {
+                "type": "string"
+              },
+              "Seq": {
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "Seq",
+              "ChangeType",
+              "ResourceType",
+              "ID",
+              "Path",
+              "Date"
+            ],
+            "type": "object"
+          },
+          "seq": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "timestamp": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "seq",
+          "event",
+          "timestamp",
+          "orthanc",
+          "data"
         ],
         "type": "object"
       },
@@ -1056,6 +1133,93 @@
         ]
       }
     },
+    "/api/events/history": {
+      "get": {
+        "parameters": [
+          {
+            "description": "Return events strictly after this sequence number (default 0).",
+            "in": "query",
+            "name": "since",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Maximum events to return (default 100).",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "maximum": 1000,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Optional comma-separated event filter.",
+            "in": "query",
+            "name": "event",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Optional StudyInstanceUID filter.",
+            "in": "query",
+            "name": "study_uid",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "done": {
+                      "type": "boolean"
+                    },
+                    "events": {
+                      "items": {
+                        "$ref": "#/components/schemas/ServerEvent"
+                      },
+                      "type": "array"
+                    },
+                    "last": {
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "events",
+                    "done",
+                    "last"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Buffered SliceStream events."
+          }
+        },
+        "security": [
+          {},
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Query buffered SliceStream lifecycle events with sequence pagination and event/study filtering.",
+        "tags": [
+          "Events & WebSockets"
+        ]
+      }
+    },
     "/api/events/studies": {
       "get": {
         "responses": {
@@ -1073,6 +1237,67 @@
         "summary": "Server-Sent Events stream of study stability transitions (event: study_stable).",
         "tags": [
           "Studies"
+        ]
+      }
+    },
+    "/api/events/ws": {
+      "get": {
+        "parameters": [
+          {
+            "description": "Replay buffered events strictly after this sequence number on connect.",
+            "in": "query",
+            "name": "since",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Comma-separated list of event names to subscribe to (default: all).",
+            "in": "query",
+            "name": "events",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Filter events to a single StudyInstanceUID.",
+            "in": "query",
+            "name": "study_uid",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Bearer token query parameter for browser WebSocket clients when [auth] is enabled.",
+            "in": "query",
+            "name": "access_token",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "101": {
+            "description": "WebSocket upgrade accepted."
+          },
+          "401": {
+            "description": "Missing or invalid Bearer token when [auth] is enabled."
+          }
+        },
+        "security": [
+          {},
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Full-duplex WebSocket gateway for all 11 real-time SliceStream lifecycle events (with ?since= replay and live subscribe) plus full-access RBAC-enforced API RPC (op: request).",
+        "tags": [
+          "Events & WebSockets"
         ]
       }
     },

@@ -29,9 +29,10 @@ use tokio::process::{Child, Command};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
+use crate::events::ServerEvent;
 use crate::plugins::{
     BeforeStoreDecision, BeforeStoreMeta, BoxFuture, HttpPlugin, Plugin, PluginConfig,
-    PluginHealth, PluginKind, RestartPolicy, RouteMeta,
+    PluginHealth, PluginKind, PluginWsTarget, RestartPolicy, RouteMeta,
 };
 use crate::webhooks::sign_payload;
 
@@ -461,6 +462,35 @@ impl Plugin for ExecPlugin {
         Box::pin(async move {
             let http = self.active_http().await?;
             http.on_deleted(event).await
+        })
+    }
+
+    fn on_event<'a>(
+        &'a self,
+        event: &'a str,
+        data: &'a serde_json::Value,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            let http = self.active_http().await?;
+            http.on_event(event, data).await
+        })
+    }
+
+    fn on_server_event<'a>(&'a self, event: &'a ServerEvent) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            let http = self.active_http().await?;
+            http.on_server_event(event).await
+        })
+    }
+
+    fn ws_target<'a>(
+        &'a self,
+        subpath: &'a str,
+        query: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Option<PluginWsTarget>, String>> {
+        Box::pin(async move {
+            let http = self.active_http().await?;
+            http.ws_target(subpath, query).await
         })
     }
 

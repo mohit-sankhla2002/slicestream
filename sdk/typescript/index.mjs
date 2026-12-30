@@ -1,6 +1,21 @@
 import crypto from "node:crypto";
 import http from "node:http";
 
+/** All 11 canonical lifecycle events published by SliceStream. */
+export const ALL_EVENTS = Object.freeze([
+  "instance.stored",
+  "study.stable",
+  "study.deleted",
+  "series.deleted",
+  "instance.deleted",
+  "study.anonymized",
+  "study.modified",
+  "routing.completed",
+  "routing.failed",
+  "archive.completed",
+  "archive.failed",
+]);
+
 /**
  * Compute `sha256=<hex>` matching SliceStream's `X-Slicestream-Signature` header.
  * @param {string} secret
@@ -38,6 +53,7 @@ export class SliceStreamPlugin {
    */
   constructor(opts = {}) {
     this.name = opts.name || process.env.SLICESTREAM_PLUGIN_NAME || "ts-plugin";
+    this.apiUrl = process.env.SLICESTREAM_API_URL || "http://127.0.0.1:8080";
     this.secret =
       opts.secret !== undefined
         ? opts.secret
@@ -54,8 +70,20 @@ export class SliceStreamPlugin {
     }
     /** @type {Map<string, Function>} */
     this._hooks = new Map();
+    /** @type {Function | null} */
+    this._wildcardHandler = null;
     /** @type {Map<string, Function>} */
     this._routes = new Map();
+  }
+
+  /** Register a handler for any canonical event name (e.g. `study.anonymized` or `*`). */
+  onEvent(eventName, fn) {
+    if (eventName === "*") {
+      this._wildcardHandler = fn;
+    } else {
+      this._hooks.set(`/hooks/${String(eventName).replaceAll(".", "-")}`, fn);
+    }
+    return this;
   }
 
   onInstanceStored(fn) {
@@ -72,6 +100,36 @@ export class SliceStreamPlugin {
     this._hooks.set("/hooks/study-deleted", fn);
     this._hooks.set("/hooks/series-deleted", fn);
     this._hooks.set("/hooks/instance-deleted", fn);
+    return this;
+  }
+
+  onStudyAnonymized(fn) {
+    this._hooks.set("/hooks/study-anonymized", fn);
+    return this;
+  }
+
+  onStudyModified(fn) {
+    this._hooks.set("/hooks/study-modified", fn);
+    return this;
+  }
+
+  onRoutingCompleted(fn) {
+    this._hooks.set("/hooks/routing-completed", fn);
+    return this;
+  }
+
+  onRoutingFailed(fn) {
+    this._hooks.set("/hooks/routing-failed", fn);
+    return this;
+  }
+
+  onArchiveCompleted(fn) {
+    this._hooks.set("/hooks/archive-completed", fn);
+    return this;
+  }
+
+  onArchiveFailed(fn) {
+    this._hooks.set("/hooks/archive-failed", fn);
     return this;
   }
 
@@ -125,21 +183,28 @@ export class SliceStreamPlugin {
         return;
       }
 
-      if (method === "POST" && plugin._hooks.has(pathname)) {
+      if (method === "POST" && pathname.startsWith("/hooks/")) {
         try {
           const envelope = body.length ? JSON.parse(body.toString("utf8")) : {};
           const data = envelope.data !== undefined ? envelope.data : envelope;
-          const result = await plugin._hooks.get(pathname)(data, envelope);
-          if (pathname === "/hooks/route-decide") {
-            return sendJson(
-              200,
-              Array.isArray(result) ? { destinations: result } : result || { destinations: [] },
-            );
+          if (plugin._hooks.has(pathname)) {
+            const result = await plugin._hooks.get(pathname)(data, envelope);
+            if (pathname === "/hooks/route-decide") {
+              return sendJson(
+                200,
+                Array.isArray(result) ? { destinations: result } : result || { destinations: [] },
+              );
+            }
+            if (pathname === "/hooks/before-store") {
+              return sendJson(200, result || { decision: "accept" });
+            }
+            return sendJson(200, result !== undefined ? result : { ok: true });
           }
-          if (pathname === "/hooks/before-store") {
-            return sendJson(200, result || { decision: "accept" });
+          if (plugin._wildcardHandler) {
+            const evName = envelope.event || pathname.slice(7).replaceAll("-", ".");
+            const result = await plugin._wildcardHandler(evName, data, envelope);
+            return sendJson(200, result !== undefined ? result : { ok: true });
           }
-          return sendJson(200, result !== undefined ? result : { ok: true });
         } catch (err) {
           return sendJson(500, { error: String(err) });
         }
@@ -197,5 +262,163 @@ export class SliceStreamPlugin {
         resolve({ server, port: boundPort });
       });
     });
+  }
+}
+
+/**
+ * Zero-dependency WebSocket client using the standard global `WebSocket`
+ * (built into Node.js 22+ and all modern browsers).
+ *
+ * Connects to `ws://<host>/api/events/ws` (or `/api/plugins/event-bridge/ws`),
+ * streams sequenced events with `?since=` replay, and executes full-access
+ * SliceStream API RPC requests (`request(method, path, opts)`) over one socket.
+ */
+export class SliceStreamWebSocketClient {
+  /**
+   * @param {string} baseUrl
+   * @param {{ token?: string, since?: number, events?: string[], studyUid?: string }} [opts]
+   */
+  constructor(baseUrl, opts = {}) {
+    this.url = SliceStreamWebSocketClient.buildUrl(baseUrl, opts);
+    this.ws = null;
+    this.lastSeq = opts.since || 0;
+    this._seqId = 0;
+    /** @type {Map<string, { resolve: Function, reject: Function }>} */
+    this._pending = new Map();
+    /** @type {Set<Function>} */
+    this._eventListeners = new Set();
+    /** @type {Set<Function>} */
+    this._messageListeners = new Set();
+  }
+
+  static buildUrl(baseUrl, opts = {}) {
+    let url = String(baseUrl);
+    if (url.startsWith("http://")) url = "ws://" + url.slice(7);
+    else if (url.startsWith("https://")) url = "wss://" + url.slice(8);
+    const u = new URL(url);
+    if (!u.pathname || u.pathname === "/") u.pathname = "/api/events/ws";
+    if (opts.since !== undefined && opts.since !== null) u.searchParams.set("since", String(opts.since));
+    if (opts.events && opts.events.length > 0) u.searchParams.set("events", opts.events.join(","));
+    if (opts.studyUid) u.searchParams.set("study_uid", opts.studyUid);
+    if (opts.token) u.searchParams.set("access_token", opts.token);
+    return u.toString();
+  }
+
+  onEvent(fn) {
+    this._eventListeners.add(fn);
+    return () => this._eventListeners.delete(fn);
+  }
+
+  onMessage(fn) {
+    this._messageListeners.add(fn);
+    return () => this._messageListeners.delete(fn);
+  }
+
+  connect() {
+    return new Promise((resolve, reject) => {
+      const ws = new WebSocket(this.url);
+      this.ws = ws;
+      let settled = false;
+
+      ws.addEventListener("open", () => {
+        settled = true;
+        resolve(this);
+      });
+      ws.addEventListener("error", (err) => {
+        if (!settled) {
+          settled = true;
+          reject(err);
+        }
+      });
+      ws.addEventListener("close", () => {
+        for (const [, p] of this._pending) {
+          p.reject(new Error("WebSocket closed"));
+        }
+        this._pending.clear();
+      });
+      ws.addEventListener("message", (ev) => {
+        if (typeof ev.data !== "string") return;
+        let msg;
+        try {
+          msg = JSON.parse(ev.data);
+        } catch {
+          return;
+        }
+        if (msg.type === "event" && typeof msg.seq === "number") {
+          this.lastSeq = Math.max(this.lastSeq, msg.seq);
+          for (const fn of this._eventListeners) fn(msg);
+        }
+        if (msg.id && this._pending.has(msg.id)) {
+          const p = this._pending.get(msg.id);
+          this._pending.delete(msg.id);
+          p.resolve(msg);
+        }
+        for (const fn of this._messageListeners) fn(msg);
+      });
+    });
+  }
+
+  send(obj) {
+    if (!this.ws) throw new Error("WebSocket is not connected");
+    this.ws.send(JSON.stringify(obj));
+  }
+
+  subscribe({ events = [], studyUid, since } = {}) {
+    const cmd = { op: "subscribe", events };
+    if (studyUid) cmd.study_uid = studyUid;
+    if (since !== undefined) cmd.since = since;
+    this.send(cmd);
+  }
+
+  unsubscribe() {
+    this.send({ op: "unsubscribe" });
+  }
+
+  /**
+   * Execute any SliceStream REST / DICOMweb / plugin endpoint over this WebSocket.
+   * @param {string} method
+   * @param {string} path
+   * @param {{ body?: any, bodyBase64?: string, headers?: Record<string, string> }} [opts]
+   */
+  request(method, path, opts = {}) {
+    const id = `js-${++this._seqId}`;
+    const cmd = {
+      op: "request",
+      id,
+      method: String(method).toUpperCase(),
+      path,
+    };
+    if (opts.headers) cmd.headers = opts.headers;
+    if (opts.bodyBase64) cmd.body_base64 = opts.bodyBase64;
+    else if (opts.body !== undefined) cmd.body = opts.body;
+    return new Promise((resolve, reject) => {
+      this._pending.set(id, { resolve, reject });
+      this.send(cmd);
+    });
+  }
+
+  changes({ since = 0, limit = 100 } = {}) {
+    const id = `js-${++this._seqId}`;
+    return new Promise((resolve, reject) => {
+      this._pending.set(id, { resolve, reject });
+      this.send({ op: "changes", id, since, limit });
+    });
+  }
+
+  history({ since = 0, limit = 100, event } = {}) {
+    const id = `js-${++this._seqId}`;
+    const cmd = { op: "history", id, since, limit };
+    if (event) cmd.event = event;
+    return new Promise((resolve, reject) => {
+      this._pending.set(id, { resolve, reject });
+      this.send(cmd);
+    });
+  }
+
+  close() {
+    if (this.ws) {
+      this.ws.close();
+      this.ws = null;
+    }
   }
 }
