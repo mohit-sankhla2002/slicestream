@@ -161,10 +161,10 @@ impl Harness {
     /// Rewrite the noise instance's copy row as `state` with `problem`, as
     /// the copier records one that cannot be made.
     async fn set_copy_row(&self, state: &str, problem: &str) {
-        let pool = sqlx::SqlitePool::connect(&format!(
-            "sqlite://{}",
-            self.dir.path().join("store").join("index.sqlite").display()
-        ))
+        let pool = sqlx::SqlitePool::connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(self.dir.path().join("store").join("index.sqlite")),
+        )
         .await
         .unwrap();
         let n = sqlx::query(
@@ -184,10 +184,10 @@ impl Harness {
     /// encode does). Forgets its copy row and imports a newer instance,
     /// then makes one copy: the noise instance only when it was queued.
     async fn copy_was_prioritized(&self) -> bool {
-        let pool = sqlx::SqlitePool::connect(&format!(
-            "sqlite://{}",
-            self.dir.path().join("store").join("index.sqlite").display()
-        ))
+        let pool = sqlx::SqlitePool::connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(self.dir.path().join("store").join("index.sqlite")),
+        )
         .await
         .unwrap();
         sqlx::query("DELETE FROM derived_htj2k")

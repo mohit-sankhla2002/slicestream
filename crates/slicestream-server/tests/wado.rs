@@ -38,9 +38,11 @@ async fn server() -> TestServer {
 }
 
 async fn index_pool(root: &Path) -> sqlx::SqlitePool {
-    sqlx::SqlitePool::connect(&format!("sqlite://{}", root.join("index.sqlite").display()))
-        .await
-        .unwrap()
+    sqlx::SqlitePool::connect_with(
+        sqlx::sqlite::SqliteConnectOptions::new().filename(root.join("index.sqlite")),
+    )
+    .await
+    .unwrap()
 }
 
 fn metadata_path(study: &str, series: Option<&str>, sop: Option<&str>) -> String {

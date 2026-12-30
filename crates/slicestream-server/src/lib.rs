@@ -1280,9 +1280,11 @@ mod tests {
     }
 
     async fn index_pool(root: &Path) -> sqlx::SqlitePool {
-        sqlx::SqlitePool::connect(&format!("sqlite://{}", root.join("index.sqlite").display()))
-            .await
-            .unwrap()
+        sqlx::SqlitePool::connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new().filename(root.join("index.sqlite")),
+        )
+        .await
+        .unwrap()
     }
 
     /// A failing batch is retried after the delay until it succeeds; the

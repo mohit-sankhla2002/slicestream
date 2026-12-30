@@ -647,10 +647,9 @@ async fn full_dicomweb_api_ws_and_progressive_htj2k_over_object_store() {
 
     // Reset scan metadata and remove any cached local copy of the DICOM blob
     // so the unscanned fallback must materialize the file via `local_file`.
-    let pool = sqlx::SqlitePool::connect(&format!(
-        "sqlite://{}",
-        h.root().join("index.sqlite").display()
-    ))
+    let pool = sqlx::SqlitePool::connect_with(
+        sqlx::sqlite::SqliteConnectOptions::new().filename(h.root().join("index.sqlite")),
+    )
     .await
     .unwrap();
     sqlx::query("UPDATE instance_data SET offsets_valid = 0")

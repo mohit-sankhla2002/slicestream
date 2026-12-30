@@ -629,10 +629,11 @@ async fn recover_fails_closed_on(table: &str) {
         .await
         .unwrap();
 
-    let pool =
-        sqlx::SqlitePool::connect(&format!("sqlite://{}", root.join("index.sqlite").display()))
-            .await
-            .unwrap();
+    let pool = sqlx::SqlitePool::connect_with(
+        sqlx::sqlite::SqliteConnectOptions::new().filename(root.join("index.sqlite")),
+    )
+    .await
+    .unwrap();
     let n = sqlx::query(&format!(
         "UPDATE {table} SET blob_sha256 = 'not-a-hash' WHERE rowid = (SELECT MIN(rowid) FROM {table})"
     ))

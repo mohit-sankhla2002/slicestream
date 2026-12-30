@@ -797,9 +797,11 @@ async fn config_rejects_bad_public_url_and_zero_max_results() {
 }
 
 async fn index_pool(root: &Path) -> sqlx::SqlitePool {
-    sqlx::SqlitePool::connect(&format!("sqlite://{}", root.join("index.sqlite").display()))
-        .await
-        .unwrap()
+    sqlx::SqlitePool::connect_with(
+        sqlx::sqlite::SqliteConnectOptions::new().filename(root.join("index.sqlite")),
+    )
+    .await
+    .unwrap()
 }
 
 /// An old store (rows never scanned) is scanned in the background after

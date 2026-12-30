@@ -59,10 +59,11 @@ async fn copy_counts(dir: &std::path::Path) -> (usize, usize) {
 
 /// Rows of `derived_htj2k`, read next to the running server.
 async fn copy_rows(dir: &std::path::Path) -> i64 {
-    let pool = sqlx::SqlitePool::connect(&format!(
-        "sqlite://{}?mode=ro",
-        dir.join("store").join("index.sqlite").display()
-    ))
+    let pool = sqlx::SqlitePool::connect_with(
+        sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(dir.join("store").join("index.sqlite"))
+            .read_only(true),
+    )
     .await
     .unwrap();
     let n = sqlx::query_scalar("SELECT count(*) FROM derived_htj2k")
@@ -96,10 +97,11 @@ async fn off_mode_makes_no_copies() {
 
 /// SOP Instance UIDs with a `ready` copy, read next to the running server.
 async fn copied_sops(dir: &std::path::Path) -> Vec<String> {
-    let pool = sqlx::SqlitePool::connect(&format!(
-        "sqlite://{}?mode=ro",
-        dir.join("store").join("index.sqlite").display()
-    ))
+    let pool = sqlx::SqlitePool::connect_with(
+        sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(dir.join("store").join("index.sqlite"))
+            .read_only(true),
+    )
     .await
     .unwrap();
     let sops = sqlx::query_scalar(
