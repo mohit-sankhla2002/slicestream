@@ -318,7 +318,16 @@ pub async fn start(config: Config, shutdown: CancellationToken) -> anyhow::Resul
         .await
         .with_context(|| format!("binding HTTP on {}", config.http.addr))?;
     let http_addr = listener.local_addr()?;
-    let api_base_url = format!("http://{http_addr}");
+    let api_base_url = if http_addr.ip().is_unspecified() {
+        let host = if http_addr.is_ipv6() {
+            "[::1]"
+        } else {
+            "127.0.0.1"
+        };
+        format!("http://{host}:{}", http_addr.port())
+    } else {
+        format!("http://{http_addr}")
+    };
 
     // Built before any field of `config` is moved out, with the bound API base URL
     // and shutdown token so managed `exec` plugins terminate cleanly.

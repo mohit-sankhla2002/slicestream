@@ -374,11 +374,11 @@ async fn plugin_cli_scaffold_install_toggle_remove_and_checksum() {
 
 #[tokio::test]
 async fn exec_plugin_supervises_python_qa_filter_end_to_end() {
-    if std::process::Command::new("python3")
+    let py_ok = std::process::Command::new("python3")
         .arg("--version")
         .output()
-        .is_err()
-    {
+        .is_ok_and(|o| o.status.success());
+    if !py_ok {
         eprintln!("skipping exec python test: python3 not available");
         return;
     }
@@ -505,7 +505,13 @@ async fn wasm_plugin_runs_compiled_modality_router_if_present() {
         ..PluginConfig::default()
     };
 
-    let registry = PluginRegistry::from_config(std::slice::from_ref(&cfg));
+    // Verify direct compilation first so any WASI/runtime mismatch prints its exact cause.
+    let direct = slicestream_server::plugin_wasm::WasmPlugin::from_config(&cfg)
+        .expect("compiled WASM plugin should load cleanly");
+    let registry = PluginRegistry::new();
+    registry
+        .register_with_fail_open(Arc::new(direct), cfg.fail_open)
+        .unwrap();
     assert_eq!(registry.len(), 1);
 
     let dests = registry

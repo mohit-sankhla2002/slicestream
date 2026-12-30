@@ -803,7 +803,7 @@ impl Plugin for HttpPlugin {
                 }
             };
 
-            let mut upstream = self.client.request(method, &url).timeout(self.timeout);
+            let mut upstream = self.client.request(method, &url);
             for (name, value) in &req_headers {
                 if !should_skip_request_header(name) {
                     upstream = upstream.header(name, value);
@@ -829,13 +829,20 @@ impl Plugin for HttpPlugin {
                 upstream = upstream.header("x-slicestream-signature", sign_payload(secret, &body));
             }
 
-            let resp = match upstream.body(body).send().await {
-                Ok(r) => r,
-                Err(e) if e.is_timeout() => {
+            // Enforce `timeout` for connection + response headers, then stream
+            // the body directly so SSE event feeds and large study ZIP archives
+            // flow through plugins without buffering or hitting request timeouts.
+            let resp = match tokio::time::timeout(self.timeout, upstream.body(body).send()).await {
+                Ok(Ok(r)) => r,
+                Err(_) => {
+                    tracing::warn!(plugin = %self.name, "plugin HTTP request timed out");
+                    return (StatusCode::GATEWAY_TIMEOUT, "plugin timed out").into_response();
+                }
+                Ok(Err(e)) if e.is_timeout() => {
                     tracing::warn!(plugin = %self.name, error = %e, "plugin HTTP request timed out");
                     return (StatusCode::GATEWAY_TIMEOUT, "plugin timed out").into_response();
                 }
-                Err(e) => {
+                Ok(Err(e)) => {
                     tracing::warn!(plugin = %self.name, error = %e, "plugin HTTP request failed");
                     return (StatusCode::BAD_GATEWAY, "plugin upstream error").into_response();
                 }
@@ -843,45 +850,21 @@ impl Plugin for HttpPlugin {
 
             let status = resp.status();
             let resp_headers = resp.headers().clone();
-            let mut resp = resp;
-            let mut resp_body = Vec::new();
-            loop {
-                match resp.chunk().await {
-                    Ok(Some(chunk)) => {
-                        if resp_body.len() + chunk.len() > MAX_PLUGIN_HTTP_BODY {
-                            tracing::warn!(
-                                plugin = %self.name,
-                                "plugin HTTP response exceeded size limit"
-                            );
-                            return (
-                                StatusCode::BAD_GATEWAY,
-                                "plugin response body exceeds limit",
-                            )
-                                .into_response();
-                        }
-                        resp_body.extend_from_slice(&chunk);
-                    }
-                    Ok(None) => break,
-                    Err(e) => {
-                        tracing::warn!(
-                            plugin = %self.name,
-                            error = %e,
-                            "reading plugin HTTP response failed"
-                        );
-                        return (StatusCode::BAD_GATEWAY, "plugin upstream read error")
-                            .into_response();
-                    }
-                }
-            }
-
             let mut builder = Response::builder().status(status);
             for (name, value) in &resp_headers {
                 if !should_skip_response_header(name) {
                     builder = builder.header(name, value);
                 }
             }
+            let stream = futures_util::stream::unfold(resp, |mut r| async move {
+                match r.chunk().await {
+                    Ok(Some(chunk)) => Some((Ok::<_, std::io::Error>(chunk), r)),
+                    Ok(None) => None,
+                    Err(e) => Some((Err(std::io::Error::other(e)), r)),
+                }
+            });
             builder
-                .body(Body::from(resp_body))
+                .body(Body::from_stream(stream))
                 .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response())
         })
     }
@@ -1746,7 +1729,7 @@ X-Sidecar-Version = "1"
             hooks: vec![HOOK_HTTP.into()],
             ..Default::default()
         };
-        assert!(validate_plugins(&[valid.clone()]).is_ok());
+        assert!(validate_plugins(std::slice::from_ref(&valid)).is_ok());
 
         // Duplicate names.
         assert!(validate_plugins(&[valid.clone(), valid.clone()]).is_err());

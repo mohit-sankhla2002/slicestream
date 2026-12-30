@@ -14,7 +14,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dicom_core::{DataElement, PrimitiveValue, VR};
-use dicom_dictionary_std::tags;
+use dicom_dictionary_std::{tags, uids};
+use dicom_object::FileMetaTableBuilder;
 use object_store::memory::InMemory;
 use slicestream_dicomweb::{Include, Key, Level, Matcher, QidoQuery};
 use slicestream_store::{
@@ -81,8 +82,16 @@ fn write_custom_dicom(
         VR::LO,
         PrimitiveValue::from(study_desc),
     ));
-    obj.meta_mut().media_storage_sop_instance_uid = sop_uid.to_string();
-    obj.write_to_file(out).expect("write custom DICOM");
+    let file = obj
+        .into_inner()
+        .with_meta(
+            FileMetaTableBuilder::new()
+                .transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN)
+                .media_storage_sop_class_uid(uids::CT_IMAGE_STORAGE)
+                .media_storage_sop_instance_uid(sop_uid),
+        )
+        .expect("rebuild file meta");
+    file.write_to_file(out).expect("write custom DICOM");
 }
 
 fn template_phantom(dir: &Path) -> PathBuf {

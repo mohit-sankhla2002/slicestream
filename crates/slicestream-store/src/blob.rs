@@ -261,13 +261,13 @@ impl FsBlobStore {
         use std::io::Write;
         let id: u128 = rand::random();
         let path = self.root.join("tmp").join(format!("{id:032x}.part"));
-        let mut file = fs::OpenOptions::new()
+        let file = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&path)?;
-        // Removes the spool file on any early return. Created only after the
-        // `create_new` open succeeded, so it never removes someone else's file.
-        // (It drops before `file`; unlinking an open file is fine on Unix.)
+        // Declare `guard` BEFORE the inner scope so `file` is always closed
+        // before `guard`'s Drop removes `path` (required on Windows, where
+        // unlinking an open handle fails).
         let mut guard = SpooledBlob {
             hash: BlobHash([0; 32]),
             len: 0,
@@ -275,27 +275,29 @@ impl FsBlobStore {
             committed: false,
         };
         let mut hasher = Sha256::new();
-        let mut buf = vec![0u8; SYNC_CHUNK];
-        loop {
-            let n = match reader.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e.into()),
-            };
-            let new_len = guard.len.saturating_add(n as u64);
-            if new_len > limit {
-                return Err(SpoolError::TooLarge { limit });
+        {
+            let mut file = file;
+            let mut buf = vec![0u8; SYNC_CHUNK];
+            loop {
+                let n = match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e.into()),
+                };
+                let new_len = guard.len.saturating_add(n as u64);
+                if new_len > limit {
+                    return Err(SpoolError::TooLarge { limit });
+                }
+                file.write_all(&buf[..n])?;
+                hasher.update(&buf[..n]);
+                guard.len = new_len;
             }
-            file.write_all(&buf[..n])?;
-            hasher.update(&buf[..n]);
-            guard.len = new_len;
+            file.flush()?;
+            if self.strict_sync {
+                file.sync_all()?;
+            }
         }
-        file.flush()?;
-        if self.strict_sync {
-            file.sync_all()?;
-        }
-        drop(file);
         guard.hash = BlobHash(hasher.finalize().into());
         Ok(guard)
     }
@@ -317,8 +319,16 @@ impl FsBlobStore {
             return Ok(hash);
         }
         fs::create_dir_all(parent)?;
-        fs::rename(&spooled.path, &target)?;
-        spooled.committed = true;
+        if let Err(e) = fs::rename(&spooled.path, &target) {
+            // On Windows, concurrent content-addressed commits of the same hash
+            // can race and fail rename with AlreadyExists/PermissionDenied even
+            // though `target` is now durably present.
+            if !target.is_file() {
+                return Err(e);
+            }
+        } else {
+            spooled.committed = true;
+        }
         if self.strict_sync {
             sync_ancestors(parent)?;
         }

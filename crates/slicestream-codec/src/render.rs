@@ -588,11 +588,11 @@ fn try_render_native_monochrome_lut(
         } else {
             let mut mn = i32::MAX;
             let mut mx = i32::MIN;
-            for chunk in frame_bytes.chunks_exact(2) {
+            for &chunk in frame_bytes.as_chunks::<2>().0 {
                 let word = if big_endian {
-                    u16::from_be_bytes([chunk[0], chunk[1]])
+                    u16::from_be_bytes(chunk)
                 } else {
-                    u16::from_le_bytes([chunk[0], chunk[1]])
+                    u16::from_le_bytes(chunk)
                 };
                 let s = decode_idx(usize::from(word) & mask);
                 if s < mn {
@@ -632,13 +632,13 @@ fn try_render_native_monochrome_lut(
             out.push(lut[usize::from(b) & mask]);
         }
     } else if big_endian {
-        for chunk in frame_bytes.chunks_exact(2) {
-            let word = u16::from_be_bytes([chunk[0], chunk[1]]);
+        for &chunk in frame_bytes.as_chunks::<2>().0 {
+            let word = u16::from_be_bytes(chunk);
             out.push(lut[usize::from(word) & mask]);
         }
     } else {
-        for chunk in frame_bytes.chunks_exact(2) {
-            let word = u16::from_le_bytes([chunk[0], chunk[1]]);
+        for &chunk in frame_bytes.as_chunks::<2>().0 {
+            let word = u16::from_le_bytes(chunk);
             out.push(lut[usize::from(word) & mask]);
         }
     }

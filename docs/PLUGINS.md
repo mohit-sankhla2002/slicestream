@@ -51,6 +51,46 @@ slicestream-server plugin new my-qa --lang python
 slicestream-server plugin new my-audit --lang typescript
 ```
 
+## Bundled Drop-In Plugins (Included in Every Linux, macOS, Windows & Docker Pack)
+
+Every SliceStream image pack and Docker image ships with two zero-dependency native plugins specifically designed so software previously built around **Orthanc** can connect in minutes:
+
+### 1. `event-bridge` — Universal Event Capture & Orthanc `/changes` Feed
+Captures every lifecycle event (`instance.stored`, `study.stable`, `study.deleted`, `series.deleted`, `instance.deleted`) into an in-memory ring buffer + optional append-only JSONL journal, and exposes four connection modes under `/api/plugins/event-bridge/`:
+
+- **Orthanc-compatible `/changes` polling** (existing Orthanc apps work with almost zero changes):
+  ```bash
+  curl "http://localhost:8080/api/plugins/event-bridge/changes?since=0&limit=100"
+  # => { "Changes": [{ "Seq": 1, "ChangeType": "NewInstance", "ResourceType": "Instance", "ID": "...", ... }], "Done": true, "Last": 1 }
+  ```
+- **Real-time Server-Sent Events (SSE) with replay** (works with browser `EventSource`, Python, Go, Node, Java, C#):
+  ```bash
+  curl -N "http://localhost:8080/api/plugins/event-bridge/events?since=0"
+  ```
+- **Queryable history, stats & replay:**
+  - `GET /api/plugins/event-bridge/history?event=study.stable&since=0&limit=100`
+  - `GET /api/plugins/event-bridge/stats`
+  - `POST /api/plugins/event-bridge/replay` (`{"since": 0, "limit": 100}`)
+- **Outbound HTTP webhook push fan-out** (`format = "slicestream"` or `"orthanc"`, with retries & optional HMAC-SHA256) configured in `plugin.toml` under `[[config.targets]]`.
+
+### 2. `orthanc-compat` — Drop-In Orthanc REST Compatibility Bridge
+Mounted at `/api/plugins/orthanc-compat/` and backed by SliceStream's fast DICOMweb + streaming PKZIP/ZIP64 archive engine:
+- `GET /api/plugins/orthanc-compat/system` & `/statistics`
+- `GET /api/plugins/orthanc-compat/changes?since=0&limit=100`
+- `GET /api/plugins/orthanc-compat/studies[?expand]`, `/studies/{uid}`, `/studies/{uid}/archive`, `DELETE /studies/{uid}`
+- `GET /api/plugins/orthanc-compat/series[?expand]`, `/series/{uid}`, `/series/{uid}/archive`, `DELETE /series/{uid}`
+
+Enable both immediately from any unpacked release pack:
+```bash
+slicestream-server plugin install ./plugins/event-bridge --enable
+slicestream-server plugin install ./plugins/orthanc-compat --enable
+slicestream-server serve
+```
+Or deploy immediately with Docker Compose (both plugins pre-enabled):
+```bash
+docker compose -f deploy/docker-compose.yml up -d --build
+```
+
 ## Official SDKs & Examples
 
 - **Rust WASI P2 SDK:** `crates/slicestream-plugin-sdk` + WIT contract in `wit/slicestream-plugin.wit`

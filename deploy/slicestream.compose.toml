@@ -1,0 +1,73 @@
+# Ready-to-deploy SliceStream configuration for docker-compose.yml.
+# Enables both bundled native plugins (`event-bridge` and `orthanc-compat`) so
+# external apps previously connected to Orthanc can subscribe to events and
+# query studies/archives immediately.
+
+[storage]
+root = "/var/lib/slicestream"
+durability = "strict"
+
+[http]
+addr = "0.0.0.0:8080"
+web_dir = "/usr/share/slicestream/web"
+allowed_hosts = ["localhost", "localhost:8080", "127.0.0.1", "127.0.0.1:8080", "slicestream", "slicestream:8080"]
+
+[dimse]
+enabled = true
+ae_title = "SLICESTREAM"
+addr = "0.0.0.0:11112"
+
+[stability]
+enabled = true
+stable_age_secs = 60
+check_interval_secs = 5
+
+[metrics]
+prometheus_enabled = true
+
+[plugin_manager]
+enabled = true
+dir = "/var/lib/slicestream/plugins"
+auto_discover = true
+
+# Event capture bridge: Orthanc-compatible /changes, live SSE /events, JSONL journal,
+# and optional outbound HTTP push fan-out.
+[[plugins]]
+name = "event-bridge"
+kind = "exec"
+enabled = true
+command = ["/usr/share/slicestream/plugins/event-bridge/slicestream-plugin-event-bridge"]
+hooks = [
+  "instance.stored",
+  "study.stable",
+  "study.deleted",
+  "series.deleted",
+  "instance.deleted",
+  "http",
+]
+timeout_secs = 5
+fail_open = true
+
+[plugins.config]
+max_events = 10000
+journal_path = "/var/lib/slicestream/event-bridge.jsonl"
+
+# Drop-in Orthanc REST & /changes compatibility bridge backed by SliceStream.
+[[plugins]]
+name = "orthanc-compat"
+kind = "exec"
+enabled = true
+command = ["/usr/share/slicestream/plugins/orthanc-compat/slicestream-plugin-orthanc-compat"]
+hooks = [
+  "instance.stored",
+  "study.stable",
+  "study.deleted",
+  "series.deleted",
+  "instance.deleted",
+  "http",
+]
+timeout_secs = 10
+fail_open = true
+
+[plugins.config]
+max_changes = 10000

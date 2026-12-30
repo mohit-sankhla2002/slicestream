@@ -374,8 +374,10 @@ fn transcode_object_to_uncompressed(
             native_pixels.push(0);
         }
         let words: Vec<u16> = native_pixels
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
             .collect();
         obj.put(DataElement::new(
             tags::PIXEL_DATA,

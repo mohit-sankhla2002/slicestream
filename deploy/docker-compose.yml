@@ -1,0 +1,28 @@
+# Turnkey SliceStream deployment with bundled event-bridge & orthanc-compat plugins.
+#
+# Quick start (single-node SQLite + event-bridge + orthanc-compat enabled):
+#   docker compose -f deploy/docker-compose.yml up -d --build
+#
+# Verify:
+#   curl http://localhost:8080/healthz
+#   curl http://localhost:8080/api/plugins
+#   curl http://localhost:8080/api/plugins/event-bridge/changes
+#   curl http://localhost:8080/api/plugins/orthanc-compat/system
+
+services:
+  slicestream:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: ghcr.io/mohit-sankhla2002/slicestream:latest
+    container_name: slicestream
+    restart: unless-stopped
+    ports:
+      - "8080:8080"    # HTTP: DICOMweb, REST, WebSocket, Plugins, Viewer Console
+      - "11112:11112"  # DIMSE: C-STORE, C-ECHO, C-FIND, C-MOVE, C-GET
+    volumes:
+      - slicestream-data:/var/lib/slicestream
+      - ./slicestream.compose.toml:/etc/slicestream/slicestream.toml:ro
+
+volumes:
+  slicestream-data:

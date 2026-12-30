@@ -1,11 +1,14 @@
 <#
 .SYNOPSIS
-  Package a self-contained SliceStream release .zip archive for Windows.
+  Package a self-contained SliceStream release .zip archive for Windows
+  including slicestream-server.exe, web console, and bundled plugins.
 #>
 param(
     [Parameter(Mandatory = $true)][string]$Version,
     [Parameter(Mandatory = $true)][string]$Target,
     [Parameter(Mandatory = $true)][string]$Binary,
+    [string]$EventBridgeBin = "",
+    [string]$OrthancCompatBin = "",
     [string]$WasmPluginDir = "",
     [string]$OutDir = "dist/release"
 )
@@ -36,6 +39,20 @@ try {
     }
     if (Test-Path -LiteralPath "docs/PLUGINS.md") {
         Copy-Item -LiteralPath "docs/PLUGINS.md" -Destination (Join-Path $PkgDir "PLUGINS.md")
+    }
+
+    if ($EventBridgeBin -and (Test-Path -LiteralPath $EventBridgeBin -PathType Leaf)) {
+        $Dest = Join-Path $PkgDir "plugins/event-bridge"
+        New-Item -ItemType Directory -Path $Dest -Force | Out-Null
+        Copy-Item -LiteralPath $EventBridgeBin -Destination (Join-Path $Dest "slicestream-plugin-event-bridge.exe")
+        Copy-Item -LiteralPath "plugins/bundled/event-bridge/plugin.toml" -Destination (Join-Path $Dest "plugin.toml")
+    }
+
+    if ($OrthancCompatBin -and (Test-Path -LiteralPath $OrthancCompatBin -PathType Leaf)) {
+        $Dest = Join-Path $PkgDir "plugins/orthanc-compat"
+        New-Item -ItemType Directory -Path $Dest -Force | Out-Null
+        Copy-Item -LiteralPath $OrthancCompatBin -Destination (Join-Path $Dest "slicestream-plugin-orthanc-compat.exe")
+        Copy-Item -LiteralPath "plugins/bundled/orthanc-compat/plugin.toml" -Destination (Join-Path $Dest "plugin.toml")
     }
 
     if ($WasmPluginDir -and (Test-Path -LiteralPath (Join-Path $WasmPluginDir "plugin.wasm"))) {

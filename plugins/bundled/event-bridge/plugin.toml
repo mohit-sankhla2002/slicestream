@@ -1,0 +1,44 @@
+api_version = "1"
+name = "event-bridge"
+version = "0.1.0"
+description = "Universal SliceStream event capture plugin: Orthanc-compatible /changes feed, live SSE /events stream, JSONL journal, and outbound HTTP webhook fan-out"
+kind = "exec"
+enabled = false
+hooks = [
+  "instance.stored",
+  "study.stable",
+  "study.deleted",
+  "series.deleted",
+  "instance.deleted",
+  "http",
+]
+timeout_secs = 5
+fail_open = true
+restart_policy = "on_failure"
+max_restarts = 5
+
+[targets."x86_64-unknown-linux-gnu"]
+command = ["./slicestream-plugin-event-bridge"]
+
+[targets."aarch64-unknown-linux-gnu"]
+command = ["./slicestream-plugin-event-bridge"]
+
+[targets."aarch64-apple-darwin"]
+command = ["./slicestream-plugin-event-bridge"]
+
+[targets."x86_64-apple-darwin"]
+command = ["./slicestream-plugin-event-bridge"]
+
+[targets."x86_64-pc-windows-msvc"]
+command = ["./slicestream-plugin-event-bridge.exe"]
+
+[config]
+max_events = 10000
+# journal_path = "events.jsonl"
+# [[config.targets]]
+# url = "http://127.0.0.1:9000/dicom-events"
+# format = "orthanc"          # "slicestream" | "orthanc"
+# events = ["*"]
+# secret = ""
+# timeout_secs = 5
+# max_retries = 3

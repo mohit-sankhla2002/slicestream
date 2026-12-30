@@ -1,10 +1,14 @@
 #!/usr/bin/env bash
-# Package a self-contained SliceStream release tarball for Linux or macOS.
+# Package a self-contained SliceStream release tarball for Linux or macOS
+# including the server binary, web console, and bundled plugins
+# (`event-bridge`, `orthanc-compat`, and universal `modality-router` WASM).
 set -euo pipefail
 
 VERSION=""
 TARGET=""
 BINARY=""
+EVENT_BRIDGE_BIN=""
+ORTHANC_COMPAT_BIN=""
 WASM_PLUGIN_DIR=""
 OUT_DIR="dist/release"
 
@@ -13,6 +17,8 @@ while [[ $# -gt 0 ]]; do
     --version) VERSION="$2"; shift 2 ;;
     --target) TARGET="$2"; shift 2 ;;
     --binary) BINARY="$2"; shift 2 ;;
+    --event-bridge-bin) EVENT_BRIDGE_BIN="$2"; shift 2 ;;
+    --orthanc-compat-bin) ORTHANC_COMPAT_BIN="$2"; shift 2 ;;
     --wasm-plugin-dir) WASM_PLUGIN_DIR="$2"; shift 2 ;;
     --out-dir) OUT_DIR="$2"; shift 2 ;;
     *) echo "Unknown argument: $1" >&2; exit 1 ;;
@@ -20,7 +26,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ -z "$VERSION" || -z "$TARGET" || -z "$BINARY" ]]; then
-  echo "Usage: $0 --version vX.Y.Z --target <triple> --binary <path> [--wasm-plugin-dir <dir>] [--out-dir <dir>]" >&2
+  echo "Usage: $0 --version vX.Y.Z --target <triple> --binary <path> [--event-bridge-bin <path>] [--orthanc-compat-bin <path>] [--wasm-plugin-dir <dir>] [--out-dir <dir>]" >&2
   exit 1
 fi
 
@@ -42,6 +48,18 @@ rm -rf "${PKG_DIR}/web/tests"
 cp slicestream.example.toml README.md LICENSE-MIT LICENSE-APACHE "${PKG_DIR}/"
 if [[ -f docs/PLUGINS.md ]]; then
   cp docs/PLUGINS.md "${PKG_DIR}/PLUGINS.md"
+fi
+
+if [[ -n "$EVENT_BRIDGE_BIN" && -f "$EVENT_BRIDGE_BIN" ]]; then
+  mkdir -p "${PKG_DIR}/plugins/event-bridge"
+  install -m 0755 "$EVENT_BRIDGE_BIN" "${PKG_DIR}/plugins/event-bridge/slicestream-plugin-event-bridge"
+  cp plugins/bundled/event-bridge/plugin.toml "${PKG_DIR}/plugins/event-bridge/plugin.toml"
+fi
+
+if [[ -n "$ORTHANC_COMPAT_BIN" && -f "$ORTHANC_COMPAT_BIN" ]]; then
+  mkdir -p "${PKG_DIR}/plugins/orthanc-compat"
+  install -m 0755 "$ORTHANC_COMPAT_BIN" "${PKG_DIR}/plugins/orthanc-compat/slicestream-plugin-orthanc-compat"
+  cp plugins/bundled/orthanc-compat/plugin.toml "${PKG_DIR}/plugins/orthanc-compat/plugin.toml"
 fi
 
 if [[ -n "$WASM_PLUGIN_DIR" && -f "${WASM_PLUGIN_DIR}/plugin.wasm" ]]; then
