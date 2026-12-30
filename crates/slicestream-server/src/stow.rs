@@ -120,7 +120,7 @@ const STOW_PIPELINE_CONCURRENCY: usize = 8;
 
 enum PendingPart {
     Immediate(PartResult),
-    Prepared(tokio::task::JoinHandle<Result<slicestream_store::SpooledBlob, PartResult>>),
+    Prepared(tokio::task::JoinHandle<Result<slicestream_store::SpooledBlob, Box<PartResult>>>),
 }
 
 /// Shared STOW-RS implementation. `study`, if given, must match every part's
@@ -206,7 +206,7 @@ pub async fn stow_inner(
                     };
                     results.push(res);
                 }
-                Ok(Err(failed)) => results.push(failed),
+                Ok(Err(failed)) => results.push(*failed),
                 Err(e) => {
                     tracing::error!(error = %e, "STOW-RS spool task panicked");
                     results.push(PartResult::failed(REASON_OUT_OF_RESOURCES));
@@ -352,24 +352,24 @@ fn read_before_store_meta(path: &std::path::Path, source: String) -> BeforeStore
 async fn finish_and_check(
     plugins: PluginRegistry,
     temp: TempBlob,
-) -> Result<slicestream_store::SpooledBlob, PartResult> {
+) -> Result<slicestream_store::SpooledBlob, Box<PartResult>> {
     let spooled = match temp.finish().await {
         Ok(s) => s,
         Err(e) => {
             let e = IngestError::from(e);
             tracing::error!(error = %e, "spool finish failed");
-            return Err(PartResult::from_error(&e));
+            return Err(Box::new(PartResult::from_error(&e)));
         }
     };
     match check_before_store(&plugins, &spooled, "stow").await {
         Ok(BeforeStoreDecision::Accept) => Ok(spooled),
         Ok(BeforeStoreDecision::Reject { reason, .. }) => {
             tracing::info!(reason = %reason, "STOW-RS part rejected by before_store plugin");
-            Err(PartResult::failed(REASON_CANNOT_UNDERSTAND))
+            Err(Box::new(PartResult::failed(REASON_CANNOT_UNDERSTAND)))
         }
         Err((_, err)) => {
             tracing::warn!(error = %err, "STOW-RS part rejected by fail-closed before_store plugin");
-            Err(PartResult::failed(REASON_OUT_OF_RESOURCES))
+            Err(Box::new(PartResult::failed(REASON_OUT_OF_RESOURCES)))
         }
     }
 }
